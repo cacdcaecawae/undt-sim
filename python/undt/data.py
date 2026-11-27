@@ -1,6 +1,8 @@
-"""FMC 数据契约：rf (N_tx, N_rx, n_t)、采样率、时间窗起点，可附带探头 / 楔块 / 工件参数。HDF5 读写。
+"""FMC 数据契约：rf (N_tx, N_rx, n_t)、采样率、时间窗起点，可附带探头 / 楔块 / 工件参数。HDF5 读写；
+PaStudio 导出（.mat、.npy/.bin + .txt）用 load_pastudio（实现在 undt.pastudio）。
 
 第 k 个采样的时刻为 t0 + k/fs（与 simulate_fmc 一致）。imaging 里的成像函数直接接受 FMCData，t0 自动生效。
+meta["gain_db"]：采集增益（dB），undt.expcal 按它把不同增益的采集换到同一参考增益。
 """
 import json
 from dataclasses import dataclass, field, fields
@@ -70,3 +72,11 @@ def load_h5(path):
             cls = _CLASSES.get(g.attrs["__class__"])
             kw[name] = cls(**vals) if cls else dict(vals, __class__=g.attrs["__class__"])
         return FMCData(h["rf"][()], float(h.attrs["fs"]), float(h.attrs["t0"]), meta=json.loads(h.attrs["meta"]), **kw)
+
+
+def __getattr__(name):
+    # pastudio 依赖本模块的 FMCData：用到时才导入，避免循环
+    if name == "load_pastudio":
+        from .pastudio import load_pastudio
+        return load_pastudio
+    raise AttributeError(f"module 'undt.data' has no attribute {name!r}")

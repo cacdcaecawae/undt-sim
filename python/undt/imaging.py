@@ -165,6 +165,18 @@ def sscan_grid(img, angles, z, probe, wedge, part, xg, zg, mode="T"):
     return np.where(inside, out, np.nan)
 
 
+def sscan_geometry(probe, wedge, part, angles, mode="T", depth=None, z_max=40e-3, n_s=400):
+    """扇扫各声线的延时法则 DL (n_ang, N)、取样点 X, Z (n_ang, n_s) 和发射到达时刻 t_tx (n_ang, n_s)：回波在 2·t_tx 处取样。
+    sscan 和 expcal 的图像域噪声功率共用它，取样位置逐位相同。"""
+    DL = np.array([focal_law(probe, wedge, part, a, mode, depth) for a in angles])   # (A, N)
+    z = np.linspace(z_max / n_s, z_max, n_s)
+    tan = np.tan(np.deg2rad(np.asarray(angles, float)))
+    X = exit_point(probe, wedge, part, np.asarray(angles, float), mode)[:, None] + z * tan[:, None]
+    Z = np.broadcast_to(z, X.shape).copy()
+    t = tof(probe, wedge, part, np.stack([X, Z], -1).reshape(-1, 2), mode).reshape(-1, *X.shape)  # (N, A, n_s)
+    return DL, X, Z, (DL.T[:, :, None] + t).min(axis=0)
+
+
 def sscan(rf, fs, probe, wedge, part, angles, mode="T", depth=None, z_max=40e-3, n_s=400, t0=0.0, envelope=True):
     """扇扫：每个角度发射、接收用同一聚焦法则（与常规相控阵仪器一致），沿主声线取样。
     返回 X, Z (n_ang, n_s) 与包络图像；envelope=False 时返回复解析信号（实部即 RF，模即包络）。直角网格显示用 sscan_grid。"""
@@ -175,17 +187,11 @@ def sscan(rf, fs, probe, wedge, part, angles, mode="T", depth=None, z_max=40e-3,
     th = 2 * np.pi * _fc(spec, fs) / fs
     p = (np.abs(spec) ** 2).reshape(-1, n).sum(0)
     bins = np.flatnonzero(p > 1e-14 * p.max())                                  # 只在有能量的频点上合成（带外贡献 < 1e-7）
-    DL = np.array([focal_law(probe, wedge, part, a, mode, depth) for a in angles])   # (A, N)
+    DL, X, Z, t_tx = sscan_geometry(probe, wedge, part, angles, mode, depth, z_max, n_s)
     ph = np.exp(-2j * np.pi * DL[:, :, None] * f[bins])                         # (A, N, F)
     Y = np.einsum("ain,nia->an", ph, spec[..., bins].transpose(2, 0, 1) @ ph.transpose(2, 1, 0))   # Σ_ij ph_ai S_ij ph_aj
     asc = np.zeros((len(angles), n), complex)
     asc[:, bins] = Y
     asc = np.fft.ifft(asc, axis=-1)
-    z = np.linspace(z_max / n_s, z_max, n_s)
-    tan = np.tan(np.deg2rad(np.asarray(angles, float)))
-    X = exit_point(probe, wedge, part, np.asarray(angles, float), mode)[:, None] + z * tan[:, None]
-    Z = np.broadcast_to(z, X.shape).copy()
-    t = tof(probe, wedge, part, np.stack([X, Z], -1).reshape(-1, 2), mode).reshape(-1, *X.shape)  # (N, A, n_s)
-    t_tx = (DL.T[:, :, None] + t).min(axis=0)
     img = np.array([_interp(asc[a], (2 * t_tx[a] - t0) * fs, th) for a in range(len(angles))])
     return X, Z, (np.abs(img) if envelope else img)

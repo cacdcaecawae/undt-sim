@@ -2,6 +2,7 @@
 
 具体试块与规程条款（1340 试块坐标表、读数方法、判据）在 undt/blocks/block1340.py；
 旧代码 `from undt.calib import BLOCK1340, fit_attenuation, ...` 通过本模块的 __getattr__ 照常可用。
+实验标定（对空电子噪声、底面回波 / 多深度缺陷衰减、晶粒 η、calibrate_environment）在 undt/expcal.py，同样经 __getattr__ 重导出。
 单位 SI。
 """
 from dataclasses import fields
@@ -71,9 +72,10 @@ def _fit(idx, R, M, alphas):
 
 
 def __getattr__(name):
-    # 兼容重导出：用到时才导入 blocks（blocks 依赖本模块，延迟导入避免循环）
+    # 兼容重导出：用到时才导入 expcal、blocks（它们依赖本模块，延迟导入避免循环）
+    from . import expcal
     from .blocks import block1340
-    try:
-        return getattr(block1340, name)
-    except AttributeError:
-        raise AttributeError(f"module 'undt.calib' has no attribute {name!r}") from None
+    for mod in (expcal, block1340):
+        if hasattr(mod, name) and not name.startswith("_"):
+            return getattr(mod, name)
+    raise AttributeError(f"module 'undt.calib' has no attribute {name!r}")
