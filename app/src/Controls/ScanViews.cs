@@ -90,7 +90,7 @@ namespace UndtSim
             Cursor = x && y ? Cursors.SizeAll : y ? Cursors.SizeNS : x ? Cursors.SizeWE : Cursors.Default;
         }
 
-        protected static double NiceStep(double raw)
+        internal static double NiceStep(double raw)
         {
             if (raw <= 0 || double.IsNaN(raw)) return 1;
             double e = Math.Pow(10, Math.Floor(Math.Log10(raw))), f = raw / e;
@@ -112,7 +112,7 @@ namespace UndtSim
         }
 
         /// <summary>下边横轴的轴名：写在刻度那一行的最右头（灰色），返回它的左边（再往右的刻度不写，免得重叠）。</summary>
-        protected static int AxisName(Graphics g, string text, Rectangle p)
+        internal static int AxisName(Graphics g, string text, Rectangle p)
         {
             Size ts = TextRenderer.MeasureText(text, AxisFont);
             int x = p.Right - ts.Width + Theme.Px(6);   // MeasureText 两边带一点空白，往右挪一点和绘图区右边对齐
@@ -145,6 +145,8 @@ namespace UndtSim
         }
 
         protected override bool HasData { get { return trace != null; } }
+        /// <summary>正在画的那条（null = 没有）：抽屉缩略图看有没有，测试核对内容。</summary>
+        internal float[] Trace { get { return trace; } }
         protected override PointF CursorAt { get { return new PointF(double.IsNaN(CursorTime) ? -1000 : XOf(CursorTime), float.NaN); } }
         protected override void DragTo(Point p, bool x, bool y) { if (x) CursorTime = TimeAt(p.X); }
 
@@ -167,15 +169,11 @@ namespace UndtSim
             Invalidate();
         }
 
-        /// <summary>A 扫缩略（底部抽屉收起时那一行里）：整条波形每列取最大最小、光标竖线；没有波形画一道灰线。</summary>
+        /// <summary>A 扫缩略（底部抽屉收起时那一行里）：整条波形每列取最大最小、光标竖线；没有波形不画。</summary>
         internal void DrawMini(Graphics g, Rectangle r)
         {
             float mid = r.Top + r.Height / 2f;
-            if (trace == null || r.Width < 8 || T1 <= T0)
-            {
-                using (var pen = new Pen(Theme.Border)) g.DrawLine(pen, r.Left, mid, r.Right, mid);
-                return;
-            }
+            if (trace == null || r.Width < 8 || T1 <= T0) return;
             float half = (positive ? r.Height : r.Height / 2f) * 0.9f, base0 = positive ? r.Bottom : mid;
             var his = new PointF[r.Width];
             var los = new PointF[r.Width];
@@ -267,4 +265,96 @@ namespace UndtSim
         }
     }
 
+    /// <summary>剖线（底部抽屉「剖线」页，横 / 竖各一张）：截面图里过十字光标的一行或一列，和主图同一套 dB 刻度（上沿 = 主图色标上沿，跨度 = 动态范围），
+    /// 光标那一点一条细蓝竖线。NaN（扇区外、多视图 z > T）处断开，低于下沿的贴在下沿；射频按 |v| 取 dB。Raw 是主图像素原值，不调内核。</summary>
+    class ProfileView : Control
+    {
+        internal float[] Raw;
+        double x0, dx = 1, reference = 1, top, range = 40, marker = double.NaN;
+        string title = "", axis = "";
+        public string EmptyText = "剖线";
+        public bool Stale;
+
+        public ProfileView()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            BackColor = Color.White;
+        }
+
+        public string Title { get { return title; } }
+
+        /// <summary>换数据（raw = null 清空）：横轴 start + i·step（mm），reference = 0 dB 的幅值，纵轴 [top − range, top] dB，marker = 光标在横轴上的位置（mm）。</summary>
+        public void Set(string title, string axis, float[] raw, double start, double step, double reference, double top, double range, double marker, bool stale)
+        {
+            this.title = title; this.axis = axis; Raw = raw;
+            x0 = start; dx = step; this.reference = reference > 0 ? reference : 1; this.top = top; this.range = Math.Max(1, range); this.marker = marker;
+            Stale = stale;
+            Invalidate();
+        }
+
+        // 上面留标题一行（顶上那格刻度不碰「dB」），下面留横轴刻度
+        Rectangle Plot { get { return Rectangle.FromLTRB(Theme.Px(36), Theme.Px(28), Width - Theme.Px(10), Height - Theme.Px(22)); } }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.Clear(BackColor);
+            Rectangle p = Plot;
+            if (Raw == null || Raw.Length < 2 || p.Width < 20 || p.Height < 10)
+            {
+                TextRenderer.DrawText(g, EmptyText, Theme.Body, ClientRectangle, Theme.Muted, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+                return;
+            }
+            double lo = top - range, x1 = x0 + (Raw.Length - 1) * dx;
+            Func<double, float> X = v => p.Left + (float)((v - x0) / (x1 - x0) * p.Width);
+            Func<double, float> Y = db => p.Bottom - (float)((Math.Max(lo, Math.Min(top, db)) - lo) / range * p.Height);
+            TextRenderer.DrawText(g, title, Theme.Small, new Point(p.Left - Theme.Px(2), Theme.Px(3)), Theme.Label);
+            Size du = TextRenderer.MeasureText("dB", Theme.Tick);
+            TextRenderer.DrawText(g, "dB", Theme.Tick, new Point(p.Left - du.Width - Theme.Px(4), Theme.Px(4)), Theme.Muted);
+            // 纵轴：10 dB 一格（动态范围超过 60 dB 时 20），横线很淡；横轴：刻度约 70 px 一格，轴名写在右头
+            int ds = range > 60 ? 20 : 10;
+            using (var grid = new Pen(Theme.Grid))
+                for (double d = Math.Floor(top / ds) * ds; d >= lo - 1e-9; d -= ds)
+                {
+                    float y = Y(d);
+                    g.DrawLine(grid, p.Left, y, p.Right, y);
+                    string s = Theme.Num(d, "0");
+                    Size sz = TextRenderer.MeasureText(s, Theme.Tick);
+                    int ty = Math.Min((int)y - sz.Height / 2, p.Bottom - sz.Height + Theme.Px(2));   // 贴底那格往上收，不压横轴第一个刻度
+                    TextRenderer.DrawText(g, s, Theme.Tick, new Point(p.Left - sz.Width - Theme.Px(2), ty), Theme.Axis);
+                }
+            using (var pen = new Pen(Theme.Line))
+            {
+                g.DrawLine(pen, p.Left, p.Bottom, p.Right, p.Bottom);
+                int lx = ScanViewBase.AxisName(g, axis, p);
+                double step = ScanViewBase.NiceStep((x1 - x0) * Theme.Px(70) / p.Width);
+                for (double t = Math.Ceiling(Math.Min(x0, x1) / step - 1e-9) * step; t <= Math.Max(x0, x1) + 1e-9; t += step)
+                {
+                    float x = X(t);
+                    g.DrawLine(pen, x, p.Bottom, x, p.Bottom + Theme.Px(4));
+                    string s = Theme.Num(t, step < 1 ? "0.0" : "0");
+                    Size sz = TextRenderer.MeasureText(s, Theme.Tick);
+                    if (x + sz.Width / 2 < lx) TextRenderer.DrawText(g, s, Theme.Tick, new Point((int)x - sz.Width / 2, p.Bottom + Theme.Px(5)), Theme.Axis);
+                }
+            }
+            // 曲线：连续的有效点连成一段，NaN 断开；孤立的一点画个小方块
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var pen = new Pen(Stale ? Theme.Line : Theme.Text, 1.2f * Theme.K))
+            using (var dot = new SolidBrush(pen.Color))
+            {
+                var run = new System.Collections.Generic.List<PointF>();
+                for (int i = 0; i <= Raw.Length; i++)
+                {
+                    float v = i < Raw.Length ? Raw[i] : float.NaN;
+                    if (!float.IsNaN(v)) { run.Add(new PointF(X(x0 + i * dx), Y(20 * Math.Log10(Math.Max(1e-30, Math.Abs(v)) / reference)))); continue; }
+                    if (run.Count > 1) g.DrawLines(pen, run.ToArray());
+                    else if (run.Count == 1) g.FillRectangle(dot, run[0].X - 1, run[0].Y - 1, 2, 2);
+                    run.Clear();
+                }
+            }
+            g.SmoothingMode = SmoothingMode.None;
+            if (!double.IsNaN(marker) && marker >= Math.Min(x0, x1) && marker <= Math.Max(x0, x1))
+                using (var pen = new Pen(Theme.Accent)) g.DrawLine(pen, X(marker), p.Top, X(marker), p.Bottom);
+        }
+    }
 }

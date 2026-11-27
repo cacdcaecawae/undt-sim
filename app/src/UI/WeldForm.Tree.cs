@@ -11,13 +11,15 @@ namespace UndtSim
 {
     partial class WeldForm
     {
-        const string MixedHint = "纯单波型正演，当前视图包含其他波型";
-        bool mixed;          // 多视图大图里有纯单波型正演算不出来的视图（提示）
+        const string MixedHint = "仿真波型是「仅主波」，当前视图包含其他波型";
+        bool mixed;          // 多视图大图里有「仅主波」正演算不出来的视图（提示）
         int nodeHot = -1;    // 选中节点对应的洋红高亮（HotPlate …）
 
         void WireTree()
         {
             tree.Selected += () => { nodeHot = HotOf(tree.Stage, tree.Flaw); fieldHot = -1; Hot(nodeHot); ShowProps(); };
+            tree.Picked += () => FoldProps(false);   // 属性面板收着：点模型树任一节点（包括已选中的那个）就展开
+            tree.Fold.Click += (s, e) => FoldTree(!tree.Compact);
             tree.AddFlaw += kind => BeginInvoke((Action)(() => AddFlaw(kind)));   // 菜单可能是属性页上「新增缺陷」弹的：等菜单关了再重建属性页
             tree.CopyFlaw += CopyFlaw;
             tree.ToggleFlaw += k =>

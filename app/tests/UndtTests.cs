@@ -38,6 +38,7 @@ static class UndtTests
         Validation();
         Edits();
         Config();
+        FmcTraces();
         Live();
         Live3();
         Backends();
@@ -91,8 +92,11 @@ static class UndtTests
         Check(Near(s.ToeX, 1 + 17.55 * Math.Tan(Math.PI / 6), 1e-12), "焊趾 x");
         double x = s.ClampX(0);
         Check(Near(x, s.MaxX, 1e-12) && Near(s.WedgeAt(x).Max(p => p[0]), -s.ToeX, 1e-9), "往焊缝推到头时楔块前端正好在焊趾：" + s.WedgeAt(x).Max(p => p[0]));
-        Check(s.WedgeAt(s.ClampX(-1000)).Min(p => p[0]) >= s.Area[0], "往后推到头时楔块不出成像区");
+        Check(Near(s.WedgeAt(s.ClampX(-1000)).Min(p => p[0]), -WeldSetup.PlateHalf, 1e-9), "往后推到头时楔块后端正好在钢板边：" + s.WedgeAt(s.ClampX(-1000)).Min(p => p[0]));
         Check(s.ClampX(-30) == -30, "默认位置不用夹");
+        // 成像范围只管算哪块图、不管探头（反馈：自定义成像范围 10 ~ 50 时下限跟着范围左沿跑到 +23.8，比焊趾上限 −26 还大，探头被夹到焊缝右边、报「放不下」）
+        var local = new WeldSetup { AutoGrid = false, GridX0 = 10, GridX1 = 50 };
+        Check(local.MinX == s.MinX && local.MaxX == s.MaxX && local.ClampX(-30) == -30 && local.Check() == null, "局部成像范围不动探头上下限：" + local.MinX + " ~ " + local.MaxX + "，" + local.Check());
         // 选角往返（审查 P1-11）：从真实 50° 声线上取点，反算回 50°；z = 1 mm 浅层原来的固定点迭代给 75°
         foreach (double z in new[] { 10.0, 1.0 })
         {
@@ -411,6 +415,15 @@ static class UndtTests
         finally { File.Delete(path); }
     }
 
+    // 原始 FMC 按（发, 收, 时刻）行优先取一道（同 Python simulate_fmc 的形状 (N_tx, N_rx, n_t)）；越界、没有 FMC 给 null；多视图在内存里重合时 FMC 共用一份不拷
+    static void FmcTraces()
+    {
+        var r = new UndtResult { Fmc = Enumerable.Range(0, 2 * 2 * 3).Select(i => (float)i).ToArray(), FmcEl = 2, FmcNt = 3, Views = new float[0][] };
+        Check(r.FmcTrace(1, 0).SequenceEqual(new float[] { 6, 7, 8 }) && r.FmcTrace(0, 1).SequenceEqual(new float[] { 3, 4, 5 }), "FmcTrace：(发, 收) 行优先");
+        Check(r.FmcTrace(2, 0) == null && r.FmcTrace(0, -1) == null && new UndtResult().FmcTrace(0, 0) == null, "FmcTrace：越界、没有 FMC 给 null");
+        Check(ReferenceEquals(r.Fuse(0).Fmc, r.Fmc), "Fuse 换图不拷 FMC");
+    }
+
     static void Live()
     {
         string why = UndtEngine.Check();
@@ -428,6 +441,24 @@ static class UndtTests
             Check(r.FlawsInSection.SequenceEqual(new[] { "#1 未熔合", "#4 气孔" }) && r.InSection.SequenceEqual(new[] { 0, 3 }), "截面内缺陷（内核判的）：" + string.Join(",", r.FlawsInSection));
             Check(r.RayT != null && r.RayT.Length == r.NZ && Near(r.RayExitX * 1e3, s.ExitX(60, s.X), 1e-6) && r.AscanRf != null && r.AscanRf.Length == r.AscanEnv.Length, "A 扫、声线表；入射点和界面算的一致");
             Check(r.Image.Any(v => v > 0) && r.Image.Any(float.IsNaN) && r.Fs >= 25e6 && r.FmcPeak > 0, "扇扫有值、扇区外 NaN；采样率自动");
+            // 原始 FMC 带回界面（抽屉「原始 FMC」页）：无噪声、无混响时 (i, j) 与 (j, i) 互易（GPU 三角函数单精度，按 GPU / CPU 对拍的 1e-4 容差）
+            Check(r.Fmc != null && r.FmcEl == 16 && r.FmcNt > 0 && r.Fmc.Length == 256 * r.FmcNt, "S 扫带回原始 FMC 16 × 16 × n_t：" + r.FmcEl + " × " + r.FmcNt);
+            if (r.Fmc != null)
+            {
+                double peak = r.Fmc.Max(v => Math.Abs(v)), asym = 0;
+                for (int i = 0; i < 16; i++)
+                    for (int j = i + 1; j < 16; j++)
+                    {
+                        float[] a = r.FmcTrace(i, j), b = r.FmcTrace(j, i);
+                        for (int k = 0; k < a.Length; k++) asym = Math.Max(asym, Math.Abs(a[k] - b[k]));
+                    }
+                Console.WriteLine("原始 FMC 互易：max |(i, j) − (j, i)| = " + (asym / peak).ToString("E1") + " × 峰值（" + eng.Backend + "）");
+                Check(peak > 0 && asym <= 1e-4 * peak, "原始 FMC 互易：" + (asym / peak).ToString("E1"));
+            }
+            UndtResult rr = eng.Compute(s.ReferenceJob("sscan"), true);
+            Check(rr.Ok && rr.Fmc == null && rr.FmcPeak > 0, "参考孔不拷 FMC（只用它的峰值）：" + rr.Error);
+            UndtResult bf = eng.Compute(s.Job("beam_field"));
+            Check(bf.Ok && bf.Fmc == null, "声场没有 FMC：" + bf.Error);
             r = eng.Compute(s.Job("tfm"));
             Check(r.Ok && r.Kind == "envelope" && r.Image.Any(v => v > 0), "TFM 应成功：" + r.Error);
             string reference = s.ReferenceKey("multiview_tfm");

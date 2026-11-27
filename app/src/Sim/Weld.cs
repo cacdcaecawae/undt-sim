@@ -322,9 +322,10 @@ namespace UndtSim
             return pts.ToArray();
         }
 
-        /// <summary>探头 x 能放的范围：焊缝楔块前端不压过焊趾、后端不出成像区；平板 / 锻件整个探头在工件上表面（锻件按截面弦宽）。</summary>
+        /// <summary>探头 x 能放的范围，只认工件本身：焊缝楔块前端不压过焊趾、后端不出钢板边；平板 / 锻件整个探头在工件上表面（锻件按截面弦宽）。
+        /// 和成像范围无关：局部成像（探头在焊缝左边 −30、只框焊缝附近 10 ~ 50）时探头本来就在范围外；原来下限挂在成像范围左沿上，范围一缩探头就被夹过焊缝。</summary>
         [ScriptIgnore] public double MaxX { get { return (IsWeld ? -ToeX : Span(Y)[1]) - WedgeAt(0).Max(p => p[0]); } }
-        [ScriptIgnore] public double MinX { get { return (IsWeld ? Area[0] + 5 : Span(Y)[0]) - WedgeAt(0).Min(p => p[0]); } }
+        [ScriptIgnore] public double MinX { get { return Span(Y)[0] - WedgeAt(0).Min(p => p[0]); } }
         public double ClampX(double x) { return Math.Max(MinX, Math.Min(MaxX, x)); }
 
         /// <summary>展开坐标 (x, z)（mm）→ 过入射点打到它的折射角（0.1° 取整）。和内核 sscan_grid 同一判据（SPEC §1.4）：

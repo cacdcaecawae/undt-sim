@@ -268,6 +268,16 @@ namespace UndtSim
         bool Vertical { get { return Orientation == Orientation.Vertical; } }
         bool CanDrag { get { return !Fixed && !Panel1Collapsed && !Panel2Collapsed; } }
 
+        /// <summary>挪分隔条（代替直接赋 SplitterDistance）：夹在 Panel1MinSize ~ 总长 − Panel2MinSize − 分隔条宽 之间；放不下两边最小宽（窗口最小化、缩得极窄）就不动 ——
+        /// 直接赋值这时抛 InvalidOperationException「SplitterDistance must be between Panel1MinSize and Width - Panel2MinSize」（实机最小化窗口时弹过）。</summary>
+        public void SetDistance(int d)
+        {
+            int lo = Panel1MinSize, hi = (Vertical ? Width : Height) - Panel2MinSize - SplitterWidth;
+            if (hi < lo) return;
+            d = Math.Max(lo, Math.Min(hi, d));
+            if (d != SplitterDistance) SplitterDistance = d;
+        }
+
         protected override void OnMouseDown(MouseEventArgs e)
         {
             if (e.Button == MouseButtons.Left && CanDrag && SplitterRectangle.Contains(e.Location))
@@ -288,7 +298,7 @@ namespace UndtSim
             {
                 int max = (Vertical ? Width : Height) - Panel2MinSize - SplitterWidth;
                 int d = Math.Max(Math.Max(Panel1MinSize, DragMin), Math.Min(max, (Vertical ? e.X : e.Y) - grab));
-                if (d != SplitterDistance) Ios.Relayout(FindForm(), () => SplitterDistance = d);
+                if (d != SplitterDistance) Ios.Relayout(FindForm(), () => SetDistance(d));
                 return;
             }
             bool h = CanDrag && SplitterRectangle.Contains(e.Location);

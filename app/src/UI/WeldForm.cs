@@ -1,4 +1,4 @@
-// 仿真工作台（外壳）：顶栏 | 模型树 | 属性面板 | 结果区，最下面一整行底部抽屉（A 扫 / 消息 / 日志）。双击 UndtSim.exe 直接进这里（Program.cs），默认对接焊缝模板。
+// 仿真工作台（外壳）：顶栏 | 模型树 | 属性面板 | 结果区，最下面一整行底部抽屉（A 扫 / 剖线 / 原始 FMC / 消息 / 日志）。模型树、属性面板都能手动收起。双击 UndtSim.exe 直接进这里（Program.cs），默认对接焊缝模板。
 // 按区域拆在几个文件里，是同一个类：几块共用一套参数、帧序号和结果，拆成几个类只会多出互相传话的接口。
 //   WeldForm.cs          外壳：布局、顶栏（文件 ▾、实时 / 手动、▶ 计算、后端）、窄屏、键盘、工程文件、帧序号闭环
 //   WeldForm.Tree.cs     模型树的行（摘要、状态点）、缺陷新增 / 复制 / 启用关闭 / 删除；消息抽屉（参数诊断，点一条跳到节点）
@@ -57,6 +57,7 @@ namespace UndtSim
         Color noticeColor = Theme.Muted;
         int noticeLevel = -1;                                // MessageList.Info / Warning / Failure；提示以上也进消息抽屉
         int treeW, propsW;                                   // 常规布局下模型树、属性面板的宽（窄屏切回来恢复）
+        internal bool treeFolded, propsFolded;               // 用户手动收起的模型树（图标条）/ 属性面板：宽窄屏自动切换时不弹回
         readonly Timer keyTimer = new Timer { Interval = 250 };   // 方向键：停下 0.25 s 再重算（几何马上跟着变）
 
         public WeldForm(WeldSetup initial = null, string path = null)
@@ -102,10 +103,10 @@ namespace UndtSim
                 propsW = Theme.Px(280);
                 cols.Panel1MinSize = ModelTree.CompactWidth;
                 cols.DragMin = Theme.Px(150);
-                cols.SplitterDistance = treeW;
+                cols.SetDistance(treeW);
                 inner.Panel1MinSize = Theme.Px(250);
                 inner.Panel2MinSize = Theme.Px(320);
-                inner.SplitterDistance = propsW;
+                inner.SetDistance(propsW);
                 laidOut = true;
                 ApplyNarrow(IsNarrow);
                 PlaceViews();
@@ -123,12 +124,12 @@ namespace UndtSim
             UpdateState();
         }
 
-        /// <summary>双击 UndtSim.exe 直接进工作台：默认对接焊缝模板；命令行给了工程文件（.undt / 旧 .utweld）就打开它，打不开照常开模板，状态条、消息、日志写原因。</summary>
+        /// <summary>双击 UndtSim.exe 直接进工作台（窗口最大化，还原是 1440×860 居中）：默认对接焊缝模板；命令行给了工程文件（.undt / 旧 .utweld）就打开它，打不开照常开模板，状态条、消息、日志写原因。</summary>
         internal static WeldForm Launch(string path)
         {
             WeldSetup s = null;
             string why = string.IsNullOrEmpty(path) ? null : WeldSetup.TryLoad(path, out s);
-            var f = new WeldForm(why == null ? s : null, why == null ? path : null);
+            var f = new WeldForm(why == null ? s : null, why == null ? path : null) { WindowState = FormWindowState.Maximized };
             if (why != null) f.launchError = "打不开 " + Path.GetFileName(path) + "：" + why;
             return f;
         }
@@ -211,26 +212,51 @@ namespace UndtSim
         // 窄屏：窗口宽 < 1280 或高 < 800（1366×768 这类笔记本屏：宽度够放三栏，高度放不下 160 px 的抽屉和 26 px 行距）
         bool IsNarrow { get { return Width < Theme.Px(1280) || Height < Theme.Px(800); } }
 
-        void CheckNarrow() { if (laidOut && IsNarrow != narrow) ApplyNarrow(!narrow); }
+        void CheckNarrow()
+        {
+            if (WindowState == FormWindowState.Minimized || ClientSize.Width < 100 || ClientSize.Height < 100) return;   // 最小化时只剩标题条那么大，不当窄屏重排；还原时再按真实尺寸来
+            if (laidOut && IsNarrow != narrow) ApplyNarrow(!narrow);
+        }
 
-        /// <summary>窄屏 ↔ 常规：模型树收成 / 展开 40 px 图标条，三维副视图默认收起 / 打开，抽屉默认收起（A 扫迷你条）/ 展开，参数行距 24 / 26（属性页重建）。
-        /// 切过去以后用户再手动打开三维、抽屉照常，下次跨过阈值再按默认来。</summary>
+        /// <summary>窄屏 ↔ 常规：模型树收成 / 展开 40 px 图标条（用户手动收起的回到常规也不展开），三维副视图默认收起 / 打开，抽屉默认收起（A 扫迷你条）/ 展开，
+        /// 参数行距 24 / 26（属性页重建）。切过去以后用户再手动打开三维、抽屉、模型树照常，下次跨过阈值再按默认来。</summary>
         void ApplyNarrow(bool on)
         {
-            if (on && !tree.Compact && cols.SplitterDistance > ModelTree.CompactWidth + 2) treeW = cols.SplitterDistance;
             narrow = on;
             maxed = -1;
             Ios.Relayout(this, () =>
             {
-                tree.Compact = on;
-                cols.Fixed = on;
-                cols.SplitterDistance = on ? ModelTree.CompactWidth : treeW;
+                SetTreeCompact(on || treeFolded);
                 show3d = !on;
                 view3dBar.Set(0, show3d);
                 ShowPanes();
                 drawer.Open = !on;
             });
             ShowProps();
+        }
+
+        /// <summary>模型树完整 ↔ 40 px 图标条（收起前记下完整宽度，展开时回到它）。</summary>
+        void SetTreeCompact(bool on)
+        {
+            if (on && !tree.Compact && cols.SplitterDistance > ModelTree.CompactWidth + 2) treeW = cols.SplitterDistance;
+            tree.Compact = on;
+            cols.Fixed = on;
+            cols.SetDistance(on ? ModelTree.CompactWidth : treeW);
+        }
+
+        /// <summary>模型树标题行的 ‹ / ›：用户手动收成图标条 / 展开（记住：窄屏切回常规时不把收起的弹回来）。</summary>
+        internal void FoldTree(bool fold)
+        {
+            treeFolded = fold;
+            Ios.Relayout(this, () => SetTreeCompact(fold));
+        }
+
+        /// <summary>属性面板标题栏的 ‹ 收起（结果区占过来）；点模型树任一节点（包括已选中的）展开。宽窄屏切换、放大还原都不动这个选择。</summary>
+        internal void FoldProps(bool fold)
+        {
+            if (propsFolded == fold) return;
+            propsFolded = fold;
+            ShowPanes();
         }
 
         // ---------------- 参数 → 内核：帧序号闭环 ----------------
@@ -300,10 +326,8 @@ namespace UndtSim
             view.InSection = null;   // 截面内缺陷先按几何估，等当前帧回来再换内核判的
             if (!stale && result != null)
             {
-                stale = view.Stale = ascan.Stale = grid.Stale = true;
-                ascan.Invalidate();
+                stale = view.Stale = grid.Stale = drawer.Stale = true;   // 抽屉里 A 扫、剖线、原始 FMC 一起灰
                 grid.Invalidate();
-                drawer.Invalidate();
                 SetSection();
             }
             stale = true;

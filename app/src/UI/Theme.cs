@@ -114,6 +114,17 @@ namespace UndtSim
             g.SmoothingMode = old;
         }
 
+        /// <summary>横向小箭头 ‹ / ›（left = ‹），中心 (cx, cy)：侧栏收起 / 展开。</summary>
+        public static void Arrow(Graphics g, float cx, float cy, Color c, bool left)
+        {
+            SmoothingMode old = g.SmoothingMode;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            float d = left ? Px(2) : -Px(2);
+            using (var p = new Pen(c, Math.Max(1.5f, K * 1.6f)) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+                g.DrawLines(p, new[] { new PointF(cx + d, cy - Px(4)), new PointF(cx - d, cy), new PointF(cx + d, cy + Px(4)) });
+            g.SmoothingMode = old;
+        }
+
         const TextFormatFlags One = TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix;
 
         /// <summary>一排读数「灰字标签 值  灰字标签 值 …」（标签可空），第 key 个值蓝色、其余正文色；从 x 往右画到 maxRight 为止（放不下的整段不画，数字打省略号会看错）。
@@ -329,6 +340,38 @@ namespace UndtSim
         }
 
         protected override void Dispose(bool disposing) { if (disposing) tip.Dispose(); base.Dispose(disposing); }
+    }
+
+    /// <summary>侧栏标题栏上的小 ‹ / › 按钮（模型树收成图标条 / 展开、属性面板收起）：平时只有一个灰箭头，悬停浅灰圆角底。</summary>
+    class FoldButton : Control
+    {
+        bool shrink = true, hover;
+
+        public FoldButton()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            Size = new Size(Theme.Px(22), Theme.Px(22));
+            Cursor = Cursors.Hand;
+            AccessibleRole = AccessibleRole.PushButton;
+            AccessibleName = "收起";
+        }
+
+        /// <summary>‹（收起）还是 ›（展开）。</summary>
+        public bool Shrink { get { return shrink; } set { shrink = value; AccessibleName = value ? "收起" : "展开"; Invalidate(); } }
+
+        /// <summary>测试用：点一下（走 Click 事件）。</summary>
+        internal void PerformClick() { OnClick(EventArgs.Empty); }
+
+        protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { hover = false; Invalidate(); base.OnMouseLeave(e); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Color back = Parent != null ? Parent.BackColor : Theme.Panel;
+            if (hover) Theme.FillRound(e.Graphics, this, ClientRectangle, Theme.CtlRadius, Theme.Shade(back, 0.06f), Color.Empty);
+            else e.Graphics.Clear(back);
+            Theme.Arrow(e.Graphics, Width / 2f, Height / 2f, hover ? Theme.Text : Theme.Axis, shrink);
+        }
     }
 
     /// <summary>结果区底下的状态条：左边状态（「实时 · GPU · 28 ms · 最新」，各段自己的颜色）和一条提示（橙 / 红 / 绿字），右边读数（灰字标签 + 值，关键值蓝色）。</summary>

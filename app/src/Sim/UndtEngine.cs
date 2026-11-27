@@ -182,12 +182,14 @@ namespace UndtSim
         public float[][] Views;            // 和 ViewIds 一一对应，每张 nz × nx（包络，z > T 为 NaN）；没要分图为 null
         public double FmcMs, TotalMs;      // 内核里算 FMC 的时间（命中缓存为 0）、内核总耗时
         public double RoundMs;             // 界面这边量的整次调用时间
+        public float[] Fmc;                // 原始 FMC（含混响、噪声）：FmcEl × FmcEl × FmcNt，(发, 收, 时刻) 行优先（同 Python simulate_fmc），第 k 点时刻 T0 + k / Fs；
+        public int FmcEl, FmcNt;           //   声场模式、参考孔没有（null）。float 存：64 阵元、n_t ≈ 2000 一帧约 32 MB（估算），double 要翻倍
         static readonly string[] Kinds = { "envelope", "rf", "field_cw", "field_rf" };
 
         public static UndtResult Fail(string error) { return new UndtResult { Error = error }; }
 
-        /// <summary>内核写的结果 → 托管数组（指针指向 ctx 内部缓冲，下次 compute 前拷走）。</summary>
-        internal static UndtResult From(int rc, ref UndtResultNative o, UndtRequest q)
+        /// <summary>内核写的结果 → 托管数组（指针指向 ctx 内部缓冲，下次 compute 前拷走）。keepFmc：连原始 FMC 一起拷（参考孔不要）。</summary>
+        internal static UndtResult From(int rc, ref UndtResultNative o, UndtRequest q, bool keepFmc)
         {
             if (rc == UndtNative.Cancelled) return new UndtResult { Cancelled = true, Error = "已取消" };
             if (rc != UndtNative.Ok)
@@ -230,7 +232,28 @@ namespace UndtSim
                 r.Views = new float[o.n_views][];
                 for (int k = 0; k < o.n_views; k++) { r.Views[k] = new float[np]; Marshal.Copy(new IntPtr(o.view_images.ToInt64() + 4L * k * np), r.Views[k], 0, np); }
             }
+            if (keepFmc && o.fmc != IntPtr.Zero && o.n_el > 0 && o.n_t > 0)
+            {
+                int ne = o.n_el, nt = o.n_t;
+                r.Fmc = new float[(long)ne * ne * nt];
+                var row = new double[nt];   // 一道一道拷：不整块拷成 double 再转（64 阵元要多占 80 MB）
+                for (int k = 0; k < ne * ne; k++)
+                {
+                    Marshal.Copy(new IntPtr(o.fmc.ToInt64() + 8L * k * nt), row, 0, nt);
+                    for (int i = 0; i < nt; i++) r.Fmc[(long)k * nt + i] = (float)row[i];
+                }
+                r.FmcEl = ne; r.FmcNt = nt;
+            }
             return r;
+        }
+
+        /// <summary>发 tx、收 rx（都从 0 起）那一道原始 FMC（拷一份，FmcNt 点）；没有 FMC 或越界返回 null。</summary>
+        public float[] FmcTrace(int tx, int rx)
+        {
+            if (Fmc == null || tx < 0 || rx < 0 || tx >= FmcEl || rx >= FmcEl) return null;
+            var a = new float[FmcNt];
+            Array.Copy(Fmc, ((long)tx * FmcEl + rx) * FmcNt, a, 0, FmcNt);
+            return a;
         }
 
         /// <summary>多视图分图里 mask 选中的视图逐像素取大（内核按 view_mask 出的 image 就是这样合的，SPEC §10.1），峰值跟着重算；不调内核。
@@ -354,7 +377,7 @@ namespace UndtSim
                     UndtResultNative o;
                     int rc = UndtNative.undt_compute(reference ? refCtx : ctx, ref job, out o);
                     if (!reference) Backend = UndtNative.Utf8(UndtNative.undt_backend_info(ctx));
-                    UndtResult r = UndtResult.From(rc, ref o, q);
+                    UndtResult r = UndtResult.From(rc, ref o, q, !reference);
                     r.RoundMs = sw.Elapsed.TotalMilliseconds;
                     if (r.Ok) Computed++;
                     return r;

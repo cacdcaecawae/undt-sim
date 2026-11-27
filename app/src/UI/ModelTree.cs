@@ -2,6 +2,7 @@
 // 每行：阶段图标、名字、灰色短摘要（不展开也看得到关键值）、最右边状态点：绿 ✓ 最新 / 橙 ● 改过还没算（手动模式）/ 红 ⚠ 参数不合理 / 空心 ○ 缺陷关闭。
 // 选中整行浅蓝底；「缺陷」行尾一个 ＋（新增），缺陷上右键：新增、复制、启用 / 关闭、删除；↑ / ↓ 换节点，Delete 删缺陷。
 // 窄屏（Compact）收成 40 px 的竖图标条：5 个阶段图标（有 ⚠ / ● 时右上角一个小点），悬停写名字和摘要，点了属性面板切到那一阶段。
+// 标题行右头一个 ‹（收成图标条），图标条顶上一个 ›（展开）：大屏也能手动收起，给结果区让地方（工作台记住用户收起的，宽窄屏切换时不弹回）。
 // 行由工作台按参数和诊断给（WeldForm.RefreshTree），这里只管画、点、键盘和右键菜单。
 using System;
 using System.Collections.Generic;
@@ -34,6 +35,10 @@ namespace UndtSim
 
         /// <summary>选中变了（点、键盘、Select）：工作台换属性页、换洋红高亮。</summary>
         public event Action Selected;
+        /// <summary>点了一行 / 一个图标（包括已选中的那个）、键盘换行：属性面板收着时工作台把它展开。</summary>
+        public event Action Picked;
+        /// <summary>标题行的 ‹ / ›：工作台收起 / 展开模型树。</summary>
+        internal readonly FoldButton Fold = new FoldButton();
         /// <summary>新增（缺陷种类下标）、复制 / 启用关闭 / 删除（缺陷下标）。</summary>
         public event Action<int> AddFlaw, CopyFlaw, ToggleFlaw, DeleteFlaw;
 
@@ -44,13 +49,35 @@ namespace UndtSim
             TabStop = true;
             AccessibleRole = AccessibleRole.Outline;
             AccessibleName = "模型树";
+            Controls.Add(Fold);
+            tip.SetToolTip(Fold, "收起模型树");
+        }
+
+        // 完整时在标题行右头（和状态点一列），图标条时在标题行正中
+        void PlaceFold()
+        {
+            int s = Fold.Width;
+            Fold.Location = new Point(compact ? (Width - s) / 2 : Width - Theme.Px(8) - s, (TitleH - s) / 2);
         }
 
         public int Stage { get { return Rows.Count > 0 ? Rows[sel].Stage : 0; } }
         public int Flaw { get { return Rows.Count > 0 ? Rows[sel].Flaw : -1; } }
 
-        /// <summary>窄屏的 40 px 图标条。</summary>
-        public bool Compact { get { return compact; } set { if (compact == value) return; compact = value; scroll = 0; hover = -1; Invalidate(); } }
+        /// <summary>40 px 图标条（窄屏自动、‹ 手动）。</summary>
+        public bool Compact
+        {
+            get { return compact; }
+            set
+            {
+                if (compact == value) return;
+                compact = value;
+                scroll = 0; hover = -1;
+                Fold.Shrink = !value;
+                tip.SetToolTip(Fold, value ? "展开模型树" : "收起模型树");
+                PlaceFold();
+                Invalidate();
+            }
+        }
         public static int CompactWidth { get { return Theme.Px(40); } }
 
         public static int TitleH { get { return Theme.Px(34); } }
@@ -98,6 +125,7 @@ namespace UndtSim
             Describe();
             Invalidate();
             if (changed) { var h = Selected; if (h != null) h(); }
+            var p = Picked; if (p != null) p();   // 点已选中的那行也发：选中没变，不重建属性页
         }
 
         void Describe() { AccessibleDescription = Rows.Count > 0 ? Rows[sel].Text + " " + Rows[sel].Summary : ""; }
@@ -116,9 +144,10 @@ namespace UndtSim
 
         Rectangle PlusRect(int i) { Rectangle r = RowRect(i); int s = Theme.Px(20); return new Rectangle(Width - Theme.Px(30) - s, r.Y + (RowH - s) / 2, s, s); }
 
-        Rectangle CellRect(int stage) { return new Rectangle(0, Theme.Px(8) + stage * CellH, Width, CellH); }
+        // 图标条：标题行（放 ›）下面一格一个阶段
+        Rectangle CellRect(int stage) { return new Rectangle(0, Top0 + stage * CellH, Width, CellH); }
 
-        int StageAt(Point p) { int y = p.Y - Theme.Px(8); return y >= 0 && y / CellH < Names.Length ? y / CellH : -1; }
+        int StageAt(Point p) { int y = p.Y - Top0; return y >= 0 && y / CellH < Names.Length ? y / CellH : -1; }
 
         /// <summary>某一行在控件里的位置（测试拿来点）；窄屏时是那个阶段的图标格。</summary>
         internal Rectangle RowBounds(int stage, int flaw) { return compact ? CellRect(stage) : RowRect(Math.Max(0, Find(stage, flaw))); }
@@ -172,7 +201,7 @@ namespace UndtSim
             ClampScroll();
         }
 
-        protected override void OnResize(EventArgs e) { base.OnResize(e); ClampScroll(); }
+        protected override void OnResize(EventArgs e) { base.OnResize(e); ClampScroll(); PlaceFold(); }
 
         // ---------------- 鼠标、键盘 ----------------
 
@@ -339,6 +368,7 @@ namespace UndtSim
 
         void PaintCompact(Graphics g)
         {
+            using (var p = new Pen(Theme.Border)) g.DrawLine(p, 0, TitleH - 1, Width, TitleH - 1);   // 和属性面板的标题栏一条线
             int ic = Theme.Px(18), box = Theme.Px(30);
             for (int s = 0; s < Names.Length; s++)
             {

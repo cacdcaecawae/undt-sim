@@ -13,6 +13,7 @@ namespace UndtSim
     {
         Panel propTitle, propHost;
         internal Label propNote;
+        internal readonly FoldButton propFold = new FoldButton();   // 标题栏右头的 ‹：收起属性面板（点模型树任一节点展开）
         internal string propText = "";
         internal PropPage page;
         int pStage;                  // 正在建的页属于哪个节点（改了它记「改过」）
@@ -34,10 +35,14 @@ namespace UndtSim
             propTitle = new Panel { Dock = DockStyle.Top, Height = ModelTree.TitleH, BackColor = Theme.Panel };
             propTitle.Paint += (s, e) =>
             {
-                TextRenderer.DrawText(e.Graphics, propText, Theme.Head, new Rectangle(Theme.Px(12), 0, propTitle.Width - Theme.Px(16), propTitle.Height), Theme.Text,
+                TextRenderer.DrawText(e.Graphics, propText, Theme.Head, new Rectangle(Theme.Px(12), 0, propFold.Left - Theme.Px(16), propTitle.Height), Theme.Text,
                     TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
                 using (var pen = new Pen(Theme.Border)) e.Graphics.DrawLine(pen, 0, propTitle.Height - 1, propTitle.Width, propTitle.Height - 1);
             };
+            propTitle.Controls.Add(propFold);
+            propTitle.Resize += (s, e) => propFold.Location = new Point(propTitle.Width - Theme.Px(8) - propFold.Width, (propTitle.Height - propFold.Height) / 2);
+            propFold.Click += (s, e) => FoldProps(true);
+            toolTip.SetToolTip(propFold, "收起属性面板（点模型树任一节点展开）");
             propHost = new Panel { Dock = DockStyle.Fill, AutoScroll = true, BackColor = Theme.Panel };
             Ios.Modern(propHost);
             propNote = new Label { Dock = DockStyle.Bottom, AutoSize = false, Height = 0, ForeColor = Theme.Red, Padding = new Padding(Theme.Px(10), Theme.Px(7), Theme.Px(10), Theme.Px(8)) };
@@ -165,14 +170,14 @@ namespace UndtSim
             page.Add(new Control[] { Lbl(name) }, right.ToArray());
         }
 
-        Segmented Seg(string name, string[] items, int sel, Action<int> set)
+        Segmented Seg(string name, string[] items, int sel, Action<int> set, Func<string> tip = null)
         {
             var seg = new Segmented(items) { Height = CtlH };
             seg.Set(sel);
             int st = pStage;
             WeldFlaw fl = pFlaw;
             seg.Changed += i => { set(i); Edit(st, fl); };
-            page.Add(new Control[] { Lbl(name) }, new Control[] { seg, Unit("") });
+            page.Add(Named(name, tip), new Control[] { seg, Unit("") });
             return seg;
         }
 
@@ -365,7 +370,9 @@ namespace UndtSim
             Head("散射与回波");
             speckleDrop = Drop("晶粒散斑", WeldSetup.SpeckleNames, s.Speckle, i => s.Speckle = i);
             Switch("底面回波", s.Backwall, v => s.Backwall = v);
-            Seg("波型", new[] { "全波型", "纯单波型" }, s.AllModes ? 0 : 1, i => s.AllModes = i == 0);
+            // 原来叫「波型」，和探头页的「主波型（横波 / 纵波）」混：这里管的是正演里算不算伴生波和 L↔T 转换，不是选横波还是纵波
+            Seg("仿真波型", new[] { "全波型", "仅主波" }, s.AllModes ? 0 : 1, i => s.AllModes = i == 0,
+                () => "探头的「主波型」决定聚焦法则和成像用哪种波速；这里的「仿真波型」决定 FMC 正演是否同时算伴生波和 L↔T 波型转换。「仅主波」只用来排查伪像、做对照");
             Row("底面粗糙度", "µm", s.Roughness, 0, 500, v => s.Roughness = v, -1);
             if (s.HasWedge) Switch("楔块混响", s.Reverb, v => s.Reverb = v, Num(s.ReverbDb, -80, 0, v => s.ReverbDb = v), "dB");
             Head("电子噪声");

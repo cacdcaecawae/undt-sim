@@ -2,7 +2,7 @@
 //   工具条：[S 扫 | TFM | 多视图 | 声场]、[包络 | 射频]（只 S 扫）、[单图 | 小图墙] + 融合 ⌄ + 全选（只多视图）…… [固定 | 归一]、动态范围 dB、导出、三维开关；放不下时右边起逐个收成「一格 + ⌄」。
 //   主视图截面成像（S 扫 / TFM / 多视图 / 声场叠在工件截面几何上），副视图三维（可折叠，分隔条可拖；双击任一视图放大 / 还原）。
 //   小图墙只是结果区内部换布局：截面那一格左右分成小图墙 | 融合大图（单击勾选进融合、双击单看，都在内存里合、不调内核），不动三维和窗口其它部分。
-//   底下状态条：左边「实时 · GPU · 28 ms · 最新」，右边峰值读数（灰字标签 + 蓝色关键值）。A 扫在底部抽屉里，和截面十字光标联动。
+//   底下状态条：左边「实时 · GPU · 28 ms · 最新」，右边峰值读数（灰字标签 + 蓝色关键值）。底部抽屉里的 A 扫（只 S 扫）、横 / 竖剖线和截面十字光标联动，原始 FMC 按阵元对看。
 using System;
 using System.Drawing;
 using System.Linq;
@@ -261,14 +261,17 @@ namespace UndtSim
             if (mx != mixed) { mixed = mx; UpdateState(); RefreshMessages(); }
         }
 
-        // S 扫才有「包络 | 射频」；声场只按每帧归一（没有参考孔）；多视图才有「单图 | 小图墙」
+        // S 扫才有「包络 | 射频」；声场只按每帧归一（没有参考孔）；多视图才有「单图 | 小图墙」。
+        // 所选角度的主声线、单击选角、抽屉里的「A 扫」都是 S 扫（和声场）的概念：TFM / 多视图不画声线，抽屉没有 A 扫、默认看剖线；声场没有 FMC
         void ApplyMode()
         {
             int m = modeSeg.Selected;
             SetLayout();
             dispSeg.Visible = m == 0;
             gainSeg.Visible = m < 3;
-            ascan.EmptyText = m == 3 ? "声场没有 A 扫" : "A 扫";
+            view.ShowRay = m == 0 || m == 3;
+            view.Invalidate();
+            drawer.SetMode(m == 0, m != 3);
         }
 
         /// <summary>小图墙开 / 关：只是截面那一格左右分栏（左小图、右大图），三维和窗口其它部分不动。关的时候「全不选」那种空融合退回原来的勾选。</summary>
@@ -293,7 +296,7 @@ namespace UndtSim
             Orientation o = stack > side ? Orientation.Horizontal : Orientation.Vertical;
             if (o == imgSplit.Orientation && !split) return;
             imgSplit.Orientation = o;
-            imgSplit.SplitterDistance = (o == Orientation.Vertical ? imgSplit.Width : imgSplit.Height) / 2;   // 分隔条能拖
+            imgSplit.SetDistance((o == Orientation.Vertical ? imgSplit.Width : imgSplit.Height) / 2);   // 分隔条能拖
         }
 
         internal void ToggleMax(int which) { maxed = maxed == which ? -1 : which; ShowPanes(); }
@@ -302,7 +305,7 @@ namespace UndtSim
         void ShowPanes()
         {
             bool side = maxed < 0, v2 = maxed != 1, v3 = maxed == 1 || maxed < 0 && show3d;
-            Ios.Relayout(this, () => { Collapse(cols, !side, false); Collapse(inner, !side, false); Collapse(viewSplit, !v2, !v3); PlaceViews(); }, false);
+            Ios.Relayout(this, () => { Collapse(cols, !side, false); Collapse(inner, !side || propsFolded, false); Collapse(viewSplit, !v2, !v3); PlaceViews(); }, false);
             if (Visible) BeginInvoke((Action)scene.Fit);
         }
 
@@ -322,7 +325,7 @@ namespace UndtSim
         {
             if (placedViews || !laidOut || viewSplit.Panel1Collapsed || viewSplit.Panel2Collapsed || viewSplit.Width < Theme.Px(300)) return;
             viewSplit.Panel1MinSize = viewSplit.Panel2MinSize = Theme.Px(120);
-            viewSplit.SplitterDistance = viewSplit.Width * 58 / 100;
+            viewSplit.SetDistance(viewSplit.Width * 58 / 100);
             placedViews = true;
         }
 
@@ -337,6 +340,8 @@ namespace UndtSim
             view.EmptyText = why;
             view.SetResult(null, false, double.NaN, rangeBox.Value);
             ascan.SetTrace(null, 0, 1, false);
+            drawer.SetFmc(null, false);
+            ShowProfiles();
             scene.SetLayer(Scene3D.Result, null);
             ShowGrid();
             stateBar.SetReadout(null, null, -1);
@@ -363,6 +368,7 @@ namespace UndtSim
             if (double.IsNaN(view.CursorX)) { view.CursorX = r.PeakX * 1e3; view.CursorZ = r.PeakZ * 1e3; }
             if (r.AscanRf != null) ascan.SetTrace(r.AscanRf, r.AscanT0 * 1e6, r.AscanDt * 1e6, stale, r.AscanEnv);   // 采集窗起点自动（t0 > 0）：时间轴从 AscanT0 起
             else ascan.SetTrace(null, 0, 1, false);
+            drawer.SetFmc(r, stale);
             LinkAscan();
             SetSection();
             ShowGrid();
@@ -408,9 +414,10 @@ namespace UndtSim
 
         double RealDepth(double z) { return z <= setup.T ? z : 2 * setup.T - z; }
 
-        // 读数：结果区状态条右边是峰值（灰字标签 + 蓝色关键值）；抽屉标签条右边是 A 扫光标的深度、时刻、幅值
+        // 读数：结果区状态条右边是峰值（灰字标签 + 蓝色关键值）；抽屉标签条右边是十字光标的深度、（S 扫）A 扫时刻、幅值。剖线页跟着光标
         void ShowInfo()
         {
+            ShowProfiles();
             UndtResult r = result;
             if (r == null) return;
             double reference = Reference(r);
@@ -420,13 +427,49 @@ namespace UndtSim
             else if (!double.IsNaN(reference) && r.Kind != "rf")
                 stateBar.SetReadout(new[] { "峰值", "x", "z" }, new[] { Theme.Num(20 * Math.Log10(r.PeakValue / reference), "+0.0;-0.0") + " dB", mm(r.PeakX * 1e3), mm(r.PeakZ * 1e3) + " mm" }, 0);
             else stateBar.SetReadout(new[] { "峰值 x", "z" }, new[] { mm(r.PeakX * 1e3), mm(r.PeakZ * 1e3) + " mm" }, -1);
-            if (r.AscanRf == null) { drawer.Title = "A 扫"; drawer.SetReadout(null, null, -1); return; }
-            drawer.Title = "A 扫 " + Theme.Num(r.Angle, "0.#") + "°";
-            double t = ascan.CursorTime;
-            if (double.IsNaN(t) || double.IsNaN(view.CursorZ)) { drawer.SetReadout(null, null, -1); return; }
-            double v = CursorValue(view.CursorX, view.CursorZ);
-            if (double.IsNaN(v)) drawer.SetReadout(new[] { "深度", "" }, new[] { mm(RealDepth(view.CursorZ)) + " mm", Theme.Num(t, "0.00") + " µs" }, 0);
-            else drawer.SetReadout(new[] { "深度", "", "幅值" }, new[] { mm(RealDepth(view.CursorZ)) + " mm", Theme.Num(t, "0.00") + " µs", r.Kind == "rf" ? Theme.Num(v, "0.00") : Theme.Num(v, "0.0") + " dB" }, 0);
+            drawer.Title = r.AscanRf != null ? "A 扫 " + Theme.Num(r.Angle, "0.#") + "°" : "A 扫";
+            if (double.IsNaN(view.CursorZ)) { drawer.SetReadout(null, null, -1); return; }
+            double t = r.Mode == "sscan" && r.AscanRf != null ? ascan.CursorTime : double.NaN, v = CursorValue(view.CursorX, view.CursorZ);   // A 扫时刻只有 S 扫有
+            var labels = new System.Collections.Generic.List<string> { "深度" };
+            var values = new System.Collections.Generic.List<string> { mm(RealDepth(view.CursorZ)) + " mm" };
+            if (!double.IsNaN(t)) { labels.Add(""); values.Add(Theme.Num(t, "0.00") + " µs"); }
+            if (!double.IsNaN(v)) { labels.Add("幅值"); values.Add(r.Kind == "rf" ? Theme.Num(v, "0.00") : Theme.Num(v, "0.0") + " dB"); }
+            drawer.SetReadout(labels.ToArray(), values.ToArray(), 0);
+        }
+
+        /// <summary>剖线页：过十字光标的那一行（横剖线，固定 z）和那一列（竖剖线，固定 x），直接从当前帧图像里切（不调内核），
+        /// 纵轴和主图同一套 dB（固定增益上沿 +6 dB、相对参考孔；归一上沿 0 dB、相对这一帧最大值；跨度 = 动态范围）。光标不在成像网格里那张空着。</summary>
+        void ShowProfiles()
+        {
+            UndtResult r = result;
+            ProfileView h = drawer.RowProfile, c = drawer.ColProfile;
+            int iz = -1, ix = -1;
+            if (r != null && !double.IsNaN(view.CursorX))
+            {
+                iz = (int)Math.Round((view.CursorZ / 1e3 - r.Z0) / r.DZ);
+                ix = (int)Math.Round((view.CursorX / 1e3 - r.X0) / r.DX);
+            }
+            bool inRow = iz >= 0 && iz < (r != null ? r.NZ : 0), inCol = ix >= 0 && ix < (r != null ? r.NX : 0);
+            h.EmptyText = c.EmptyText = r == null ? "剖线" : "光标不在成像范围里";
+            if (r == null || !inRow) h.Set("", "", null, 0, 1, 1, 0, 40, double.NaN, false);
+            if (r == null || !inCol) c.Set("", "", null, 0, 1, 1, 0, 40, double.NaN, false);
+            if (r == null || !inRow && !inCol) return;
+            double refValue = FixedGain && r.Mode != "beam_field" ? Reference(r) : double.NaN;
+            bool fixedGain = refValue > 0;   // 和 WeldView.Render 一样：参考孔还没算好就按这一帧最大值归一
+            double reference = fixedGain ? refValue : r.MaxAbs, top = fixedGain ? 6 : 0;
+            Func<double, string> mm = d => Theme.Num(d, "0.0") + " mm";
+            if (inRow)
+            {
+                var row = new float[r.NX];
+                Array.Copy(r.Image, iz * r.NX, row, 0, r.NX);
+                h.Set("横剖线 z = " + mm(view.CursorZ), "x (mm)", row, r.X0 * 1e3, r.DX * 1e3, reference, top, rangeBox.Value, view.CursorX, stale);
+            }
+            if (inCol)
+            {
+                var col = new float[r.NZ];
+                for (int i = 0; i < r.NZ; i++) col[i] = r.Image[i * r.NX + ix];
+                c.Set("竖剖线 x = " + mm(view.CursorX), "z (mm)", col, r.Z0 * 1e3, r.DZ * 1e3, reference, top, rangeBox.Value, view.CursorZ, stale);
+            }
         }
     }
 }

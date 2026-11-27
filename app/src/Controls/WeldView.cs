@@ -1,6 +1,7 @@
 // 截面成像：深色截面（上表面、底面、底面以下展开的二次波镜像区、工件侧边、坡口实线 / 镜像虚线、截面内缺陷、楔块或接触式探头和阵元、所选角度的主声线）上
 // 叠 undt.dll 算的成像矩阵（S 扫 / TFM / 多视图 / 声场；NaN = 没数据，透明），按真实尺寸比例画、双线性插值；参数变了、新帧还没回来时画成灰的（过期）。
-// 操作：单击工件里一点 = 选过那点的折射角（重算）；按住楔块左右拖 = 挪探头（每动一下都发给内核，内核只算最新一帧）；
+// 画面包住成像范围和探头：局部成像时探头在范围外也看得见、拖得动，范围比画面里的工件窄时细虚线框出来。
+// 操作：单击工件里一点 = 选过那点的折射角（重算；只在 S 扫、声场，和主声线一起）；按住楔块左右拖 = 挪探头（每动一下都发给内核，内核只算最新一帧）；
 //       拖十字光标看读数（只在界面这边动，不重算，和下面的 A 扫时间光标联动）。光标靠拖线，不是点哪跳哪。
 using System;
 using System.Drawing;
@@ -22,8 +23,10 @@ namespace UndtSim
         public double CursorX = double.NaN, CursorZ = double.NaN; // 十字光标（mm，展开坐标）
         public string EmptyText = "";
         public bool Stale;                                        // 参数 / 位置已经变了、新一帧还没回来：图像画成半透明的灰
+        public bool ShowRay = true;                               // 所选角度的主声线、单击选角：只有 S 扫和声场有（TFM / 多视图不按角度扫，画了会误导）
         public int[] InSection;                                   // 截面内缺陷在 Setup.Flaws 里的下标（内核判的）；null = 还没有当前帧，按 WeldFlaw.InSection 估
         double dragX = double.NaN, grabX, grabSetupX;             // 正在拖的探头位置
+        RectangleF? hold;                                         // 拖楔块时冻住画面范围：范围跟着楔块变，鼠标 → 世界坐标就边拖边变（楔块越拖越快）；松手再重排
         bool dragCX, dragCZ;                                      // 正在拖光标的竖线 / 横线
         Point down = new Point(-1, -1);
         public event Action<double> AngleClicked, ProbeMoved;
@@ -98,14 +101,15 @@ namespace UndtSim
         // ---------------- 坐标 ----------------
 
         const int Left0 = 30, Bottom0 = 24, Top0 = 6, Right0 = 8;   // 刻度留边（Px 之前）
-        /// <summary>画的范围（mm）：x、z 按成像范围（Setup.Area，和内核网格、三维截面贴图同一个），上面留出楔块 / 探头的高度。</summary>
-        RectangleF World
+        /// <summary>画的范围（mm）：包住成像范围（Setup.Area，和内核网格、三维截面贴图同一个）和楔块 / 探头（楔块外留 4 mm）。</summary>
+        internal RectangleF World
         {
             get
             {
+                if (hold.HasValue) return hold.Value;
                 double[] a = Setup.Area;
-                double above = -Setup.WedgeAt(0).Min(p => p[1]) + 4;
-                return RectangleF.FromLTRB((float)a[0], (float)-above, (float)a[1], (float)(a[3] + 1));
+                double[][] w = Setup.WedgeAt(Setup.X);
+                return RectangleF.FromLTRB((float)Math.Min(a[0], w.Min(p => p[0]) - 4), (float)(w.Min(p => p[1]) - 4), (float)Math.Max(a[1], w.Max(p => p[0]) + 4), (float)(a[3] + 1));
             }
         }
 
@@ -134,10 +138,11 @@ namespace UndtSim
             Graphics g = e.Graphics;
             g.Clear(BackColor);
             WeldSetup s = Setup;
-            double T = s.T, x0 = s.Area[0], x1 = s.Area[1], zb = s.Area[3];   // zb：成像范围的下沿（展开坐标）
-            double[] span = s.Span(s.Y);
-            float pl = (float)Math.Max(x0, span[0]), pr = (float)Math.Min(x1, span[1]);   // 工件在这个截面上（成像范围里）的左右边
-            RectangleF plot = ScreenRect(World), part = ScreenRect(RectangleF.FromLTRB(pl, 0, pr, (float)Math.Min(zb, 2 * T)));
+            RectangleF world = World;
+            double[] area = s.Area, span = s.Span(s.Y);
+            double T = s.T, x0 = world.Left, x1 = world.Right, zb = area[3];   // x0 ~ x1：画面的左右边；zb：成像范围的下沿（展开坐标）
+            float pl = (float)Math.Max(x0, span[0]), pr = (float)Math.Min(x1, span[1]);   // 工件在这个截面上（画面里）的左右边
+            RectangleF plot = ScreenRect(world), part = ScreenRect(RectangleF.FromLTRB(pl, 0, pr, (float)Math.Min(zb, 2 * T)));
             g.SmoothingMode = SmoothingMode.AntiAlias;
             using (var path = Theme.Round(plot, Theme.PanelRadius))
             {
@@ -205,9 +210,17 @@ namespace UndtSim
             using (var pen = HotWedge ? new Pen(Theme.Mark, 2.2f * Theme.K) : new Pen(WedgeLine, 1.2f * Theme.K)) g.DrawPolygon(pen, wedge);
             float r = Math.Max(1.5f, 1.2f * Theme.K);
             using (var br = new SolidBrush(Dark)) foreach (double[] el in s.ElementsAt(x)) { PointF c = S(el[0], el[1]); g.FillEllipse(br, c.X - r, c.Y - r, 2 * r, 2 * r); }
-            using (var pen = HotRay ? new Pen(Theme.Mark, 1.8f * Theme.K) : new Pen(Color.FromArgb(230, Color.White), 1.2f * Theme.K) { DashStyle = DashStyle.Dot })
-                g.DrawLines(pen, new[] { S(x, zc), S(xe, 0), S(xe + zb * tn, zb) });
-            if (HotArea) using (var pen = new Pen(Theme.Mark, 2.2f * Theme.K)) using (var path = Theme.Round(RectangleF.Inflate(plot, -1, -1), Theme.PanelRadius)) g.DrawPath(pen, path);
+            if (ShowRay)
+                using (var pen = HotRay ? new Pen(Theme.Mark, 1.8f * Theme.K) : new Pen(Color.FromArgb(230, Color.White), 1.2f * Theme.K) { DashStyle = DashStyle.Dot })
+                    g.DrawLines(pen, new[] { S(x, zc), S(xe, 0), S(xe + zb * tn, zb) });
+            // 成像范围：比画面里的工件窄（局部成像、楔块拖到范围外）时细虚线框出来，选中「成像范围」节点时洋红；贴着画面边的那几条收进 1 px，不被圆角裁掉。
+            // 用截面线条的浅灰：Theme.Accent 在深灰底和包络色标底端的蓝 (20, 40, 200) 上都看不清
+            if (HotArea || area[0] > pl + 1e-3 || area[1] < pr - 1e-3)
+            {
+                RectangleF roi = RectangleF.Intersect(ScreenRect(RectangleF.FromLTRB((float)area[0], (float)area[2], (float)area[1], (float)area[3])), RectangleF.Inflate(plot, -1, -1));
+                using (var pen = HotArea ? new Pen(Theme.Mark, 2.2f * Theme.K) : new Pen(Color.FromArgb(170, Geo), 1f * Theme.K) { DashStyle = DashStyle.Dash })
+                    g.DrawRectangle(pen, roi.X, roi.Y, roi.Width, roi.Height);
+            }
             // 十字光标 + 读数药丸
             if (!double.IsNaN(CursorX))
             {
@@ -266,9 +279,10 @@ namespace UndtSim
             int step = new[] { 10, 20, 50, 100, 200 }.FirstOrDefault(v => k * v >= Theme.Px(28));
             if (step == 0) step = 500;
             double[] a = Setup.Area;
+            RectangleF w = World;
             using (var pen = new Pen(Theme.Line))
             {
-                for (int x = (int)Math.Ceiling(a[0] / step) * step; x <= a[1]; x += step)
+                for (int x = (int)Math.Ceiling(w.Left / step) * step; x <= w.Right; x += step)
                 {
                     PointF p = S(x, 0);
                     g.DrawLine(pen, p.X, plot.Bottom, p.X, plot.Bottom + Theme.Px(3));
@@ -315,7 +329,7 @@ namespace UndtSim
             PointF w = W(e.Location);
             HitCursor(e.Location, out dragCX, out dragCZ);
             if (dragCX || dragCZ) return;
-            if (Inside(Setup.WedgeAt(Setup.X), w.X, w.Y)) { dragX = Setup.X; grabX = w.X; grabSetupX = Setup.X; return; }
+            if (Inside(Setup.WedgeAt(Setup.X), w.X, w.Y)) { hold = World; dragX = Setup.X; grabX = w.X; grabSetupX = Setup.X; return; }
             down = e.Location;
         }
 
@@ -346,13 +360,13 @@ namespace UndtSim
         protected override void OnMouseUp(MouseEventArgs e)
         {
             base.OnMouseUp(e);
-            if (!double.IsNaN(dragX)) { dragX = double.NaN; if (ProbeReleased != null) ProbeReleased(); return; }
+            if (!double.IsNaN(dragX)) { dragX = double.NaN; hold = null; Invalidate(); if (ProbeReleased != null) ProbeReleased(); return; }
             if (dragCX || dragCZ) { dragCX = dragCZ = false; return; }
             if (down.X < 0) return;
             bool click = Math.Abs(e.X - down.X) + Math.Abs(e.Y - down.Y) < Theme.Px(5);
             down = new Point(-1, -1);
             PointF w = W(e.Location);
-            if (click && w.Y > 0.5 && AngleClicked != null) AngleClicked(Setup.AngleTo(w.X, w.Y));
+            if (click && ShowRay && w.Y > 0.5 && AngleClicked != null) AngleClicked(Setup.AngleTo(w.X, w.Y));
         }
 
         /// <summary>测试用：从 a 拖到 b（世界坐标 mm），走和鼠标一样的路。</summary>
