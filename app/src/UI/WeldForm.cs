@@ -160,8 +160,8 @@ namespace UndtSim
             Ios.Relayout(this, () => { startView.Visible = false; topBar.Visible = cols.Visible = drawer.Visible = true; });
             if (!laidOut)
             {
-                treeW = Theme.Px(200);
-                propsW = Theme.Px(280);
+                treeW = Theme.Px(184);   // 两栏收窄一点（原来 200 / 280），截面图多出 40 px 宽：宽扁的焊缝截面是按宽度定比例的，上下白边跟着少
+                propsW = Theme.Px(256);
                 cols.Panel1MinSize = ModelTree.CompactWidth;
                 cols.DragMin = Theme.Px(150);
                 cols.SetDistance(treeW);
@@ -185,20 +185,20 @@ namespace UndtSim
             return new SoftSplit { Dock = DockStyle.Fill, Orientation = o, SplitterWidth = Theme.Px(5), BackColor = Theme.Panel, Margin = Padding.Empty };
         }
 
-        // 顶栏（38 px，浅灰）：UNDT Sim、文件 ▾、工程名（改过没存带 •）、[实时 | 手动]、▶ 计算 …… 后端（GPU / CPU）
+        // 顶栏（38 px，浅灰）：文件 ▾、工程名（粗体，改过没存带 •）、[实时 | 手动]、▶ 计算 …… 后端（GPU / CPU）。
+        // 不再写「UNDT Sim」：系统标题栏已经是「UNDT Sim · 工程名」，顶栏从文件菜单起头
         Control Toolbar()
         {
             var bar = new Panel { Dock = DockStyle.Top, Height = Theme.Px(38), BackColor = Theme.Back };
             bar.Paint += (s, e) => { using (var p = new Pen(Theme.Border)) e.Graphics.DrawLine(p, 0, bar.Height - 1, bar.Width, bar.Height - 1); };
-            var t = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 7, RowCount = 1, Padding = new Padding(Theme.Px(12), 0, Theme.Px(12), 1), BackColor = Theme.Back, Margin = Padding.Empty };
-            for (int k = 0; k < 7; k++) t.ColumnStyles.Add(k == 5 ? new ColumnStyle(SizeType.Percent, 100) : new ColumnStyle(SizeType.AutoSize));
+            var t = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 6, RowCount = 1, Padding = new Padding(Theme.Px(4), 0, Theme.Px(12), 1), BackColor = Theme.Back, Margin = Padding.Empty };
+            for (int k = 0; k < 6; k++) t.ColumnStyles.Add(k == 4 ? new ColumnStyle(SizeType.Percent, 100) : new ColumnStyle(SizeType.AutoSize));
             t.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            var brand = new Label { Text = "UNDT Sim", Font = Theme.Head, ForeColor = Theme.Text, AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(0, 0, Theme.Px(10), 0) };
             fileButton = new RButton { Text = "文件 ▾", FillColor = Theme.Back, TextColor = Theme.Text, AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(0, 0, Theme.Px(6), 0) };
             fileMenu = FileMenu();
             fileButton.Click += (s, e) => fileMenu.Show(fileButton, new Point(0, fileButton.Height + Theme.Px(2)));
             Disposed += (s, e) => fileMenu.Dispose();
-            nameLabel = new Label { AutoSize = true, ForeColor = Theme.Label, Anchor = AnchorStyles.Left, Margin = new Padding(0, 0, Theme.Px(28), 0), Text = ProjectName() };
+            nameLabel = new Label { AutoSize = true, Font = Theme.Bold, ForeColor = Theme.Text, Anchor = AnchorStyles.Left, Margin = new Padding(0, 0, Theme.Px(28), 0), Text = ProjectName() };
             calcSeg.Anchor = AnchorStyles.Left;
             calcSeg.Margin = new Padding(0, 0, Theme.Px(8), 0);
             calcSeg.Changed += i => SetManual(i == 1, null);
@@ -211,12 +211,11 @@ namespace UndtSim
             backendMenu = BackendMenu();
             backendButton.Click += (s, e) => { SyncBackendMenu(); backendMenu.Show(backendButton, new Point(backendButton.Width, backendButton.Height + Theme.Px(2)), ToolStripDropDownDirection.BelowLeft); };
             Disposed += (s, e) => backendMenu.Dispose();
-            t.Controls.Add(brand, 0, 0);
-            t.Controls.Add(fileButton, 1, 0);
-            t.Controls.Add(nameLabel, 2, 0);
-            t.Controls.Add(calcSeg, 3, 0);
-            t.Controls.Add(calcButton, 4, 0);
-            t.Controls.Add(backendButton, 6, 0);
+            t.Controls.Add(fileButton, 0, 0);
+            t.Controls.Add(nameLabel, 1, 0);
+            t.Controls.Add(calcSeg, 2, 0);
+            t.Controls.Add(calcButton, 3, 0);
+            t.Controls.Add(backendButton, 5, 0);
             bar.Controls.Add(t);
             return bar;
         }
@@ -359,6 +358,8 @@ namespace UndtSim
             ShowNote();
             if (s.AutoGrid) { double[] g = s.Area; for (int i = 0; i < gridBoxes.Length; i++) gridBoxes[i].Value = g[i]; }
             view.Setup = s;
+            nodeHot = HotOf(tree.Stage, tree.Flaw);   // 成像范围自动 ↔ 自定义换了，选中节点的高亮跟着变（下面 BuildScene 按新的画）
+            if (fieldHot < 0) Hot(nodeHot);
             MarkStale();
             BuildScene();
             RefreshTree();

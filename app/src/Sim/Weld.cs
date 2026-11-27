@@ -35,8 +35,10 @@ namespace UndtSim
         {
             error = null;
             var pts = new List<double[]>();
-            foreach (string part in (Vertices ?? "").Split(new[] { ';', '；' }, StringSplitOptions.RemoveEmptyEntries))
+            foreach (string raw in (Vertices ?? "").Split(new[] { ';', '；', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))   // 分号或换行（顶点框是多行的）
             {
+                string part = raw.Trim();
+                if (part.Length == 0) continue;   // 「9,11;」后面换行，中间只剩空格
                 string[] xz = part.Split(new[] { ',', '，' });
                 double x, z;
                 if (xz.Length != 2 || !double.TryParse(xz[0].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out x) || !double.TryParse(xz[1].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out z))
@@ -594,11 +596,12 @@ namespace UndtSim
             return s;
         }
 
-        /// <summary>空白工程：同 New 的工件、探头和其余默认参数，没有缺陷（用户自己在模型树上 ＋）。</summary>
+        /// <summary>空白工程：同 New 的工件、探头和其余默认参数，没有缺陷（用户自己在模型树上 ＋）、没有晶粒散斑。</summary>
         public static WeldSetup NewBlank(string piece)
         {
             WeldSetup s = New(piece);
             s.Flaws.Clear();
+            s.Speckle = 0;   // 空白工程从干净的截面起手（只有底面回波）；示例工程照旧「中」档散斑
             return s;
         }
 

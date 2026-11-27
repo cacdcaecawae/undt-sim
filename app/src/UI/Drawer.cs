@@ -212,7 +212,7 @@ namespace UndtSim
             {
                 if (!shown[i]) continue;
                 bool on = i == tab;
-                Color c = on ? Theme.Text : i == hover ? Theme.Label : Theme.Axis;
+                Color c = on ? Theme.Text : i == hover ? Theme.Label : Theme.Muted;
                 int x = r[i].X + pad, w = TextRenderer.MeasureText(g, names[i], Theme.Body, Size.Empty, One).Width;
                 TextRenderer.DrawText(g, names[i], Theme.Body, new Rectangle(x, 0, w + 1, StripH), c, One);
                 if (i == MessageTab && MessageCount.Length > 0)
@@ -238,7 +238,7 @@ namespace UndtSim
             {
                 Control host = Parent;
                 int max = host != null ? Math.Max(Theme.Px(120), host.ClientSize.Height - Theme.Px(300)) : Theme.Px(600);
-                int h = Math.Max(Theme.Px(96), Math.Min(max, grabH + grabY - MousePosition.Y));
+                int h = Math.Max(Theme.Px(96), Math.Min(max, grabH + grabY - PointToScreen(e.Location).Y));   // 按这条消息的位置（抽屉自己在动，换成屏幕坐标），不按此刻的光标
                 if (h != Height) { openH = h; Ios.Relayout(FindForm(), () => Height = h); }
                 return;
             }
@@ -256,7 +256,7 @@ namespace UndtSim
         {
             base.OnMouseDown(e);
             if (e.Button != MouseButtons.Left) return;
-            if (open && e.Y < Theme.Px(4)) { resizing = true; grabY = MousePosition.Y; grabH = Height; Capture = true; Ios.Smooth(FindForm(), true); return; }
+            if (open && e.Y < Theme.Px(4)) { resizing = true; grabY = PointToScreen(e.Location).Y; grabH = Height; Capture = true; Ios.Smooth(FindForm(), true); return; }
             Rectangle[] r = Parts();
             for (int i = 0; i < Tabs; i++) if (r[i].Contains(e.Location)) { Tab = i; Open = true; return; }
             if (r[Toggle].Contains(e.Location)) { Open = !open; return; }
@@ -264,6 +264,15 @@ namespace UndtSim
         }
 
         protected override void OnMouseUp(MouseEventArgs e) { base.OnMouseUp(e); EndResize(); }
+
+        /// <summary>测试用：按住上沿往上拖 up 像素（负数往下），分 steps 步；每步的位置按抽屉此刻在屏幕上的位置换算（和真鼠标一样）。</summary>
+        internal void ResizeForTest(int up, int steps)
+        {
+            int top = PointToScreen(Point.Empty).Y, x = Width / 2;
+            OnMouseDown(new MouseEventArgs(MouseButtons.Left, 1, x, 1, 0));
+            for (int i = 1; i <= steps; i++) OnMouseMove(new MouseEventArgs(MouseButtons.Left, 0, x, top + 1 - up * i / steps - PointToScreen(Point.Empty).Y, 0));
+            OnMouseUp(new MouseEventArgs(MouseButtons.Left, 1, x, 1, 0));
+        }
         protected override void OnMouseCaptureChanged(EventArgs e) { EndResize(); base.OnMouseCaptureChanged(e); }
 
         void EndResize()

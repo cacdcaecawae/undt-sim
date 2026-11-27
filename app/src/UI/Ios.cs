@@ -23,10 +23,12 @@ namespace UndtSim
         [StructLayout(LayoutKind.Sequential)] struct Margins { public int L, R, T, B; }
 
         /// <summary>拖分隔条、拉窗口边时整个窗口双缓冲（WS_EX_COMPOSITED）：子控件全画好再一起上屏，不闪、不出现画到一半的撕裂。
-        /// 只在拖的时候开：开着时任何一块重画都要把叠在一起的控件全画一遍，拖光标就慢了。</summary>
+        /// 只在拖的时候开：开着时任何一块重画都要把叠在一起的控件全画一遍，拖光标就慢了；VTK（硬件 OpenGL 子窗口）激活时不能开，
+        /// 否则 GDI 离屏合成会和 OpenGL SwapBuffers 打架导致三维剧烈闪烁。</summary>
         public static void Smooth(Form f, bool on)
         {
             if (f == null || !f.IsHandleCreated) return;
+            if (on && VtkView.Active) return;
             int ex = GetWindowLong(f.Handle, -20);   // GWL_EXSTYLE
             int want = on ? ex | 0x02000000 : ex & ~0x02000000;
             if (want == ex) return;
@@ -316,6 +318,21 @@ namespace UndtSim
         // 鼠标被别的窗口抢走（弹窗、Alt+Tab）也算拖完：不然整窗双缓冲一直开着
         protected override void OnMouseCaptureChanged(EventArgs e) { EndDrag(); base.OnMouseCaptureChanged(e); }
 
+        /// <summary>测试用：按住分隔条拖 d 像素（分 steps 步，走和鼠标一样的路）；each：每一步之后调一次（看拖的过程中的状态）。</summary>
+        internal void DragForTest(int d, int steps, Action each = null)
+        {
+            Rectangle s = SplitterRectangle;
+            int x = s.X + s.Width / 2, y = s.Y + s.Height / 2;
+            OnMouseDown(new MouseEventArgs(MouseButtons.Left, 1, x, y, 0));
+            for (int i = 1; i <= steps; i++)
+            {
+                int k = d * i / steps;
+                OnMouseMove(new MouseEventArgs(MouseButtons.Left, 0, Vertical ? x + k : x, Vertical ? y : y + k, 0));
+                if (each != null) each();
+            }
+            OnMouseUp(new MouseEventArgs(MouseButtons.Left, 1, Vertical ? x + d : x, Vertical ? y : y + d, 0));
+        }
+
         void EndDrag()
         {
             if (!drag) return;
@@ -397,7 +414,8 @@ namespace UndtSim
         }
     }
 
-    /// <summary>属性面板的细线小标题（「── 几何 ──────」）：8.5 pt 灰字，右边一道 1 px 细线到头；Gap = 上面留的组间距。</summary>
+    /// <summary>属性面板的分组标题（「单 V 坡口 ────────」）：9 pt 粗体深色字（页面的骨架，比参数名重），右边一道 1 px 分隔线到头；Gap = 上面留的组间距。
+    /// 原来是 8.5 pt 灰字，比正文还小还淡，实机看分组立不起来。</summary>
     class GroupHeader : Control
     {
         readonly string title;
@@ -420,8 +438,8 @@ namespace UndtSim
             using (var b = new SolidBrush(Parent != null ? Parent.BackColor : Theme.Panel)) g.FillRectangle(b, ClientRectangle);
             const TextFormatFlags f = TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix;
             var r = new Rectangle(0, gap, Width, Height - gap);
-            int tw = TextRenderer.MeasureText(g, title, Theme.Small, Size.Empty, f).Width;
-            TextRenderer.DrawText(g, title, Theme.Small, r, Theme.Muted, f);
+            int tw = TextRenderer.MeasureText(g, title, Theme.Bold, Size.Empty, f).Width;
+            TextRenderer.DrawText(g, title, Theme.Bold, r, Theme.Text, f);
             int y = r.Y + r.Height / 2, x = tw + Theme.Px(8);
             if (x < Width) using (var p = new Pen(Theme.Border)) g.DrawLine(p, x, y, Width, y);
         }

@@ -10,8 +10,11 @@ namespace UndtSim
 {
     static class Theme
     {
-        public static readonly Color Back = Hex(0xF2F2F7), Panel = Color.White, Fill = Hex(0xEFEFF4), Border = Hex(0xE5E5EA), Line = Hex(0xC7C7CC),
-            Text = Hex(0x1C1C1E), Label = Hex(0x3C3C43), Muted = Hex(0x8E8E93), Axis = Hex(0x6E6E73), Grid = Hex(0xF0F0F3),
+        // 对比度按工程软件来（实机看过 iOS 那套 8E8E93 灰字、E5E5EA 分隔线：满屏发白、像禁用，五块的边界看不出来）：
+        // 次要字（单位、摘要、状态条、没选中的标签）5C5C64，刻度 / 图标 424248；面板之间的分隔线 D2D2D8；图里的网格 Grid 仍然很淡
+        public static readonly Color Back = Hex(0xF2F2F7), Panel = Color.White, Fill = Hex(0xEFEFF4), Border = Hex(0xD2D2D8), Line = Hex(0xC7C7CC),
+            Text = Hex(0x1C1C1E), Label = Hex(0x3C3C43), Muted = Hex(0x5C5C64), Axis = Hex(0x424248), Grid = Hex(0xF0F0F3),
+            Edge = Hex(0xC6C6CE), EdgeHover = Hex(0x8E8E98),   // 输入框、下拉：白底 + 1 px 边框（悬停加深，有焦点蓝）；不用灰底块，可改的地方一眼看出来
             Accent = Hex(0x007AFF), AccentDark = Hex(0x0062CC), Green = Hex(0x34C759), Red = Hex(0xFF3B30), Orange = Hex(0xFF9500),
             Purple = Hex(0xAF52DE), Idle = Hex(0xE5E5EA),
             WindowLine = Red, MeanLine = Red, Truth = Green, Running = Green, Band = Color.FromArgb(31, Accent), Error = Red;
@@ -76,7 +79,7 @@ namespace UndtSim
             return p;
         }
 
-        /// <summary>控件四角先涂成父控件的底色，再画抗锯齿圆角块。</summary>
+        /// <summary>控件四角先涂成父控件的底色，再画抗锯齿圆角块；border 是 1 px 边（压在半像素上，直边不发虚）。</summary>
         public static void FillRound(Graphics g, Control c, Rectangle r, int rad, Color fill, Color border)
         {
             using (var b = new SolidBrush(c.Parent != null ? c.Parent.BackColor : Back)) g.FillRectangle(b, c.ClientRectangle);
@@ -84,7 +87,7 @@ namespace UndtSim
             using (var path = Round(new RectangleF(r.X + 0.5f, r.Y + 0.5f, r.Width - 1, r.Height - 1), rad))
             {
                 using (var b = new SolidBrush(fill)) g.FillPath(b, path);
-                if (border.A > 0) using (var p = new Pen(border, Math.Max(1.5f, K * 1.5f))) g.DrawPath(p, path);
+                if (border.A > 0) using (var p = new Pen(border, Math.Max(1f, K))) g.DrawPath(p, path);
             }
             g.SmoothingMode = SmoothingMode.None;
         }
@@ -219,20 +222,20 @@ namespace UndtSim
         }
     }
 
-    /// <summary>圆角输入框外壳（高 24、圆角 4）：灰底，里面放无边框的 TextBox；正在输入（有焦点）时描蓝边。
-    /// Pending（和模板不一样）时数字变橙色；Plain（算出来的值，只读）不画灰底，只是一行灰字。</summary>
+    /// <summary>圆角输入框外壳（高 24、圆角 4）：白底 1 px 边框（Theme.Edge，悬停加深，有焦点 / 打了字没提交时蓝边），里面放无边框的 TextBox；灰着（自动值）时浅灰底。
+    /// 多行的 TextBox（折线顶点）照外壳的高度铺满。Pending（和模板不一样）时数字变橙色；Plain（算出来的值，只读）不画边框，只是一行灰字。</summary>
     class Field : Panel
     {
         public readonly TextBox Box;
         readonly bool plain;
-        bool pending;
+        bool pending, hover;
 
         public Field(TextBox box, bool plain = false)
         {
             Box = box;
             this.plain = plain;
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
-            BackColor = plain ? Theme.Panel : Theme.Fill;
+            BackColor = Theme.Panel;
             Height = Theme.CtlH;
             box.BorderStyle = BorderStyle.None;
             box.Font = Theme.Body;   // 外壳高度按界面字体算（不按系统默认字体）
@@ -243,11 +246,18 @@ namespace UndtSim
             box.TextChanged += (s, e) => Invalidate();
             box.GotFocus += (s, e) => Invalidate();
             box.LostFocus += (s, e) => Invalidate();
-            box.EnabledChanged += (s, e) => { box.BackColor = BackColor; box.ForeColor = box.Enabled ? (plain ? Theme.Muted : Theme.Text) : Theme.Muted; };
+            box.EnabledChanged += (s, e) => { box.BackColor = box.Enabled ? Theme.Panel : Theme.Back; box.ForeColor = box.Enabled ? (plain ? Theme.Muted : Theme.Text) : Theme.Muted; Invalidate(); };
+            foreach (Control c in new Control[] { this, box })
+            {
+                c.MouseEnter += (s, e) => Hover(true);
+                c.MouseLeave += (s, e) => Hover(ClientRectangle.Contains(PointToClient(MousePosition)));   // 从外壳移到里面的框不算离开
+            }
             Resize += (s, e) => Layout2();
             box.Resize += (s, e) => Layout2();
             Click += (s, e) => box.Focus();
         }
+
+        void Hover(bool h) { if (h != hover) { hover = h; Invalidate(); } }
 
         public bool Pending
         {
@@ -259,15 +269,18 @@ namespace UndtSim
 
         void Layout2()
         {
-            int px = Theme.Px(7);
-            Box.SetBounds(px, (Height - Box.Height) / 2, Math.Max(10, Width - 2 * px), Box.Height);
+            int px = Theme.Px(5), w = Math.Max(10, Width - 2 * px);   // 有 1 px 边框了，字离边 5 就够；属性页成对的 50 px 框里放得下「-26.04」（实测要 39 px）
+            if (Box.Multiline) Box.SetBounds(px, Theme.Px(4), w, Math.Max(10, Height - Theme.Px(8)));
+            else Box.SetBounds(px, (Height - Box.Height) / 2, w, Box.Height);
         }
 
-        public override Size GetPreferredSize(Size proposedSize) { return new Size(Width, Theme.CtlH); }
+        public override Size GetPreferredSize(Size proposedSize) { return new Size(Width, Box.Multiline ? Height : Theme.CtlH); }
 
         protected override void OnPaint(PaintEventArgs e)
         {
-            Theme.FillRound(e.Graphics, this, ClientRectangle, Theme.CtlRadius, BackColor, !plain && (Box.Focused || Typing) ? Theme.Accent : Color.Empty);
+            if (plain) { Theme.FillRound(e.Graphics, this, ClientRectangle, Theme.CtlRadius, BackColor, Color.Empty); return; }
+            Color edge = !Box.Enabled ? Theme.Border : Box.Focused || Typing ? Theme.Accent : hover ? Theme.EdgeHover : Theme.Edge;
+            Theme.FillRound(e.Graphics, this, ClientRectangle, Theme.CtlRadius, Box.Enabled ? Theme.Panel : Theme.Back, edge);
         }
     }
 

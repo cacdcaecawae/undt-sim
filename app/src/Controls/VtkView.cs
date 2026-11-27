@@ -15,6 +15,11 @@ namespace UndtSim
     {
         [DllImport("kernel32", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool SetDllDirectory(string dir);
         [DllImport("kernel32", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr LoadLibrary(string path);
+        [DllImport("user32")] static extern bool IsWindowVisible(IntPtr hwnd);
+        [DllImport("user32")] static extern bool ValidateRect(IntPtr hwnd, IntPtr rect);
+        [DllImport("user32")] static extern bool GetUpdateRect(IntPtr hwnd, IntPtr rect, bool erase);
+        [DllImport("user32")] static extern bool GetClientRect(IntPtr hwnd, out Rect r);
+        [StructLayout(LayoutKind.Sequential)] struct Rect { public int L, T, R, B; }
         [DllImport("utsim3d.dll")] static extern IntPtr ut3d_create(IntPtr parent, int w, int h, int samples, double[] bottom, double[] top);
         [DllImport("utsim3d.dll")] static extern IntPtr ut3d_hwnd(IntPtr v);
         [DllImport("utsim3d.dll")] static extern void ut3d_resize(IntPtr v, int w, int h);
@@ -40,6 +45,10 @@ namespace UndtSim
             }
         }
         static bool? loaded;
+        static int live;   // 现有几个 VTK 窗口：DLL 装上了但显卡不支持、退回 WPF 的，照样能开整窗双缓冲
+
+        /// <summary>有 VTK 窗口（硬件 OpenGL 子窗口）在用：这时窗口不能开 WS_EX_COMPOSITED（GDI 离屏合成和 OpenGL 的 SwapBuffers 打架，三维狂闪）。</summary>
+        public static bool Active { get { return live > 0; } }
 
         /// <summary>DLL 只加载一次；没装（ext\vtk 没有）、加载失败、或环境变量 UNDT_RENDERER=wpf 时返回 false，三维用 WPF。</summary>
         public static bool Load()
@@ -70,6 +79,7 @@ namespace UndtSim
             this.host = host;
             pass = new PassThrough(this);
             pass.AssignHandle(ut3d_hwnd(v));
+            live++;
             var buf = new byte[8192];
             int n = ut3d_info(v, buf, buf.Length);
             Renderer = "";
@@ -95,7 +105,9 @@ namespace UndtSim
             if (queued) return;
             if (!host.IsHandleCreated) { Flush(); return; }
             queued = true;
-            host.BeginInvoke((Action)(() => { queued = false; Flush(); }));
+            // 窗口自己有待画的区域（排完版整窗重画、刚显示出来）：WM_PAINT 紧跟着来、在那儿画，这里再画就是同一帧画两遍。
+            // 藏着（三维收起，放大截面时先挤了一下三维再收起）：不画中间那个大小，留着 dirty，显示出来时 WM_PAINT 画
+            host.BeginInvoke((Action)(() => { queued = false; if (v != IntPtr.Zero && IsWindowVisible(pass.Handle) && !GetUpdateRect(pass.Handle, IntPtr.Zero, false)) Flush(); }));
         }
 
         /// <summary>有没画的马上画（窗口要重画时、测试量耗时用）。</summary>
@@ -105,12 +117,25 @@ namespace UndtSim
             dirty = false;
             Renders++;
             ut3d_render(v);
+            RenderedSize = WindowSize;
         }
 
-        /// <summary>画了几帧（测试看改一次参数是不是只画一次）。</summary>
+        /// <summary>画了几帧（测试看改一次布局 / 参数是不是只画一次）。</summary>
         public int Renders { get; private set; }
+        /// <summary>VTK 窗口现在多大、最近一帧是按多大画的（测试看改完布局画的是不是最终大小）。</summary>
+        public System.Drawing.Size WindowSize { get { Rect r; return v != IntPtr.Zero && GetClientRect(pass.Handle, out r) ? new System.Drawing.Size(r.R - r.L, r.B - r.T) : System.Drawing.Size.Empty; } }
+        public System.Drawing.Size RenderedSize { get; private set; }
 
-        public void Resize(int w, int h) { if (v != IntPtr.Zero && w > 0 && h > 0) { ut3d_resize(v, w, h); Render(); } }
+        public void Resize(int w, int h)
+        {
+            if (v == IntPtr.Zero || w <= 0 || h <= 0) return;
+            ut3d_resize(v, w, h);
+            dirty = true;
+            // 批量排版（WM_SETREDRAW 关着，窗口暂时不可见）：只记下，排完那次整窗重画的 WM_PAINT 画一帧。
+            // 拉窗边：当场画完（等 WM_PAINT 的话 DWM 可能先合成一帧，新露出来的那块是黑的），再把改大小带来的待画区域清掉，免得紧跟着的 WM_PAINT 又画一遍
+            if (host.IsHandleCreated && IsWindowVisible(host.Handle)) { Flush(); ValidateRect(pass.Handle, IntPtr.Zero); }
+            else Render();
+        }
         public void Show(int layer, bool show) { ut3d_show(v, layer, show ? 1 : 0); }
 
         public void Camera(Point3D pos, Point3D focal, Vector3D up, double hfov)
@@ -198,6 +223,7 @@ namespace UndtSim
             pass.ReleaseHandle();
             ut3d_destroy(v);
             v = IntPtr.Zero;
+            live--;
         }
 
         /// <summary>挂在 VTK 子窗口上：对鼠标透明（鼠标消息给下面的面板）；滚轮转给面板；要重画时直接渲染一帧。</summary>

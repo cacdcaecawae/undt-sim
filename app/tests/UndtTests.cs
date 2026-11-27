@@ -462,6 +462,8 @@ static class UndtTests
         Check(check("9,11; 13,11; 13,11; 9,15") == WeldSetup.StageFlaws + "/4 #5 空腔：相邻顶点不能重合", "相邻重合（零长边，内核法向是 NaN）要报错");
         Check(check("9,-0.5; 13,11; 9,15") != null && check("9,11; 13,11; 9,19.1").Contains("伸出工件了（z 11 ~ 19.1 mm，板厚 19.05 mm）"), "顶点出了上表面 / 底面要报错：" + check("9,11; 13,11; 9,19.1"));
         Check(check("9,0; 13,11; 9,19.05") == null && check("9,11;13,11;9,15") == null && check("9，11；13，11；9，15") == null, "贴着上表面 / 底面可以；分隔符不带空格、全角都认");
+        Check(check("9,11\r\n13,11\n9,15") == null && check("9,11;\r\n 13,11; \r\n9,15\r\n") == null && p.Polyline(out e).Length == 3 && check("9,11\r\n13,11\r\nx") != null,
+            "顶点框是多行的：换行也是分隔符，分号后面换行、只剩空格的段、末尾空行都跳过；写错照样报错");
         p.On = false;
         Check(check("9,11") == null, "关掉的多边形不查");
 
@@ -530,9 +532,10 @@ static class UndtTests
         foreach (string k in WeldSetup.PieceKeys)
         {
             WeldSetup b = WeldSetup.NewBlank(k), e = WeldSetup.New(k);
-            Check(e.Flaws.Count > 0, "示例工程 " + k + " 带演示缺陷");
+            Check(e.Flaws.Count > 0 && e.Speckle == 2, "示例工程 " + k + " 带演示缺陷、「中」档散斑");
             e.Flaws.Clear();
-            Check(b.Flaws.Count == 0 && b.Piece == k && b.Check() == null && UndtJson.Write(b) == UndtJson.Write(e), "空白工程 " + k + "：同示例，只是没有缺陷：" + b.Check());
+            e.Speckle = 0;
+            Check(b.Flaws.Count == 0 && b.Piece == k && b.Check() == null && UndtJson.Write(b) == UndtJson.Write(e), "空白工程 " + k + "：同示例，只是没有缺陷、没有散斑：" + b.Check());
         }
     }
 

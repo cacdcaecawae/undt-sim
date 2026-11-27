@@ -1,6 +1,6 @@
 // 工作台的模型树和消息（外壳见 WeldForm.cs）：
-//   模型树的行：工件 / 探头 / 缺陷 (n) + 每条缺陷 / 环境 / 成像范围，各带灰色短摘要和状态点（✓ 最新、● 改过还没算、⚠ 参数不合理、○ 缺陷关闭）；
-//   选中节点 → 属性面板换页、三维和截面洋红标出对应几何；缺陷的新增（7 种）/ 复制 / 启用关闭 / 删除（右键、行尾 ＋、Delete 键、属性页按钮）。
+//   模型树的行：工件 / 探头 / 缺陷 (n) + 每条缺陷 / 环境 / 成像范围，各带灰色短摘要和状态点（● 改过还没算、⚠ 参数不合理、○ 缺陷关闭；最新不画）；
+//   选中节点 → 属性面板换页；选中的缺陷、自定义的成像范围在三维和截面里洋红标出；缺陷的新增（7 种）/ 复制 / 启用关闭 / 删除（右键、行尾 ＋、Delete 键、属性页按钮）。
 //   消息抽屉：参数错误（红）、提示（橙）、说明（灰：临界角、实际采样率），点一条跳到对应节点。
 using System;
 using System.Collections.Generic;
@@ -35,16 +35,12 @@ namespace UndtSim
         /// <summary>选回默认节点：有缺陷选第一条（最常改的），没有选工件。</summary>
         void SelectDefault() { tree.Select(setup.Flaws.Count > 0 ? WeldSetup.StageFlaws : WeldSetup.StagePiece, setup.Flaws.Count > 0 ? 0 : -1); }
 
-        static int HotOf(int stage, int flaw)
+        /// <summary>选中节点本身标不标洋红：只标局部的 —— 某条缺陷、自定义的成像范围。选「工件」「探头」不标（整块板子染成洋红太扎眼，
+        /// 自动的成像范围就是整张图，标了等于没标）；具体输入框有焦点时照旧标那个框管的东西（FieldEnter）。</summary>
+        int HotOf(int stage, int flaw)
         {
-            switch (stage)
-            {
-                case WeldSetup.StagePiece: return HotPlate;
-                case WeldSetup.StageProbe: return HotProbe;
-                case WeldSetup.StageFlaws: return flaw >= 0 ? HotFlaw + flaw : -1;
-                case WeldSetup.StageArea: return HotArea;
-                default: return -1;
-            }
+            if (stage == WeldSetup.StageFlaws) return flaw >= 0 ? HotFlaw + flaw : -1;
+            return stage == WeldSetup.StageArea && !setup.AutoGrid ? HotArea : -1;
         }
 
         internal void AddFlaw(int kind)

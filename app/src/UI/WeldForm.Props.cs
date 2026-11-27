@@ -1,6 +1,6 @@
 // 工作台的属性面板（外壳见 WeldForm.cs）：标题「属性 · 节点名」、模型树选中节点的参数页、底部一行原因（红字：参数不合理，不算；橙字：不拦计算的提示）。
-// 参数页手排：行距 26（窄屏 24），名字靠左，值控件和单位靠右成一列，细线小标题分组。临界角、实际采样率这类说明不占参数行，放在参数名后面的 ⓘ 里（消息抽屉里也有）。
-// 选项控件：低频或 4 项以上的用下拉（工件类型、材料、楔块外形 / 材料、散斑档位、缺陷类型），2–3 项经常切换的用分段，开 / 关用开关。
+// 参数页手排：行距 26（窄屏 24），名字靠左，值控件和单位靠右成一列，粗体分组标题（页顶不重复标题栏里的节点名）。临界角、实际采样率这类说明不占参数行，放在参数名后面的 ⓘ 里（消息抽屉里也有）。
+// 选项控件：低频或 4 项以上的用下拉（工件类型、材料、楔块外形 / 材料、散斑档位、仿真波型、缺陷类型），2–3 项经常切换的用分段，开 / 关用开关。
 using System;
 using System.Collections.Generic;
 using System.Drawing;
@@ -166,7 +166,7 @@ namespace UndtSim
             b.AccessibleName = (name + " " + sep).Trim();
             var right = new List<Control>();
             if (first.Length > 0) right.Add(Sep(first));
-            right.AddRange(new Control[] { Box(a, 54, tag), Sep(sep), Box(b, 54, tag), Unit(unit) });   // 280 px 的面板出滚动条时「端距 前 [ ] 后 [ ] mm」还放得下
+            right.AddRange(new Control[] { Box(a, 50, tag), Sep(sep), Box(b, 50, tag), Unit(unit) });   // 256 px 的面板出滚动条时「位置 x [ ] z [ ] mm」最多放 50 宽（框里 40 px：5 位以内的数）
             page.Add(new Control[] { Lbl(name) }, right.ToArray());
         }
 
@@ -181,13 +181,13 @@ namespace UndtSim
             return seg;
         }
 
-        Dropdown Drop(string name, string[] items, int sel, Action<int> set)
+        Dropdown Drop(string name, string[] items, int sel, Action<int> set, Func<string> tip = null)
         {
             var d = new Dropdown(items, sel) { Height = CtlH };
             int st = pStage;
             WeldFlaw fl = pFlaw;
             d.Changed += i => { set(i); Edit(st, fl); };
-            page.Add(new Control[] { Lbl(name) }, new Control[] { d, Unit("") });
+            page.Add(Named(name, tip), new Control[] { d, Unit("") });
             return d;
         }
 
@@ -211,11 +211,11 @@ namespace UndtSim
 
         // ---------------- 各节点的页 ----------------
 
+        // 页顶不再写一遍节点名（标题栏已经是「属性 · 工件」）；材料是工件本身的一项，跟在尺寸后面，不单独一组「材料 / 材料」
         void PiecePage()
         {
             WeldSetup s = setup;
-            Head("工件");
-            pieceDrop = Drop("类型", WeldSetup.PieceNames, Array.IndexOf(WeldSetup.PieceKeys, s.Piece), i => Restructure(() =>
+            pieceDrop =Drop("类型", WeldSetup.PieceNames, Array.IndexOf(WeldSetup.PieceKeys, s.Piece), i => Restructure(() =>
             {
                 s.ApplyPiece(WeldSetup.PieceKeys[i]);
                 for (int k = 0; k < dirtyStage.Length; k++) dirtyStage[k] = true;   // 换工件连缺陷、探头位置一起换了
@@ -231,16 +231,13 @@ namespace UndtSim
                 Row("外径 D", "mm", s.D, 20, 1200, v => s.D = v, HotPlate);
                 Row("高度 T", "mm", s.T, 3, 600, v => s.T = v, HotPlate);
             }
-            else
-            {
-                Row("板厚 T", "mm", s.T, 3, 100, v => s.T = v, HotPlate);
-                Head("单 V 坡口");
-                Row("坡口半角", "°", s.Bevel, 5, 60, v => s.Bevel = v, HotGroove);
-                Row("根部间隙", "mm", s.Gap, 0, 10, v => s.Gap = v, HotGroove);
-                Row("钝边", "mm", s.Land, 0, 20, v => s.Land = v, HotGroove);
-            }
-            Head("材料");
+            else Row("板厚 T", "mm", s.T, 3, 100, v => s.T = v, HotPlate);
             materialDrop = Drop("材料", WeldSetup.MaterialNames, s.Material, i => s.Material = i);
+            if (!s.IsWeld) return;
+            Head("单 V 坡口");
+            Row("坡口半角", "°", s.Bevel, 5, 60, v => s.Bevel = v, HotGroove);
+            Row("根部间隙", "mm", s.Gap, 0, 10, v => s.Gap = v, HotGroove);
+            Row("钝边", "mm", s.Land, 0, 20, v => s.Land = v, HotGroove);
         }
 
         void ProbePage()
@@ -256,7 +253,7 @@ namespace UndtSim
             Row("带宽", "%", s.Band, 10, 150, v => s.Band = v, -1, false, () => fsText ?? "采样率：内核按探头频带自动选，算完一帧后这里写实际值");
             Head("楔块");
             // 接触式：扇扫换成对称 −45° ~ 45°、A 扫 0°；换回有楔块恢复 35° ~ 75°、60°
-            wedgeSeg = Seg("楔块", new[] { "有楔块", "接触式" }, s.HasWedge ? 0 : 1, i => Restructure(() => s.SetWedge(i == 0), false));
+            wedgeSeg = Seg("类型", new[] { "有楔块", "接触式" }, s.HasWedge ? 0 : 1, i => Restructure(() => s.SetWedge(i == 0), false));   // 组名已经是「楔块」
             if (s.HasWedge)
             {
                 shapeDrop = Drop("外形", WeldSetup.ShapeNames, s.WedgeShape, i => s.WedgeShape = i);
@@ -264,13 +261,18 @@ namespace UndtSim
                 waveSeg = Seg("主波型", new[] { "横波", "纵波" }, s.Wave == "L" ? 1 : 0, i => s.Wave = i == 1 ? "L" : "T");   // 楔块里始终纵波激励
                 Row("倾角", "°", s.WedgeAngle, 0, 60, v => s.WedgeAngle = v, HotProbe, false, () => setup.CriticalNote());
                 Row("高度", "mm", s.WedgeHeight, 2, 60, v => s.WedgeHeight = v, HotProbe);
-                Pair("端距", "前", Num(s.WedgeFront, 0, 100, v => s.WedgeFront = v), "后", Num(s.WedgeBack, 0, 100, v => s.WedgeBack = v), "mm", HotProbe);
+                // 分两行：「端距 前 [ ] 后 [ ] mm」两个汉字小标签在 256 px 的面板里（出滚动条时）和「端距」挤到一起
+                Row("前端距", "mm", s.WedgeFront, 0, 100, v => s.WedgeFront = v, HotProbe);
+                Row("后端距", "mm", s.WedgeBack, 0, 100, v => s.WedgeBack = v, HotProbe);
             }
             else Plain("主波型", "纵波（接触式）");
             Head("位置");
-            xBox = Num(Math.Round(s.X, 2), -2000, 2000, v => s.X = v);   // 不在框里夹上下限：超出时 Changed 夹到焊趾 / 工件边，框里显示夹过的值
-            yBox = Num(Math.Round(s.Y, 2), -2000, 2000, v => s.Y = v);   // 同上，Changed 夹到工件上（锻件 −R ~ R）
-            Pair("探头", "x", xBox, "y", yBox, "mm", HotPos);
+            // 一行一个：夹在焊趾的「-26.04」宽 44 px，256 px 面板里「探头 x [ ] y [ ] mm」那种成对的框（最宽 50）装不下。
+            // 不在框里夹上下限：超出时 Changed 夹到焊趾 / 工件边（锻件 y 夹到 −R ~ R），框里显示夹过的值
+            xBox = Row("x", "mm", Math.Round(s.X, 2), -2000, 2000, v => s.X = v, HotPos);
+            yBox = Row("y", "mm", Math.Round(s.Y, 2), -2000, 2000, v => s.Y = v, HotPos);
+            xBox.AccessibleName = "探头 x";
+            yBox.AccessibleName = "探头 y";
             Head("扇扫与聚焦");
             double amin = s.HasWedge ? 0 : -89;
             Pair("角度", "", Num(s.A0, amin, 89, v => s.A0 = v), "~", Num(s.A1, amin, 89, v => s.A1 = v), "°", HotFocus);
@@ -279,11 +281,10 @@ namespace UndtSim
             angleBox = Row("A 扫角度", "°", s.Angle, amin, 89, v => s.Angle = v, HotFocus);
         }
 
-        // 「缺陷」节点：一条一行（开关 + 名字 + 类型），点名字看那一条的参数；最后「新增缺陷」（窄屏图标条上没有子项，从这里进）
+        // 「缺陷」节点：一条一行（开关 + 名字 + 类型），点名字看那一条的参数；最后「新增缺陷」（窄屏图标条上没有子项，从这里进）。标题栏就是「属性 · 缺陷」，不再加一行组名
         void FlawsPage()
         {
             WeldSetup s = setup;
-            Head("缺陷 (" + s.Flaws.Count + ")");
             for (int k = 0; k < s.Flaws.Count; k++)
             {
                 WeldFlaw f = s.Flaws[k];
@@ -312,7 +313,6 @@ namespace UndtSim
         {
             WeldSetup s = setup;
             int tag = HotFlaw + k;
-            Head("缺陷");
             flawSwitch = Switch("启用", f.On, v => f.On = v);
             typeDrop = Drop("类型", WeldFlaw.KindNames, Array.IndexOf(WeldFlaw.Kinds, f.Type), i => Restructure(() => s.Retype(f, i), false));
             Head("截面");
@@ -352,16 +352,18 @@ namespace UndtSim
             page.Add(new Control[] { copy, del }, new Control[0], Theme.Px(44));
         }
 
-        // 折线裂纹 / 多边形空腔的顶点：一行字「x,z; x,z; …」（mm），回车或离开生效；写错了底部红字、不发给内核
+        // 折线裂纹 / 多边形空腔的顶点「x,z; x,z; …」（mm，分号或换行隔开）：三行高、自动折行，五六个顶点也整个看得见（原来一行，第 4 个顶点起截成「12.!」）。
+        // 回车或离开生效（和别的框一样），Ctrl+回车 / 粘贴可以换行；写错了底部红字、不发给内核
         void Vertices(WeldFlaw f, int tag)
         {
-            var tb = new TextBox { Text = f.Vertices };
-            var field = new Field(tb) { Height = CtlH };
+            var tb = new TextBox { Text = f.Vertices, Multiline = true, WordWrap = true, AcceptsReturn = false };
+            var field = new Field(tb);
+            field.Height = 3 * TextRenderer.MeasureText("0", Theme.Body).Height + Theme.Px(10);   // 三行：按画字的行高量（比 Font.Height 高 1 px，按它算第三行露不全）
             Action commit = () => { if (tb.Text != f.Vertices) { f.Vertices = tb.Text; Edit(WeldSetup.StageFlaws, f); } };
-            tb.KeyDown += (s, e) => { if (e.KeyCode == Keys.Enter) { commit(); e.SuppressKeyPress = true; } };
+            tb.KeyDown += (s, e) => { if (e.KeyData == Keys.Enter) { commit(); e.SuppressKeyPress = true; } };
             tb.Leave += (s, e) => { commit(); FieldLeave(); };
             tb.Enter += (s, e) => FieldEnter(tag);
-            page.AddFill(new Control[] { Lbl("顶点") }, field, new Control[] { Unit("mm") });
+            page.AddFill(new Control[] { Lbl("顶点") }, field, new Control[] { Unit("mm") }, field.Height + Theme.Px(6));
         }
 
         void EnvPage()
@@ -370,8 +372,9 @@ namespace UndtSim
             Head("散射与回波");
             speckleDrop = Drop("晶粒散斑", WeldSetup.SpeckleNames, s.Speckle, i => s.Speckle = i);
             Switch("底面回波", s.Backwall, v => s.Backwall = v);
-            // 原来叫「波型」，和探头页的「主波型（横波 / 纵波）」混：这里管的是正演里算不算伴生波和 L↔T 转换，不是选横波还是纵波
-            Seg("仿真波型", new[] { "全波型", "仅主波" }, s.AllModes ? 0 : 1, i => s.AllModes = i == 0,
+            // 原来叫「波型」，和探头页的「主波型（横波 / 纵波）」混：这里管的是正演里算不算伴生波和 L↔T 转换，不是选横波还是纵波。
+            // 低频（只排查伪像时切）：下拉，不用分段（256 px 的面板里「仿真波型 ⓘ [全波型 | 仅主波]」挤在一起）
+            Drop("仿真波型", new[] { "全波型", "仅主波" }, s.AllModes ? 0 : 1, i => s.AllModes = i == 0,
                 () => "探头的「主波型」决定聚焦法则和成像用哪种波速；这里的「仿真波型」决定 FMC 正演是否同时算伴生波和 L↔T 波型转换。「仅主波」只用来排查伪像、做对照");
             Row("底面粗糙度", "µm", s.Roughness, 0, 500, v => s.Roughness = v, -1);
             if (s.HasWedge) Switch("楔块混响", s.Reverb, v => s.Reverb = v, Num(s.ReverbDb, -80, 0, v => s.ReverbDb = v), "dB");
@@ -383,7 +386,6 @@ namespace UndtSim
         void AreaPage()
         {
             WeldSetup s = setup;
-            Head("成像范围");
             autoSwitch = Switch("自动适配", s.AutoGrid, v => Restructure(() =>
             {
                 double[] a = s.Area;
@@ -434,7 +436,7 @@ namespace UndtSim
         }
 
         public void Add(Control[] left, Control[] right, int height = 0) { Put(new Line { Left = left, Right = right, H = height > 0 ? height : rowH }); }
-        public void AddFill(Control[] left, Control fill, Control[] right) { Put(new Line { Left = left, Right = right, Fill = fill, H = rowH }); }
+        public void AddFill(Control[] left, Control fill, Control[] right, int height = 0) { Put(new Line { Left = left, Right = right, Fill = fill, H = height > 0 ? height : rowH }); }
         public void AddFull(Control c) { Put(new Line { Left = new[] { c }, Right = new Control[0], H = c.Height, Full = true }); }
 
         void Put(Line l)
@@ -447,7 +449,7 @@ namespace UndtSim
         protected override void OnLayout(LayoutEventArgs e)
         {
             base.OnLayout(e);
-            int pad = Theme.Px(12), gap = Theme.Px(4), y = 0, w = ClientSize.Width;
+            int pad = Theme.Px(12), gap = Theme.Px(4), y = Theme.Px(4), w = ClientSize.Width;   // 页顶留 4：第一行不一定是分组标题，参数行不贴着标题栏的线
             foreach (Line l in lines)
             {
                 if (l.Full) { l.Left[0].SetBounds(pad, y, Math.Max(10, w - 2 * pad), l.H); y += l.H; continue; }

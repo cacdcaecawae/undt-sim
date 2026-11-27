@@ -1,6 +1,6 @@
 // 界面冒烟测试：双击先到窗口里的两步启动页（WeldForm.Launch：没带文件 / 打不开 → 启动页首页，命令行打开工程 → 工作台）→ 新建工程（选工件、示例缺陷开关）→ 工作台实调 bin\undt.dll；
-// 色标拖柄、发收 / 动态范围框滚轮、最近工程、未保存提示（保存 / 不保存 / 取消）、多边形空腔（顶点一行字、截面 / 三维闭合轮廓、实算）、顶栏 GPU ▾ / CPU ▾ 换后端；
-// 没有 dll 就只用假结果核对帧序号状态机。覆盖：模型树（节点、摘要、状态点 ✓ ● ⚠ ○、右键 / ＋ / Delete 增删缺陷、洋红高亮）、下拉、实时 / 手动（F5、500 ms 自动转手动）、
+// 色标拖柄、发收 / 动态范围框滚轮、最近工程、未保存提示（保存 / 不保存 / 取消）、多边形空腔（多行顶点框、截面 / 三维闭合轮廓、实算）、顶栏 GPU ▾ / CPU ▾ 换后端、VTK 改布局只画一帧；
+// 没有 dll 就只用假结果核对帧序号状态机。覆盖：模型树（节点、摘要、状态点 ● ⚠ ○（最新不画 ✓）、右键 / ＋ / Delete 增删缺陷、洋红高亮）、下拉、实时 / 手动（F5、500 ms 自动转手动）、
 // 小图墙、底部抽屉（A 扫只在 S 扫 / 剖线和图像逐点一致 / 原始 FMC 换阵元对、互易 / 消息跳节点 / 日志、收起展开）、TFM 不画 S 扫声线、
 // 侧栏手动收起（模型树图标条、属性面板，点节点展开）、最小化和缩到极小不崩、文件 ▾ 新建工程…三种工件、局部成像范围（探头在范围外照样看得见、拖得动）、窄屏 1366×768、旧 .utweld。
 // 截图只截程序自己的窗口（窗口放在屏幕外），在 bin\ui_weld_*.png：1440×860 常规屏、1366×768 窄屏、21 视图小图墙、圆柱锻件、抽屉收起 / 展开等。
@@ -97,6 +97,7 @@ class UiSmokeTest
                 if (undt == null) { await WeldGridLive(wf, bin); await WeldFixes(wf, bin); }
                 await WeldDrawer(wf, bin, undt == null);
                 await WeldFold(wf, bin, undt == null);
+                await WeldVtk(wf, undt == null);
                 await WeldMinimize(wf);
                 await WeldPieces(wf, bin, undt == null);
                 await WeldNarrow(wf, bin);
@@ -191,11 +192,13 @@ class UiSmokeTest
         Check(!f.onStart && f.cols.Visible && !sv.Visible && f.setup.Piece == "weld" && f.setup.Flaws.Count == 0 && f.tree.Rows.Count == 5 && f.tree.Rows[2].Text == "缺陷 (0)"
             && f.propText == "属性 · 工件" && f.Text == "UNDT Sim · 未命名 · 对接焊缝" && !f.modified, "新建空白对接焊缝：进工作台，0 个缺陷，选中工件：" + f.Text + " / " + f.propText);
         Check(!f.narrow && !f.tree.Compact && f.drawer.Open && f.show3d && !f.viewSplit.Panel2Collapsed, "1440×860 是常规布局：模型树展开、三维开着、抽屉展开");
+        Check(f.setup.Speckle == 0 && f.tree.Rows[3].Summary == "散斑 无" && f.hot == -1 && !f.view.HotSurface && !Shows(f, "UNDT Sim") && f.nameLabel.Font.Bold,
+            "空白工程：没有散斑；选中工件不把整块板子染成洋红；顶栏不重复「UNDT Sim」（标题栏有），工程名粗体起头：" + f.tree.Rows[3].Summary + " / hot " + f.hot);
         if (live)
         {
             UndtResult r = await WeldFrame(f, "sscan", 0);
             Console.WriteLine("空白焊缝首帧（参考孔 + S 扫）共 " + sw.ElapsedMilliseconds + " ms，状态条「" + f.stateBar.State + "」");
-            Check(r != null && r.FlawsInSection.Length == 0 && r.PeakValue > 0 && f.view.BarScale[0] == -60 && f.view.BarScale[1] >= 24, "空白焊缝照常出图（底面回波、散斑），右边色标 −60 ~ +24 dB 以上");
+            Check(r != null && r.FlawsInSection.Length == 0 && r.PeakValue > 0 && f.view.BarScale[0] == -60 && f.view.BarScale[1] >= 24, "空白焊缝照常出图（底面回波），右边色标 −60 ~ +24 dB 以上");
         }
         Tidy(f, "空白焊缝");
         await Task.Delay(400);
@@ -272,7 +275,11 @@ class UiSmokeTest
         Check(lap == null, where + "：属性页这一行挤到一起或出界：" + lap);
         Label cut = All<Label>(f.page).FirstOrDefault(l => !l.AutoSize && l.Text.Length > 0 && TextRenderer.MeasureText(l.Text, l.Font).Width > l.Width);
         Check(cut == null, where + "：属性页上的字放不下（单位列）：" + (cut != null ? cut.Text : ""));
+        NumBox nb = All<NumBox>(f.page).FirstOrDefault(b => b.Visible && TextRenderer.MeasureText(b.Text, b.Font, Size.Empty, TextFormatFlags.NoPadding).Width + Theme.Px(3) > b.ClientSize.Width);   // 编辑框自己左右还有 1~2 px 边距
+        Check(nb == null, where + "：属性页数值框里的数显示不全：" + (nb != null ? nb.AccessibleName + " = " + nb.Text + "（框 " + nb.ClientSize.Width + " px）" : ""));
         Check(bar.LeftGroup.Right <= bar.RightGroup.Left && bar.RightGroup.Right <= bar.Width, where + "：结果区工具条重叠或出界：左组到 " + bar.LeftGroup.Right + "，右组 " + bar.RightGroup.Left + " ~ " + bar.RightGroup.Right + " / " + bar.Width);
+        ToolRow sb = f.sceneBar;
+        Check(!sb.Visible || sb.LeftGroup.Right <= sb.Width, where + "：三维工具条（显示方式 ⌄ | 视角 | 图层 | 导出）出界：到 " + sb.LeftGroup.Right + " / " + sb.Width);
         Rectangle cb = f.view.BarBounds;   // 色标和最宽的刻度字「−120」都在截面图控件里
         Check(cb.Height > Theme.Px(40) && cb.Right + Theme.Px(5) + TextRenderer.MeasureText("−120", Theme.Tick).Width <= f.view.Width, where + "：色标放不下：" + cb + " / " + f.view.Width);
     }
@@ -450,6 +457,7 @@ class UiSmokeTest
         r = await WeldFrame(f, "sscan", fr);
         Check(r != null && Math.Abs(r.RayExitX * 1e3 - f.setup.ExitX(f.setup.Angle, f.setup.X)) < 1e-6 && All<Tip>(f.page).Any(x => x.Explain().Contains("纵波法向超临界"))
             && f.drawer.Messages.Items.Any(x => x.Text.Contains("纵波法向超临界")), "纵波 S 扫：入射点按纵波声速，倾角 ⓘ 和消息里的临界角说明跟着变");
+        Tidy(f, "纵波探头页（探头夹在焊趾 x −26.04）");
         await Task.Delay(300);
         Shot(f, Path.Combine(bin, "ui_weld_lwave.png"));
         fr = f.frames;
@@ -556,12 +564,25 @@ class UiSmokeTest
             "模型树：工件 → 探头 → 缺陷 (4) → 环境 → 成像范围：" + string.Join(" | ", t.Rows.Select(r => r.Text)));
         Check(t.Rows[0].Summary == "对接焊缝 · 碳钢" && t.Rows[1].Summary == "16 阵元 · 切角 36°" && t.Rows[3].Summary == "裂纹" && t.Rows[7].Summary == "散斑 中" && t.Rows[8].Summary == "自动",
             "节点尾部灰色摘要：" + string.Join(" | ", t.Rows.Select(r => r.Summary)));
-        Check(t.Rows.All(r => r.State == ModelTree.Ok), "参数都合理、结果最新：全是 ✓");
-        // 点节点：属性页换成那一阶段，洋红换成探头
+        Check(t.Rows.All(r => r.State == ModelTree.Ok), "参数都合理、结果最新：状态全是 Ok");
+        using (var b = new Bitmap(t.Width, t.Height))   // 最新（Ok）不画东西：原来满屏绿 ✓ 是噪音，只在要人注意时画 ● ⚠ ○
+        {
+            t.DrawToBitmap(b, new Rectangle(Point.Empty, t.Size));
+            int green = 0;
+            for (int y = 0; y < b.Height; y++)
+                for (int x = b.Width * 3 / 4; x < b.Width; x++) { Color c = b.GetPixel(x, y); if (c.G > 150 && c.R < 120 && c.B < 140) green++; }
+            Check(green == 0, "状态最新时模型树不画绿 ✓：" + green + " 个绿像素");
+        }
+        // 点节点：属性页换成那一阶段；选「探头」节点本身不标洋红（具体输入框有焦点时才标它管的东西）
         t.ClickForTest(Probe, -1);
         await Task.Delay(100);
-        Check(t.Stage == Probe && f.propText == "属性 · 探头" && f.hot == WeldForm.HotProbe && f.view.HotWedge && Shows(f, "阵元数") && Shows(f, "倾角")
-            && All<Tip>(f.page).Any(x => x.Explain().Contains("第二临界角")) && f.wedgeSeg != null && f.shapeDrop != null && f.wedgeMatDrop != null, "点「探头」：属性页、楔块洋红、倾角 ⓘ 是临界角");
+        Check(t.Stage == Probe && f.propText == "属性 · 探头" && f.hot == -1 && !f.view.HotWedge && Shows(f, "阵元数") && Shows(f, "倾角")
+            && All<Tip>(f.page).Any(x => x.Explain().Contains("第二临界角")) && f.wedgeSeg != null && f.shapeDrop != null && f.wedgeMatDrop != null, "点「探头」：属性页换了、楔块不标洋红、倾角 ⓘ 是临界角");
+        All<NumBox>(f.page).First(x => x.AccessibleName == "倾角").Focus();
+        await Task.Delay(100);
+        Check(f.hot == WeldForm.HotProbe && f.view.HotWedge, "倾角框有焦点：楔块洋红（它管的东西）");
+        t.Focus();
+        await Task.Delay(100);
         Tidy(f, "探头页");
         // ↓：到「缺陷」（列表页），再 ↓ 到 #1
         t.KeyForTest(Keys.Down);
@@ -625,7 +646,9 @@ class UiSmokeTest
         // 下拉：材料（工件）、散斑档位（环境）；摘要跟着变
         t.ClickForTest(Piece, -1);
         Item(f.materialDrop.Menu(), "粗晶钢").PerformClick();
-        Check(f.setup.Material == 2 && f.materialDrop.Selected == 2 && t.Rows[0].Summary == "对接焊缝 · 粗晶钢" && f.hot == WeldForm.HotPlate && f.view.HotSurface, "材料下拉：粗晶钢，摘要跟着变；选中工件时工件外形洋红");
+        Check(f.setup.Material == 2 && f.materialDrop.Selected == 2 && t.Rows[0].Summary == "对接焊缝 · 粗晶钢" && f.hot == -1 && !f.view.HotSurface, "材料下拉：粗晶钢，摘要跟着变；选中工件时板子不染洋红");
+        Check(!All<GroupHeader>(f.page).Any(h => h.Text == "工件" || h.Text == "材料") && All<GroupHeader>(f.page).Any(h => h.Text == "单 V 坡口"),
+            "工件页：页顶不再写一遍「工件」，材料跟在板厚后面、不另起「材料 / 材料」一组：" + string.Join(" | ", All<GroupHeader>(f.page).Select(h => h.Text)));
         f.materialDrop.Selected = 1;
         t.ClickForTest(Env, -1);
         f.speckleDrop.Selected = 3;
@@ -686,9 +709,14 @@ class UiSmokeTest
             "两个顶点：#5 ⚠、底部红字、▶ 计算灰掉：" + f.propNote.Text);
         type("9,11; 13,11; 11,21");
         Check(t.StateOf(Flaws, k) == ModelTree.Error && f.propNote.Text.Contains("伸出工件了"), "顶点出了底面：⚠、红字：" + f.propNote.Text);
+        type("9,11\r\n13,11;\r\n 11,14\r\n");
+        Check(f.problem == null && p.Outline(f.setup.T, f.setup.Y).Length == 3, "一行一个顶点（换行隔开、分号换行混着、末尾空行）也认：" + f.propNote.Text);
         int fr = f.frames;
         type("9,11; 13,11; 13,12.5; 10.5,12.5; 10.5,15; 9,15; 9,11");
         Check(f.problem == null && f.propNote.Text == "" && t.StateOf(Flaws, k) != ModelTree.Error && p.Outline(f.setup.T, f.setup.Y).Length == 6, "L 形（末点照抄首点）：没问题，6 个顶点");
+        int textH = TextRenderer.MeasureText(tb.Text, tb.Font, new Size(tb.ClientSize.Width - Theme.Px(6), 0), TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl).Height;   // 编辑框左右各有几像素边距，按窄一点量
+        Check(tb.Multiline && tb.Parent.Height >= 3 * Theme.Body.Height && textH <= tb.ClientSize.Height,
+            "顶点框三行高、自动折行：7 个顶点整段看得见（原来一行截成「12.!」）：字高 " + textH + " / 框高 " + tb.ClientSize.Height);
         if (live)
         {
             UndtResult r = await WeldFrame(f, mode, fr);
@@ -1230,7 +1258,7 @@ class UiSmokeTest
         if (i >= 0) d.Messages.ClickForTest(i);
         Check(f.tree.Stage == Probe && f.propText == "属性 · 探头" && f.propNote.ForeColor == Theme.Orange && f.propNote.Text.Contains("前端外"), "点提示消息：跳到探头，属性面板底部橙字");
         int fr = f.frames;
-        NumBox front = Box(f, "端距 前");   // 在探头页的框里改回 4（和用户一样走输入框）
+        NumBox front = Box(f, "前端距");   // 在探头页的框里改回 4（和用户一样走输入框）
         front.Text = "4";
         front.Commit();
         Check(f.setup.WedgeFront == 4 && f.propNote.Text == "", "端距改回 4：提示消失");
@@ -1286,6 +1314,78 @@ class UiSmokeTest
         f.layoutSeg.Selected = 0;
         f.modeSeg.Selected = 0;
         await Idle(f);
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")] static extern int GetWindowLong(IntPtr h, int index);
+
+    // 三维改布局不闪：VTK（默认）时整窗不开 WS_EX_COMPOSITED（GDI 离屏合成和 OpenGL 的 SwapBuffers 打架），VTK 子窗口往上整条父链都带 WS_CLIPCHILDREN（底色不刷到三维上）；
+    // 拖截面 | 三维分隔条、拖模型树分隔条、拖抽屉上沿、收起 / 展开模型树和属性面板、抽屉收起 / 展开、放大 / 还原、三维开关、切小图墙 ——
+    // 每一下三维只画一帧（排完版整窗重画那一次：不画中间大小、不画两遍），画的就是最终大小（面板 = VTK 窗口 = 那一帧的大小）。
+    // WPF（UNDT_RENDERER=wpf 或没有 ext\vtk）：拖分隔条时照旧整窗双缓冲，松手关掉
+    static async Task WeldVtk(WeldForm f, bool live)
+    {
+        for (int t = 0; t < 60 && (f.engine.Busy || live && f.stale); t++) await Task.Delay(100);
+        Scene3D sc = f.scene;
+        bool smooth = false;
+        if (sc.VtkHostControl == null)
+        {
+            f.viewSplit.DragForTest(-20, 2, () => smooth |= Ios.IsSmooth(f));
+            f.viewSplit.DragForTest(20, 2);
+            Check(smooth && !Ios.IsSmooth(f) && !VtkView.Active, "WPF 三维（" + sc.Backend + "）：拖分隔条时照旧整窗双缓冲，松手关掉");
+            Console.WriteLine("三维用 WPF：拖分隔条时整窗双缓冲" + (smooth ? "开着" : "没开") + "，松手" + (Ios.IsSmooth(f) ? "没关" : "关掉"));
+            return;
+        }
+        for (Control c = sc.VtkHostControl; c != null; c = c.Parent)
+            Check((GetWindowLong(c.Handle, -16) & 0x02000000) != 0, "VTK 子窗口往上的父链都带 WS_CLIPCHILDREN：" + c.GetType().Name);
+        int steps = 0;
+        Func<string, int, Action, Task> one = async (what, want, act) =>
+        {
+            for (int t = 0, last = -1; t < 30 && sc.Renders != last; t++) { last = sc.Renders; await Task.Delay(100); }   // 上一步排着的都画完、静下来
+            int r0 = sc.Renders;
+            act();
+            await Task.Delay(300);
+            int n = sc.Renders - r0;
+            Size[] z = sc.VtkSizes;
+            Check(n == want && (want == 0 || z[0] == z[1] && z[1] == z[2]) && !Ios.IsSmooth(f),
+                "VTK " + what + "：三维画了 " + n + " 帧（应 " + want + "）；面板 / VTK 窗口 / 那一帧 " + string.Join(" / ", z.Select(s => s.Width + "×" + s.Height)));
+            steps++;
+        };
+        int d0 = f.viewSplit.SplitterDistance, c0 = f.cols.SplitterDistance, h0 = f.drawer.Height;
+        await one("拖截面 | 三维分隔条 6 步", 6, () => f.viewSplit.DragForTest(-60, 6, () => smooth |= Ios.IsSmooth(f)));
+        await one("拖回去", 6, () => f.viewSplit.DragForTest(60, 6));
+        await one("拖模型树分隔条 4 步", 4, () => f.cols.DragForTest(40, 4, () => smooth |= Ios.IsSmooth(f)));
+        await one("拖回去", 4, () => f.cols.DragForTest(-40, 4));
+        await one("拖抽屉上沿 4 步", 4, () => f.drawer.ResizeForTest(40, 4));
+        await one("拖回去", 4, () => f.drawer.ResizeForTest(-40, 4));
+        Check(!smooth && f.viewSplit.SplitterDistance == d0 && f.cols.SplitterDistance == c0 && f.drawer.Height == h0,
+            "拖的全程没开整窗双缓冲，拖回去布局照旧：" + f.viewSplit.SplitterDistance + "/" + d0 + " " + f.cols.SplitterDistance + "/" + c0 + " " + f.drawer.Height + "/" + h0);
+        await one("模型树 ‹ 收成图标条", 1, () => f.tree.Fold.PerformClick());
+        await one("模型树 › 展开", 1, () => f.tree.Fold.PerformClick());
+        await one("属性面板 ‹ 收起", 1, () => f.propFold.PerformClick());
+        await one("点模型树已选中的节点：属性面板展开", 1, () => f.tree.ClickForTest(f.tree.Stage, f.tree.Flaw));
+        await one("抽屉收起", 1, () => f.drawer.Open = false);
+        await one("抽屉展开", 1, () => f.drawer.Open = true);
+        await one("双击三维放大", 1, () => f.ToggleMax(1));
+        await one("再双击还原", 1, () => f.ToggleMax(1));
+        await one("双击截面放大（三维收起，不画）", 0, () => f.ToggleMax(0));
+        await one("还原（三维回来）", 1, () => f.ToggleMax(0));
+        await one("关三维", 0, () => f.view3dBar.SetOn(0, false));
+        await one("开三维", 1, () => f.view3dBar.SetOn(0, true));
+        if (live)
+        {
+            int fr = f.frames;
+            f.modeSeg.Selected = 2;
+            f.layoutSeg.Selected = 1;
+            UndtResult r = await WeldFrame(f, "multiview_tfm", fr);
+            for (int t = 0; t < 50 && (r == null || r.Views == null); t++) { await Task.Delay(100); r = f.result; }
+            await one("小图墙 → 单图（内存里重合融合图、换三维截面贴图，和排版的重画并成一帧）", 1, () => f.layoutSeg.Selected = 0);
+            await one("单图 → 小图墙", 1, () => f.layoutSeg.Selected = 1);
+            fr = f.frames;
+            f.layoutSeg.Selected = 0;
+            f.modeSeg.Selected = 0;
+            await WeldFrame(f, "sscan", fr);
+        }
+        Console.WriteLine("VTK 改布局：" + steps + " 种操作逐一核对三维帧数、大小；" + sc.Backend);
     }
 
     // 最小化再还原、缩到极小再放回（实机最小化时 SplitterDistance 抛过 InvalidOperationException）：不出异常，布局还原
@@ -1391,7 +1491,7 @@ class UiSmokeTest
         // 楔块外形：下拉
         f.wedgeSeg.Selected = 0;
         await Task.Delay(300);
-        Check(f.setup.HasWedge && f.setup.A0 == 35 && Shows(f, "外形") && Shows(f, "端距") && f.shapeDrop != null && f.shapeDrop.Count == 4, "换回有楔块：外形（下拉）、端距回来，扇扫 35° ~ 75°");
+        Check(f.setup.HasWedge && f.setup.A0 == 35 && Shows(f, "外形") && Shows(f, "前端距") && f.shapeDrop != null && f.shapeDrop.Count == 4, "换回有楔块：外形（下拉）、端距回来，扇扫 35° ~ 75°");
         Item(f.shapeDrop.Menu(), "前斜梯形").PerformClick();
         await Task.Delay(200);
         Check(f.setup.WedgeShape == 2 && f.setup.WedgeAt(f.setup.X).Length == 6 && f.tree.Rows[1].Summary == "16 阵元 · 前斜 36°", "下拉换楔块外形：前斜梯形，摘要跟着变");
@@ -1402,10 +1502,11 @@ class UiSmokeTest
         fr = f.frames;
         f.tree.Select(Area, -1);
         await Task.Delay(100);
-        Check(f.gridBoxes.All(b => !b.Parent.Enabled) && f.gridBoxes[1].Value == 50 && f.hot == WeldForm.HotArea && f.view.HotArea, "自动适配时成像范围灰着、显示自动值；选中时截面外框洋红");
+        Check(f.gridBoxes.All(b => !b.Parent.Enabled) && f.gridBoxes[1].Value == 50 && f.hot == -1 && !f.view.HotArea && !All<GroupHeader>(f.page).Any(h => h.Text == "成像范围"),
+            "自动适配时成像范围灰着、显示自动值；自动的范围就是整张图，选中不标洋红；页顶不再写一遍「成像范围」");
         f.autoSwitch.Flip();
         await Task.Delay(300);
-        Check(!f.setup.AutoGrid && f.gridBoxes.All(b => b.Parent.Enabled) && f.setup.GridX1 == 50, "关掉自动：从自动值开始改");
+        Check(!f.setup.AutoGrid && f.gridBoxes.All(b => b.Parent.Enabled) && f.setup.GridX1 == 50 && f.hot == WeldForm.HotArea && f.view.HotArea, "关掉自动：从自动值开始改；自定义的范围选中时洋红标出");
         foreach (var kv in new[] { Tuple.Create(0, "-50"), Tuple.Create(1, "30"), Tuple.Create(3, "19"), Tuple.Create(4, "0.2") }) { f.gridBoxes[kv.Item1].Text = kv.Item2; f.gridBoxes[kv.Item1].Commit(); }
         Check(f.setup.GridX0 == -50 && f.setup.GridX1 == 30 && f.setup.GridZ1 == 19 && f.setup.GridStep == 0.2 && f.propNote.Text == "" && f.tree.Rows.Last().Summary == "自定义", "自定义成像范围：" + f.propNote.Text);
         if (live)
@@ -1481,7 +1582,7 @@ class UiSmokeTest
         f.view3dBar.SetOn(0, false);
         Fit(f, 1440, 860);
         await Task.Delay(400);
-        Check(!f.narrow && !f.tree.Compact && f.cols.SplitterDistance == Theme.Px(200) && f.show3d && !f.viewSplit.Panel2Collapsed && f.drawer.Open && f.drawer.Height == Theme.Px(160),
+        Check(!f.narrow && !f.tree.Compact && f.cols.SplitterDistance == Theme.Px(184) && f.show3d && !f.viewSplit.Panel2Collapsed && f.drawer.Open && f.drawer.Height == Theme.Px(160),
             "回到 1440×860：模型树、三维、抽屉都还原");
     }
 

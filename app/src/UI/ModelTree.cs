@@ -1,5 +1,6 @@
 // 模型树（工作台左栏）：工件 → 探头 → 缺陷（每条缺陷一个子项）→ 环境 → 成像范围，按 CIVA 的工艺阶段固定排序、最多两层，不能拖动排序（缺陷顺序没有物理意义）。
-// 每行：阶段图标、名字、灰色短摘要（不展开也看得到关键值）、最右边状态点：绿 ✓ 最新 / 橙 ● 改过还没算（手动模式）/ 红 ⚠ 参数不合理 / 空心 ○ 缺陷关闭。
+// 每行：阶段图标、名字（阶段粗体，缺陷子项正常字重、缩进、左边一道引导线）、灰色短摘要（不展开也看得到关键值）、最右边状态点：
+// 只在要人注意时画 —— 橙 ● 改过还没算（手动模式）/ 红 ⚠ 参数不合理 / 空心 ○ 缺陷关闭；最新（Ok）不画（原来满屏绿 ✓，是噪音）。
 // 选中整行浅蓝底；「缺陷」行尾一个 ＋（新增），缺陷上右键：新增、复制、启用 / 关闭、删除；↑ / ↓ 换节点，Delete 删缺陷。
 // 窄屏（Compact）收成 40 px 的竖图标条：5 个阶段图标（有 ⚠ / ● 时右上角一个小点），悬停写名字和摘要，点了属性面板切到那一阶段。
 // 标题行右头一个 ‹（收成图标条），图标条顶上一个 ›（展开）：大屏也能手动收起，给结果区让地方（工作台记住用户收起的，宽窄屏切换时不弹回）。
@@ -170,10 +171,13 @@ namespace UndtSim
             {
                 int x, right;
                 Span(r, out x, out right);
-                if (TextRenderer.MeasureText(r.Text, Theme.Body, Size.Empty, Measure).Width > right - x) return r.Text;
+                if (TextRenderer.MeasureText(r.Text, FontOf(r), Size.Empty, Measure).Width > right - x) return r.Text;
             }
             return null;
         }
+
+        /// <summary>阶段行粗体（树的骨架），缺陷子项正常字重。</summary>
+        static Font FontOf(Row r) { return r.Flaw >= 0 ? Theme.Body : Theme.Bold; }
 
         // 一行里名字从哪开始、名字和摘要最多画到哪（右边留给 ＋ 和状态点）
         void Span(Row r, out int x, out int right)
@@ -339,12 +343,14 @@ namespace UndtSim
                     StageIcons[r.Stage](g, new RectangleF(Theme.Px(12), rr.Y + (RowH - ic) / 2f, ic, ic), on ? Theme.Accent : Theme.Axis, on);
                     g.SmoothingMode = SmoothingMode.None;
                 }
+                else using (var p = new Pen(Theme.Border)) g.DrawLine(p, Theme.Px(12) + ic / 2, rr.Top, Theme.Px(12) + ic / 2, rr.Bottom);   // 缩进引导线：从「缺陷」图标正下方一路连下来
                 int x, right;
                 Span(r, out x, out right);
-                Color fore = r.State == Off ? Theme.Muted : Theme.Text;
-                int tw = Math.Min(right - x, TextRenderer.MeasureText(g, r.Text, Theme.Body, Size.Empty, Measure).Width);
-                TextRenderer.DrawText(g, r.Text, Theme.Body, new Rectangle(x, rr.Y, tw + 1, RowH), fore, One);
-                int sx = x + tw + Theme.Px(8);
+                Font font = FontOf(r);
+                Color fore = r.State == Off ? Theme.Muted : child ? Theme.Label : Theme.Text;
+                int tw = Math.Min(right - x, TextRenderer.MeasureText(g, r.Text, font, Size.Empty, Measure).Width);
+                TextRenderer.DrawText(g, r.Text, font, new Rectangle(x, rr.Y, tw + 1, RowH), fore, One);
+                int sx = x + tw + Theme.Px(10);
                 if (r.Summary.Length > 0 && sx < right - Theme.Px(12))
                     TextRenderer.DrawText(g, r.Summary, Theme.Small, new Rectangle(sx, rr.Y, right - sx, RowH), Theme.Muted, One);
                 if (plus)
@@ -389,18 +395,15 @@ namespace UndtSim
             }
         }
 
-        /// <summary>状态点：绿 ✓、橙 ●、红 ⚠、空心 ○，中心 (cx, cy)。</summary>
+        /// <summary>状态点：橙 ●、红 ⚠、空心 ○，中心 (cx, cy)；最新（Ok）不画。</summary>
         internal static void DrawState(Graphics g, int state, float cx, float cy)
         {
+            if (state == Ok) return;
             SmoothingMode old = g.SmoothingMode;
             g.SmoothingMode = SmoothingMode.AntiAlias;
             float s = Theme.Px(5);
             switch (state)
             {
-                case Ok:
-                    using (var p = new Pen(Theme.Green, Math.Max(1.5f, Theme.K * 1.8f)) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
-                        g.DrawLines(p, new[] { new PointF(cx - s * 0.9f, cy), new PointF(cx - s * 0.25f, cy + s * 0.65f), new PointF(cx + s * 0.9f, cy - s * 0.7f) });
-                    break;
                 case Pending:
                     using (var b = new SolidBrush(Theme.Orange)) g.FillEllipse(b, cx - s * 0.8f, cy - s * 0.8f, s * 1.6f, s * 1.6f);
                     break;

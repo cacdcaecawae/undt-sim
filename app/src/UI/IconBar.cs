@@ -1,5 +1,5 @@
 // 选项控件（高 24、圆角 4，和输入框一套）：
-//   IconBar：分段样式的图标按钮组，浅灰底，选中 / 打开的那格白色块、图标蓝色；悬停显示名字。Radio（单选，三维显示方式）、Toggle（各自开关，图层）、Action（点一下做一件事，视角、导出）。
+//   IconBar：分段样式的图标按钮组，浅灰底，选中 / 打开的那格白色块、图标蓝色；悬停显示名字。Radio（单选）、Toggle（各自开关，图层）、Action（点一下做一件事，视角、导出）。
 //   Segmented：文字分段（2–3 项、经常切换的：成像模式、包络 / 射频、实时 / 手动、有无楔块）。
 //   Dropdown：下拉（低频或 4 项以上的：材料、楔块外形 / 材料、散斑档位、缺陷类型、工件类型），点开是圆角浮层菜单。
 //   ToolRow：一行工具（结果区、三维视口的工具条），放不下时把能收的（IFoldable）收成「一格 + ⌄」，点开是菜单。
@@ -292,7 +292,7 @@ namespace UndtSim
                     }
                 Font f = Theme.Body;
                 var cell = Rectangle.Round(r);
-                TextRenderer.DrawText(g, items[i], f, cell, i == selected ? Theme.Text : Theme.Axis, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
+                TextRenderer.DrawText(g, items[i], f, cell, i == selected ? Theme.Text : Theme.Muted, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
                 if (dots[i])
                 {
                     float tw = TextRenderer.MeasureText(items[i], f, Size.Empty, TextFormatFlags.NoPadding).Width, d = Theme.Px(5);
@@ -304,7 +304,7 @@ namespace UndtSim
         }
     }
 
-    /// <summary>下拉（低频或 4 项以上的选项）：和输入框同款的灰底圆角块，右边 ⌄；点开是圆角浮层菜单，当前项打勾。
+    /// <summary>下拉（低频或 4 项以上的选项）：和输入框同款的白底 1 px 边圆角块，右边 ⌄；点开是圆角浮层菜单，当前项打勾。
     /// 键盘：↑ / ↓ 直接换上一个 / 下一个；回车、空格、F4、Alt+↓ 打开菜单。</summary>
     class Dropdown : Control
     {
@@ -377,7 +377,7 @@ namespace UndtSim
         protected override void OnPaint(PaintEventArgs e)
         {
             Graphics g = e.Graphics;
-            Theme.FillRound(g, this, ClientRectangle, Theme.CtlRadius, hover && Enabled ? Theme.Shade(Theme.Fill, 0.03f) : Theme.Fill, Focused ? Theme.Accent : Color.Empty);
+            Theme.FillRound(g, this, ClientRectangle, Theme.CtlRadius, Enabled ? Theme.Panel : Theme.Back, !Enabled ? Theme.Border : Focused ? Theme.Accent : hover ? Theme.EdgeHover : Theme.Edge);   // 和输入框一套：白底 1 px 边
             int cw = Theme.Px(20);
             TextRenderer.DrawText(g, items[selected], Font, new Rectangle(Theme.Px(8), 0, Width - Theme.Px(8) - cw, Height), Enabled ? Theme.Text : Theme.Muted,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
@@ -469,7 +469,7 @@ namespace UndtSim
             Fill(g, k.Right, Color.FromArgb(alpha, c));
         }
 
-        static void Edges(Graphics g, Cube k, Color c, bool hidden = false)
+        static void Edges(Graphics g, Cube k, Color c)
         {
             using (var p = P(c))
             {
@@ -477,23 +477,6 @@ namespace UndtSim
                 g.DrawLines(p, new[] { k.T3, k.T2, k.T1 });
                 g.DrawLine(p, k.T2, k.B2);
             }
-            if (hidden)
-                using (var p = P(c, 1f)) { p.DashStyle = DashStyle.Dot; g.DrawLines(p, new[] { k.B3, k.Back, k.B1 }); g.DrawLine(p, k.Back, k.T0); }
-        }
-
-        // ---- 显示方式 ----
-        public static void ShadedEdges(Graphics g, RectangleF r, Color c, bool on) { var k = new Cube(r); Faces(g, k, c); Edges(g, k, Darker(c)); }
-        public static void Shaded(Graphics g, RectangleF r, Color c, bool on) { Faces(g, new Cube(r), c); }
-        public static void Wire(Graphics g, RectangleF r, Color c, bool on) { Edges(g, new Cube(r), c, true); }
-        public static void XRay(Graphics g, RectangleF r, Color c, bool on) { var k = new Cube(r); Faces(g, k, c, 70); Edges(g, k, c, true); }
-
-        public static void Section(Graphics g, RectangleF r, Color c, bool on)
-        {
-            var k = new Cube(r);
-            Edges(g, k, c, false);
-            PointF a = Mid(k.T3, k.T2), b = Mid(k.T0, k.T1), bb = Mid(k.Back, k.B1), ab = Mid(k.B3, k.B2);   // 竖着切开的一刀
-            Fill(g, new[] { a, b, bb, ab }, Color.FromArgb(150, c));
-            using (var p = P(c)) g.DrawPolygon(p, new[] { a, b, bb, ab });
         }
 
         // ---- 视角 ----
@@ -676,8 +659,5 @@ namespace UndtSim
                 g.DrawLine(p, cx, cy - a, cx, cy + a);
             }
         }
-
-        static PointF Mid(PointF a, PointF b) { return new PointF((a.X + b.X) / 2, (a.Y + b.Y) / 2); }
-        static Color Darker(Color c) { return ControlPaint.Dark(c, 0.15f); }
     }
 }

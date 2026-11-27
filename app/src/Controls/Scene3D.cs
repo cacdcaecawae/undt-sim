@@ -8,6 +8,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Windows.Forms.Integration;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
@@ -111,15 +112,17 @@ namespace UndtSim
                     BeginInvoke((Action)(() => { var h = vhost; vhost = null; Controls.Remove(h); h.Dispose(); BuildWpf(); UpdateCamera(); }));
                     return;
                 }
+                vhost.HasVtk = true;
+                vhost.ApplyRound();
                 for (int i = 0; i < layers.Length; i++) { if (contents[i] != null) vtk.SetLayer(i, contents[i]); vtk.Show(i, shown[i]); }
                 UpdateCamera();
             };
-            vhost.HandleDestroyed += (s, e) => { if (vtk != null) { vtk.Dispose(); vtk = null; } };
+            vhost.HandleDestroyed += (s, e) => { vhost.HasVtk = false; if (vtk != null) { vtk.Dispose(); vtk = null; } };
             vhost.Resize += (s, e) =>
             {
                 var r = vhost.ClientRectangle;
                 if (r.Width < 2 || r.Height < 2) return;
-                using (var path = Theme.Round(r, Theme.PanelRadius)) { var old = vhost.Region; vhost.Region = new System.Drawing.Region(path); if (old != null) old.Dispose(); }
+                vhost.ApplyRound();
                 if (vtk != null) vtk.Resize(r.Width, r.Height);
             };
             System.Drawing.Point lastPt = System.Drawing.Point.Empty;
@@ -165,6 +168,9 @@ namespace UndtSim
         /// <summary>VTK 排着没画的马上画（测试量「改完到画好」的耗时）；VTK 画了几帧。</summary>
         internal void Flush() { if (vtk != null) vtk.Flush(); }
         internal int Renders { get { return vtk != null ? vtk.Renders : 0; } }
+        /// <summary>测试用：VTK 子窗口的父面板（查整条父链的 WS_CLIPCHILDREN）；面板、VTK 窗口、最近一帧画的大小（改完布局三者该一样）。没有 VTK 时 null。</summary>
+        internal System.Windows.Forms.Control VtkHostControl { get { return vtk != null ? vhost : null; } }
+        internal System.Drawing.Size[] VtkSizes { get { return vtk != null ? new[] { vhost.ClientSize, vtk.WindowSize, vtk.RenderedSize } : null; } }
 
         protected override void Dispose(bool disposing)
         {
@@ -172,10 +178,44 @@ namespace UndtSim
             base.Dispose(disposing);
         }
 
-        /// <summary>VTK 子窗口的父面板：能拿焦点（滚轮），不画背景（VTK 盖满）。</summary>
+        protected override System.Windows.Forms.CreateParams CreateParams
+        {
+            get
+            {
+                var cp = base.CreateParams;
+                cp.Style |= 0x02000000;   // WS_CLIPCHILDREN：不把白底刷到 VTK / WPF 子窗口上
+                return cp;
+            }
+        }
+
+        /// <summary>VTK 子窗口的父面板：能拿焦点（滚轮），带 WS_CLIPCHILDREN 且不擦背景（VTK 盖满）；圆角用 SetWindowRgn(..., false) 不触发重绘闪白。</summary>
         sealed class VtkHost : System.Windows.Forms.Panel
         {
+            [DllImport("gdi32")] static extern IntPtr CreateRoundRectRgn(int l, int t, int r, int b, int w, int h);
+            [DllImport("gdi32")] static extern bool DeleteObject(IntPtr h);
+            [DllImport("user32")] static extern int SetWindowRgn(IntPtr hwnd, IntPtr rgn, bool redraw);
+            public bool HasVtk;
+            System.Drawing.Size rounded;
+
             public VtkHost() { SetStyle(System.Windows.Forms.ControlStyles.Selectable, true); TabStop = false; }
+
+            protected override System.Windows.Forms.CreateParams CreateParams
+            {
+                get { var cp = base.CreateParams; cp.Style |= 0x02000000; return cp; }   // WS_CLIPCHILDREN
+            }
+
+            public void ApplyRound()
+            {
+                var sz = ClientSize;
+                if (!IsHandleCreated || sz.Width < 2 || sz.Height < 2 || sz == rounded) return;
+                rounded = sz;
+                int d = 2 * Theme.PanelRadius;
+                IntPtr rgn = CreateRoundRectRgn(0, 0, sz.Width + 1, sz.Height + 1, d, d);
+                if (rgn != IntPtr.Zero && SetWindowRgn(Handle, rgn, false) == 0) DeleteObject(rgn);
+            }
+
+            protected override void OnPaintBackground(System.Windows.Forms.PaintEventArgs e) { if (!HasVtk) base.OnPaintBackground(e); }
+            protected override void OnPaint(System.Windows.Forms.PaintEventArgs e) { if (!HasVtk) base.OnPaint(e); }
         }
 
         /// <summary>只截程序自己的窗口（不抓屏幕，用户在用电脑时也不会截到别的窗口）：WinForms 部分 DrawToBitmap，

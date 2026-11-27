@@ -30,12 +30,13 @@ namespace UndtSim
         bool topFixed = true;                       // topDb 是按固定增益定的（固定 ↔ 归一一换就复位）
         internal readonly StateBar stateBar = new StateBar { Dock = DockStyle.Bottom };
         internal ToolRow resultBar, sceneBar;
-        internal IconBar lookBar, layerBar, view3dBar;
+        internal Dropdown lookDrop;                 // 三维显示方式（低频、5 项：下拉，不占 5 个图标格）
+        internal IconBar layerBar, view3dBar;
         internal int maxed = -1;                    // 双击放大的那块：0 截面成像、1 三维；−1 没有
         internal bool show3d = true;                // 三维副视图开着（工具条右边的开关；窄屏默认关）
         int look = LookSection;                     // 默认剖切：钢板只留探头截面后面那半块，截面贴图在切面上看得见（不剖切时埋在钢板里）
         static readonly string[] Modes = { "sscan", "tfm", "multiview_tfm", "beam_field" };
-        static readonly string[] Looks = { "着色 + 边线", "着色", "线框", "透明", "剖切（扫查面）" };
+        static readonly string[] Looks = { "着色+边线", "着色", "线框", "透明", "剖切" };
         const int LookShadedEdges = 0, LookShaded = 1, LookWire = 2, LookXRay = 3, LookSection = 4;
 
         static Padding Gap { get { return new Padding(0, 0, Theme.Px(6), 0); } }
@@ -90,14 +91,15 @@ namespace UndtSim
             return p;
         }
 
-        // 三维副视图：视口 + 下面一行工具（显示方式、视角、图层、导出；放不下时收起）
+        // 三维副视图：视口 + 下面一行工具：显示方式 ⌄ | 视角与复位 | 图层 | 导出（细竖线分组；放不下时图标组收起）。
+        // 原来显示方式也是 5 个图标，一排 15 个雷同的灰色小方块分不出组
         Control ScenePane()
         {
-            lookBar = new IconBar(IconBar.Kind.Radio, Looks, new IconBar.IconPainter[] { Icons.ShadedEdges, Icons.Shaded, Icons.Wire, Icons.XRay, Icons.Section }) { Margin = new Padding(0, 0, Theme.Px(8), 0) };
-            lookBar.Selected = look;
-            lookBar.Changed += i => { look = i; BuildScene(); };
+            lookDrop = new Dropdown(Looks, look) { Margin = Padding.Empty, AccessibleName = "三维显示方式" };
+            toolTip.SetToolTip(lookDrop, "三维显示方式（剖切：钢板只留探头截面后面那半块，截面图像露在切面上）");
+            lookDrop.Changed += i => { look = i; BuildScene(); };
             var presets = new[] { Tuple.Create(-30.0, 16.0), Tuple.Create(0.0, 0.0), Tuple.Create(0.0, 89.0), Tuple.Create(90.0, 0.0) };
-            var viewBar = new IconBar(IconBar.Kind.Action, new[] { "等轴", "正视（看扫查截面）", "俯视", "侧视", "复位（对准探头）" }, new IconBar.IconPainter[] { Icons.Iso, Icons.Front, Icons.Top, Icons.Side, Icons.Fit }) { Margin = new Padding(0, 0, Theme.Px(8), 0) };
+            var viewBar = new IconBar(IconBar.Kind.Action, new[] { "等轴", "正视（看扫查截面）", "俯视", "侧视", "复位（对准探头）" }, new IconBar.IconPainter[] { Icons.Iso, Icons.Front, Icons.Top, Icons.Side, Icons.Fit }) { Margin = Padding.Empty };
             viewBar.Changed += i => { if (i < presets.Length) scene.View(presets[i].Item1, presets[i].Item2); else { FrameProbe(); scene.Home(); } };
             var layerIds = new[] { new[] { Scene3D.Specimen, Scene3D.Edges }, new[] { Scene3D.Probe, Scene3D.Wedge }, new[] { Scene3D.Defect }, new[] { Scene3D.Result } };
             layerBar = new IconBar(IconBar.Kind.Toggle, new[] { "钢板", "探头", "缺陷", "截面图像" }, new IconBar.IconPainter[] { Icons.Block, Icons.Probe, Icons.Defect, Icons.Slice }) { Margin = Padding.Empty };
@@ -106,8 +108,8 @@ namespace UndtSim
             var shot = ActionIcon("导出三维图", Icons.Export);
             shot.Changed += i => ExportPng("三维.png", path => { using (var b = scene.Snapshot()) b.Save(path); });
             sceneBar = new ToolRow { Dock = DockStyle.Bottom, Height = Theme.Px(32), Rule = false };
-            sceneBar.LeftGroup.Controls.AddRange(new Control[] { lookBar, viewBar, layerBar });
-            sceneBar.RightGroup.Controls.Add(shot);
+            Func<Control> rule = () => new Label { AutoSize = false, Size = new Size(1, Theme.Px(16)), BackColor = Theme.Border, Margin = new Padding(Theme.Px(8), Theme.Px(4), Theme.Px(8), 0) };
+            sceneBar.LeftGroup.Controls.AddRange(new Control[] { lookDrop, rule(), viewBar, rule(), layerBar, rule(), shot });
             var pane = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Panel, Padding = new Padding(Theme.Px(2), 0, 0, 0) };
             pane.Controls.Add(scene);
             pane.Controls.Add(sceneBar);
@@ -312,8 +314,7 @@ namespace UndtSim
         void ShowPanes()
         {
             bool side = maxed < 0, v2 = maxed != 1, v3 = maxed == 1 || maxed < 0 && show3d;
-            Ios.Relayout(this, () => { Collapse(cols, !side, false); Collapse(inner, !side || propsFolded, false); Collapse(viewSplit, !v2, !v3); PlaceViews(); }, false);
-            if (Visible) BeginInvoke((Action)scene.Fit);
+            Ios.Relayout(this, () => { Collapse(cols, !side, false); Collapse(inner, !side || propsFolded, false); Collapse(viewSplit, !v2, !v3); PlaceViews(); if (v3) scene.Fit(); }, true);
         }
 
         /// <summary>两边各收不收起。两边不能同时收起：先展开要展开的那边，再收。</summary>
@@ -327,12 +328,12 @@ namespace UndtSim
 
         bool placedViews;
 
-        // 截面 | 三维第一次两边都在时：截面占 58%
+        // 截面 | 三维第一次两边都在时：截面占 62%（截面是主视图，三维是副视图；原来 58%）
         void PlaceViews()
         {
             if (placedViews || !laidOut || viewSplit.Panel1Collapsed || viewSplit.Panel2Collapsed || viewSplit.Width < Theme.Px(300)) return;
             viewSplit.Panel1MinSize = viewSplit.Panel2MinSize = Theme.Px(120);
-            viewSplit.SetDistance(viewSplit.Width * 58 / 100);
+            viewSplit.SetDistance(viewSplit.Width * 62 / 100);
             placedViews = true;
         }
 
