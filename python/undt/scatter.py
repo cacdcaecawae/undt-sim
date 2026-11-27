@@ -323,6 +323,13 @@ class PolygonFlaw(_Flaw):
 _SDH_MEMO = {}
 
 
+def _dbessel(f, n, x):
+    """Bessel / Hankel 导数 f_n'(x) = f_{n−1}(x) − (n/x)·f_n(x)（n = 0：−f_1），用已算好的同一组阶数（同 C++ sdh_series）。
+    f、n、x 是 _sdh_series 摊平的 (频点, 阶数) 序列：每个频点的阶数从 0 起连续且 ≥ 20 项，所以前一项就是 f_{n−1}、后一项是 f_1。
+    jvp / h1vp 按 (f_{n−1} − f_{n+1})/2 每项再算两次 Bessel（默认测试集里占 2.5 s），还要多取截断外的 n + 1 阶。"""
+    return np.where(n == 0, -np.roll(f, -1), np.roll(f, 1) - n / x * f)
+
+
 def _sdh_series(a, kp, ks, mode):
     """圆柱空腔分离变量系数 (同型, 转换)，形状 (F, N)。mode="L"：(A_n, B_n)；mode="T"：(C_n, D_n)。见 SDH 的说明。
 
@@ -332,23 +339,25 @@ def _sdh_series(a, kp, ks, mode):
     逐频点截断：频点 f 只算 n < N_f = floor(k_s a) + 20 项，其余为 0。整批共用最高频的阶数时，低频的高阶 Hankel 函数
     溢出，行列式成 inf − inf（大孔宽带下整频点 NaN）；只在保留的 (f, n) 上求值，结果与逐频点单算逐位相同，也省掉无用的高阶项。
     """
-    from scipy.special import h1vp, hankel1, jv, jvp
+    from scipy.special import hankel1, jv
     kp, ks = np.asarray(kp, float), np.asarray(ks, float)
     F, N = len(ks), int(ks.max() * a) + 20
-    fi, n = np.nonzero(np.arange(N) < np.floor(ks * a)[:, None] + 20)   # 保留项的 (频点, 阶数)
+    fi, n = np.nonzero(np.arange(N) < np.floor(ks * a)[:, None] + 20)   # 保留项的 (频点, 阶数)，每个频点阶数 0.. 连续
     kp, ks = kp[fi], ks[fi]
-    Hp, dHp = hankel1(n, kp * a), kp * h1vp(n, kp * a)
-    Hs, dHs = hankel1(n, ks * a), ks * h1vp(n, ks * a)
+    Hp, Hs = hankel1(n, kp * a), hankel1(n, ks * a)
+    dHp, dHs = kp * _dbessel(Hp, n, kp * a), ks * _dbessel(Hs, n, ks * a)
     c = -ks**2 + 2 * n**2 / a**2
     m11, m12 = c * Hp - 2 / a * dHp, 2 * n * (dHs / a - Hs / a**2)
     m21, m22 = -2 * n * (dHp / a - Hp / a**2), -c * Hs + 2 / a * dHs
     det = m11 * m22 - m12 * m21
     if mode == "L":
-        J, dJ = jv(n, kp * a), kp * jvp(n, kp * a)
+        J = jv(n, kp * a)
+        dJ = kp * _dbessel(J, n, kp * a)
         r1, r2 = -(c * J - 2 / a * dJ), 2 * n * (dJ / a - J / a**2)
         same, conv = (r1 * m22 - m12 * r2) / det, (m11 * r2 - r1 * m21) / det
     else:
-        J, dJ = jv(n, ks * a), ks * jvp(n, ks * a)
+        J = jv(n, ks * a)
+        dJ = ks * _dbessel(J, n, ks * a)
         r1, r2 = 2 * n * (dJ / a - J / a**2), c * J - 2 / a * dJ
         same, conv = (m11 * r2 + m21 * r1) / det, (r1 * m22 + m12 * r2) / det
     out = np.zeros((2, F, N), complex)

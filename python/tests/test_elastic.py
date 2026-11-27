@@ -156,6 +156,42 @@ def test_fmc_reciprocity_with_mode_converted_views():
     assert not np.allclose(one, one.swapaxes(0, 1), rtol=1e-3, atol=1e-3 * np.abs(one).max())  # 单个转换视图本身不对称
 
 
+def _sdh_series_scipy(a, kp, ks, mode):
+    """_sdh_series 改用导数递推之前的原式（导数用 scipy jvp / h1vp），只作对照。"""
+    from scipy.special import h1vp, hankel1, jv, jvp
+    F, N = len(ks), int(ks.max() * a) + 20
+    fi, n = np.nonzero(np.arange(N) < np.floor(ks * a)[:, None] + 20)
+    kp, ks = kp[fi], ks[fi]
+    Hp, dHp, Hs, dHs = hankel1(n, kp * a), kp * h1vp(n, kp * a), hankel1(n, ks * a), ks * h1vp(n, ks * a)
+    c = -ks**2 + 2 * n**2 / a**2
+    m11, m12, m21, m22 = c * Hp - 2 / a * dHp, 2 * n * (dHs / a - Hs / a**2), -2 * n * (dHp / a - Hp / a**2), -c * Hs + 2 / a * dHs
+    k = kp if mode == "L" else ks
+    J, dJ = jv(n, k * a), k * jvp(n, k * a)
+    if mode == "L":
+        r1, r2 = -(c * J - 2 / a * dJ), 2 * n * (dJ / a - J / a**2)
+        same, conv = (r1 * m22 - m12 * r2), (m11 * r2 - r1 * m21)
+    else:
+        r1, r2 = 2 * n * (dJ / a - J / a**2), c * J - 2 / a * dJ
+        same, conv = (m11 * r2 + m21 * r1), (r1 * m22 + m12 * r2)
+    out = np.zeros((2, F, N), complex)
+    out[0][fi, n], out[1][fi, n] = same / (m11 * m22 - m12 * m21), conv / (m11 * m22 - m12 * m21)
+    return out
+
+
+def test_sdh_series_derivative_recurrence_matches_scipy_derivatives():
+    # 导数按 f_n' = f_{n−1} − (n/x) f_n 用已算的阶数（同 C++），对原来的 jvp / h1vp 逐项，系数相对各频点最大项。
+    # 实测：0.2 / 1 mm 5e-13 / 7e-15；20 mm 横波在 n 略大于 k_s·a（199 对 182）处 6.4e-11，散射幅值 8e-12。两种导数对 mpmath 精确值
+    # 同为 J' 1.6e-12、H' 1e-13，差别是 2×2 边界方程在转折区把 1e-13 级的导数误差放大，不是哪一个错
+    from undt.scatter import _sdh_series
+    f = np.linspace(0.3e6, 6e6, 40)
+    for a in (0.2e-3, 1e-3, 20e-3):
+        for mode in "LT":
+            kp, ks = 2 * np.pi * f / STEEL.cl, 2 * np.pi * f / STEEL.ct
+            new, old = np.array(_sdh_series(a, kp, ks, mode)), _sdh_series_scipy(a, kp, ks, mode)
+            err = (np.abs(new - old) / np.abs(old).max(-1, keepdims=True)).max()
+            assert np.isfinite(new).all() and err < (2e-10 if a > 10e-3 else 1e-12), (a, mode, err)
+
+
 def test_large_sdh_series_is_finite_over_the_whole_band_and_matches_single_frequencies():
     # 2.25 MHz、bw 0.6、25 MHz、2048 点（349 个带内频点）：整批共用最高频阶数时半径 10 / 20 mm 有 7 / 57 个频点 NaN。
     # 逐频点截断后全频带有限，且与逐频点单算逐位相同（20 mm 隔 8 个取一个频点，保留最低与最高频：溢出条件不变、测试省时）

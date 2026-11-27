@@ -107,13 +107,14 @@ template <class Physics> __device__ C contract(const Scatter& s, const Physics& 
         }
     return sum;
 }
-template <class Physics, bool reciprocal_conversion> __device__ void accumulate(const Scatter& s, const Physics& p, int first) {
+template <class Physics> __device__ void accumulate(const Scatter& s, const Physics& p, int first) {
     int q = first + blockIdx.y, i = q / s.N, j = q % s.N, k = blockIdx.x * blockDim.x + threadIdx.x;
-    if (k >= s.nf || ((s.same || reciprocal_conversion) && j < i))
+    if (k >= s.nf || j < i)
         return;
-    // Kirchhoff 的逆转换按 Auld 归一化等于正转换的转置；SDH 的两组各自用精确系数。
+    // 逆转换按 Auld 归一化等于正转换的转置（Kirchhoff 与 SDH 级数都是）：转换组一个线程算 (i,j)、(j,i) 两向之和、写两处，
+    // TL 组不单独发射。两组在单精度里各算一遍时舍入不同，X_ij − X_ji ≈ 1e-8（双精度 CPU 6e-16），不满足互易契约。
     C v = {};
-    int passes = reciprocal_conversion && !s.same ? 2 : 1;
+    int passes = s.same ? 1 : 2;
 #pragma unroll 1
     for (int side = 0; side < passes; ++side)
         v = add(v, contract(s, p, side ? j : i, side ? i : j, k));
@@ -121,14 +122,14 @@ template <class Physics, bool reciprocal_conversion> __device__ void accumulate(
     Z& out = s.X[(size_t)q * s.nf + k];
     out.x += z.x;
     out.y += z.y;
-    if ((s.same || reciprocal_conversion) && i != j) {
+    if (i != j) {
         Z& other = s.X[((size_t)j * s.N + i) * s.nf + k];
         other.x += z.x;
         other.y += z.y;
     }
 }
-extern "C" __global__ void gpu_kirch_fmc(Scatter s, Kirch p, int first) { accumulate<Kirch, true>(s, p, first); }
-extern "C" __global__ void gpu_series_fmc(Scatter s, Series p, int first) { accumulate<Series, false>(s, p, first); }
+extern "C" __global__ void gpu_kirch_fmc(Scatter s, Kirch p, int first) { accumulate(s, p, first); }
+extern "C" __global__ void gpu_series_fmc(Scatter s, Series p, int first) { accumulate(s, p, first); }
 
 // 转换底反射的水平慢度 p 在三段相同。用有界 Newton 解单调的水平位移方程，边界处零厚度的段不参与。
 extern "C" __global__ void undt_bounce_tab(double* tt, const double* ex, const double* ez, const double* gx, const double* gz,

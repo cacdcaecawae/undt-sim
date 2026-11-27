@@ -193,6 +193,7 @@ static void series_fmc(const Setup& S, const Block& b, const std::vector<Path>& 
     bool have[2] = {false, false};
     for (int a = 0; a < 2; ++a)
         for (int bm = 0; bm < 2; ++bm) {
+            if (gpu && a == T && bm == L) continue;            // GPU 的 LT 组按 Auld 互易连 TL 一起算（fmc.cu accumulate，同 Kirchhoff）
             Grp g;
             if (!make_grp(legs, a, bm, fl, N, g)) continue;
             check(cancel);

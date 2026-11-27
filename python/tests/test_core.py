@@ -112,6 +112,19 @@ def test_beam_pulse_matches_frequency_sum_including_skip():
         assert np.argmax(np.abs(got)) == np.argmax(np.abs(exact))
 
 
+def test_beam_pulse_backwall_row_is_direct_and_reflection_starts_past_t():
+    # 展开坐标的端点约定 [0, T] 直射、(T, 2T] 经一次底面反射。旧版 floor(z/T) 把 z = T 这一行算成一次反射：接触式纵波近正入射
+    # r_free ≈ −1，底面那一行提前反相。现在 z = T 与 T − 10 nm 连续，T + 10 nm 与 T + 20 nm 连续，跨过 T 才乘 r_free（反相、幅值相当）
+    probe, T = WedgeArray(n_el=8, x_center=0.0, wedge_deg=0.0, height=0.0), 20e-3
+    f = np.arange(0.1e6, 4.6e6, 20e3)
+    spec = probe.spectrum(f)
+    f, spec = f[spec > 1e-3], spec[spec > 1e-3]
+    pts = np.array([[0.0, T - 1e-8], [0.0, T], [0.0, T + 1e-8], [0.0, T + 2e-8]])
+    v = beam_pulse(probe, None, STEEL, pts, f, spec, np.zeros(8), "L", T)(T / STEEL.cl)
+    assert abs(v[1] - v[0]) < 1e-3 * abs(v[1]) and abs(v[3] - v[2]) < 1e-3 * abs(v[2])
+    assert (v[2] / v[1]).real < -0.9 and abs(abs(v[2] / v[1]) - 1) < 0.1
+
+
 def test_wide_band_probe_gives_finite_fmc():
     # 相对带宽 1.0 时高斯谱在 f=0 处约 0.06，DC 会进带；k=0 曾让 2.5D 因子除零 → 整个 FMC 变 NaN
     probe = WedgeArray(n_el=4, f0=1e6, bw=1.0, elevation=10e-3)

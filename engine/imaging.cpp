@@ -367,7 +367,7 @@ std::shared_ptr<Pulse> beam_pulse(const Setup& S, const std::vector<double>& xg,
         cd acc[8];
         for (int64_t q = q0; q < q1; ++q) {
             V2 pt{xg[(size_t)q % nx], zg[(size_t)q / nx]};
-            double nref = std::floor(pt.z / S.T);
+            int nref = (int)std::max(0.0, std::ceil(pt.z / S.T) - 1);   // [0, T] 直射、(T, 2T] 一次：z = T 属直射（同 Python）
             for (int i = 0; i < N; ++i) {
                 for (int k = 0; k < K; ++k) acc[k] = 0;
                 LS ls{};
@@ -377,13 +377,11 @@ std::shared_ptr<Pulse> beam_pulse(const Setup& S, const std::vector<double>& xg,
                 }
                 double t = travel_time(S, pr.element(i), pt, path1(wave));
                 cd rf = 1.0;
-                if (nref != 0) {                                 // r_free(d_x)^{floor(z/T)}：经 n 次同型反射
+                if (nref > 0) {                                  // r_free(d_x)^n：经 n 次同型反射
                     cd Rm[4];
                     r_free_matrix(ls.d.x, S.part, wave, Rm);
                     cd r1 = wave == L ? Rm[0] : Rm[3];
-                    int nn = (int)std::fabs(nref);
-                    for (int r = 0; r < nn; ++r) rf *= r1;
-                    if (nref < 0) rf = 1.0 / rf;
+                    for (int r = 0; r < nref; ++r) rf *= r1;
                 }
                 for (int k = 0; k < K; ++k)
                     P->B[((size_t)k * N + i) * P->P + q] = cf(acc[k] * std::polar(1.0, -2 * PI * fk[k] * t) * rf);

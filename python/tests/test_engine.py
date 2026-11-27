@@ -223,6 +223,35 @@ def test_acquisition_window_keeps_deep_backwall_out_of_the_shallow_image():
     assert r["image"].max() < 1e-4 * wrapped.max() and np.abs(r["image"] - ref).max() < 1e-4 * wrapped.max()   # 实测 9e-6、3.5e-6
 
 
+def test_offplane_point_flaw_echo_stays_inside_the_window():
+    # 600 mm 板、接触式 5 MHz 纵波、气孔深 597 mm、离面 200 mm：点目标因子的出平面 Fresnel 延时两程约 11 μs。旧窗尾只按面内走时
+    # （自动 t0 199.28 μs、512 点 = 13.1 μs），214.69 μs 的回波折返到 201.56 μs；加上 (|Δy| + H/2)²/(2Σrc) 后 1024 点，与 4 倍长窗同峰
+    pj = dict(n_el=16, x_center=0.0, wedge_deg=0.0, height=0.0, elevation=10e-3, f0=5e6)
+    job = dict(mode="tfm", wedge=None, wave="L", all_modes=False, backwall=False, t0=-1, probe=dict(pj, y=0.22),
+               part=dict(material="carbon_steel", T=0.6, speckle="none"), grid=dict(x=[-0.03, 0.03], z=[0.59, 0.6], step=1e-3),
+               flaws=[dict(type="pore", center=[0.0, 0.597], radius=1e-3, y_center=0.42)])
+    e = Engine()
+    r = e.compute(job)
+    long = simulate_fmc(WedgeArray(**pj), None, STEEL, 0.6, [Pore((0.0, 0.597), 1e-3, 0.42)], "L", r["fs"], 4 * r["n_t"],
+                        t0=r["t0"], views=flaw_views("L", False, True), y=0.22)
+    peak = lambda rf: r["t0"] + np.abs(rf).max((0, 1)).argmax() / r["fs"]
+    assert r["n_t"] == 1024 and abs(peak(e._fmc[1]) - 214.69e-6) < 0.05e-6 and peak(e._fmc[1]) == peak(long)
+    assert np.abs(e._fmc[1] - long[..., :r["n_t"]]).max() < 1e-3 * np.abs(long).max()
+
+
+def test_auto_t0_keeps_the_wedge_reverb():
+    # 100 mm 板、15 mm 楔块、开楔块混响、无缺陷：旧版自动 t0 只按底面（40.24 μs），混响（各收发对从楔块界面回波 t_ij 起、5 μs 衰减）
+    # 整段在窗外。z_first 计入界面 0 后 t0 = 2·h_min/c_楔块 − 前沿（6.36 μs），最早的 t_ij 也在窗内，+20 dB 的混响主峰照常是 FMC 峰
+    job = dict(mode="tfm", probe=dict(n_el=16, x_center=-0.03), part=dict(material="carbon_steel", T=0.1, speckle="none"),
+               all_modes=False, wedge_reverb_db=20.0, t0=-1, grid=dict(x=[-0.04, -0.02], z=[1e-3, 10e-3], step=0.5e-3))
+    e = Engine()
+    r = e.compute(job)
+    el = WedgeArray(n_el=16, x_center=-0.03).elements()
+    t_ij = np.hypot(el[:, None, 0] - el[None, :, 0], el[:, None, 1] + el[None, :, 1]) / REXOLITE.cl
+    peak = r["t0"] + np.abs(e._fmc[1]).max((0, 1)).argmax() / r["fs"]
+    assert 0 < r["t0"] < t_ij.min() - 2e-6 and t_ij.min() <= peak < t_ij.max() + 10e-6
+
+
 def test_sample_rate_follows_the_probe_band():
     # 20 MHz、带宽 0.1 的探头：作业不给 fs 时按带上限自动取（93 MHz），谱峰在 20 MHz；给了不够的 fs 报出需要的最低值
     lossless = dict(rho=7850.0, cl=5900.0, ct=3230.0)

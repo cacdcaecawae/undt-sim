@@ -633,10 +633,22 @@ int32_t run(undt_ctx& C, const undt_job& job, undt_result& R) {
         for (const FlawGeom& g : P.act)
             for (const Block& b : split_flaw(g, S, kmax_w)) {
                 z_first = std::min(z_first, std::max(0.0, b.c.z - b.ext));
-                for (const Path& p : legs) tmax = std::max(tmax, 2 * tt_max(b.c, p) + 2 * b.ext / c_min);
+                // 点状缺陷：每个阵元的走时加出平面 Fresnel 延时 (|Δy| + H/2)² / (2 Σ r c)（SPEC §5 第 2 项，同 Python）
+                double dy = std::fabs(y - b.yc) + pr.elev / 2, off = b.point && pr.elev > 0 ? dy * dy : 0.0;
+                for (const Path& p : legs) {
+                    double m = 0;
+                    for (int i = 0; i < N; ++i) {
+                        V2 el = pr.element(i);
+                        double t = travel_time(S, el, b.c, p);
+                        if (off > 0) t += off / (2 * oop_distance(S, el, b.c, p) * S.part.c(p.last()));
+                        m = std::max(m, t);
+                    }
+                    tmax = std::max(tmax, 2 * m + 2 * b.ext / c_min);
+                }
             }
         if (P.backwall) z_first = std::min(z_first, S.T);
         if (eta > 0) z_first = std::min(z_first, gz0);
+        if (job.has_reverb) z_first = 0;                       // 楔块混响从楔块–工件界面首波起（SPEC §10.3）
         double c1 = S.wedge_on ? S.wedge.cl : S.part.cl;
         for (auto cb : combos)                                 // 底面回波：各收发对（阵元中心）按 _backwall 的声线
             for (int i = 0; i < N; ++i)
@@ -673,13 +685,14 @@ int32_t run(undt_ctx& C, const undt_job& job, undt_result& R) {
         double hg = std::max(0.5e-3, std::min(job.grid_step, 1.0e-3));   // 晶粒表步长（SPEC §10.8）
         mem_guard(P, N, n_t, n_t * (f_hi / fs), job.has_reverb || (job.has_noise && job.noise_rms > 0), eta, gx0, gx1, gz0, gz1,
                   tab_step(job.grid_step), hg);
-        // 带内频点
-        double val = 1.0 / (n_t * (1.0 / fs));
+        // 带内频点：|S| > 1e-3·max_{f>0}|S|（相对谱峰，SPEC 记号节）
+        double val = 1.0 / (n_t * (1.0 / fs)), smax = 0;
+        for (int k = 1; k <= n_t / 2; ++k) smax = std::max(smax, std::fabs(pr.spectrum(k * val)));
         std::vector<double> fb, spv;
         int k0 = -1;
         for (int k = 1; k <= n_t / 2; ++k) {
             double f = k * val, s = pr.spectrum(f);
-            if (std::fabs(s) > 1e-3) {
+            if (std::fabs(s) > 1e-3 * smax) {
                 if (k0 < 0) k0 = k;
                 if (k != k0 + (int)fb.size()) throw Error("内部错误：带内频点不连续");
                 fb.push_back(f);

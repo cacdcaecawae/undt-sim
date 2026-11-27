@@ -135,6 +135,12 @@ def _mat(m: Material):
     return Mat(m.rho, m.cl, m.ct, m.att_l, m.att_t, m.f_ref, m.att_n, int(m.dispersion), 0)
 
 
+def _assert_reciprocal(rf, what):
+    """AGENTS §4 第 2 条的 Auld 互易契约（没有电子噪声、混响时 FMC 收发对称）。GPU 横通孔全波型原先 1.2e-8（SPEC §11.5），现与 CPU 同为 ~1e-15。"""
+    ok = np.allclose(rf, rf.swapaxes(0, 1), rtol=1e-10, atol=1e-12 * np.abs(rf).max())
+    assert ok, f"{what}: 收发互易误差 {_relerr(rf, rf.swapaxes(0, 1)):.3g}"
+
+
 def _relerr(a, b):
     a, b = np.asarray(a), np.asarray(b)
     both = np.isnan(a) & np.isnan(b)
@@ -370,6 +376,9 @@ CASES.update({
     "t0_auto_sscan": dict(CASES["sdh_L_sscan"], t0=-1.0, ascan_angle=20.0),
     "contact_t0_request": _contact(mode="tfm", part=dict(T=60e-3), grid=dict(x=[-0.02, 0.02], z=[30e-3, 60e-3], step=0.5e-3),
                                 flaws=[dict(type="sdh", center=[0.003, 0.045], radius=1e-3, y=[0, 1])], t0=3e-6),
+    # 脉冲声场展开坐标的端点（SPEC §11.3）：z = 20 mm 这一行正好是底面 T，属直射（旧版 C++ / Python 都按一次反射、正入射处反相）
+    "contact_beam_pulse_T_row": _contact(mode="beam_field", ascan_angle=0.0, time=3.4e-6, part=dict(T=0.02),
+                                         grid=dict(x=[-0.01, 0.01], z=[0.0, 0.04], step=0.5e-3)),
 })
 
 
@@ -386,7 +395,7 @@ def test_engine_parity(lib, backends, name):
             assert img.shape == nat["image"].shape
             if "fmc" in nat and job["mode"] != "beam_field":
                 assert _relerr(nat["fmc"], engine._fmc[1]) < TOL
-                assert _relerr(nat["fmc"], nat["fmc"].swapaxes(0, 1)) < 1e-6
+                _assert_reciprocal(nat["fmc"], f"{name} [{be}]")
                 assert res.n_t == r["n_t"] and abs(res.fs - r["fs"]) < 1e-6
             assert abs(res.t0 - r["t0"]) < 1e-12, (res.t0, r["t0"])
             e = _relerr(nat["image"], img)
@@ -423,7 +432,8 @@ def test_gpu_matches_cpu(lib, backends, N):
             assert e < TOL, f"{N} 阵元 {mode}：GPU 与 CPU 图像相对误差 {e:.3g}"
             assert _relerr(out["gpu"]["ascan"], out["cpu"]["ascan"]) < TOL
         assert _relerr(out["gpu"]["fmc"], out["cpu"]["fmc"]) < TOL          # GPU 融合散射与散斑均逐样点对照
-        assert _relerr(out["gpu"]["fmc"], out["gpu"]["fmc"].swapaxes(0, 1)) < 1e-6
+        for be in ctx:
+            _assert_reciprocal(out[be]["fmc"], f"{N} 阵元焊缝 [{be}]")
         sp = {be: _native(lib, ctx[be], _weld(N, "tfm", flaws=False, backwall=False, step=step))["fmc"] for be in ctx}
         env = np.sqrt(np.mean(sp["cpu"] ** 2, (0, 1)))
         live = np.arange(*np.flatnonzero(env > 0.1 * env.max())[[0, -1]] + [0, 1])
@@ -647,6 +657,61 @@ def test_t0_window(lib, backends):
                 for want in (0.5 * safe, 2 * safe):
                     got = _native(lib, ctx, dict(job, t0=want))["res"]
                     assert got.t0 == math.floor(min(want, safe) * got.fs) / got.fs, (name, want)
+        finally:
+            lib.undt_destroy(ctx)
+
+
+def _peak_t(rf, t0, fs):
+    return t0 + np.abs(rf).max((0, 1)).argmax() / fs
+
+
+def test_offplane_point_flaw_window(lib, backends):
+    """#3（SPEC §11.1）：600 mm 板、接触式 5 MHz 纵波、气孔深 597 mm、离面 200 mm。窗尾含出平面延时后 n_t 512 → 1024，
+    Python / CPU / GPU 的 t0、n_t 相同、FMC 对本库 < 1e-4，回波峰都在 214.69 μs（旧窗折返到 201.56 μs）。"""
+    job = _case(mode="tfm", wedge=None, wave="L", backwall=False, t0=-1.0,
+                probe=dict(n_el=16, x_center=0.0, wedge_deg=0.0, height=0.0, elevation=10e-3, y=0.22, f0=5e6),
+                part=dict(T=0.6), grid=dict(x=[-0.03, 0.03], z=[0.59, 0.6], step=1e-3),
+                flaws=[dict(type="pore", center=[0.0, 0.597], radius=1e-3, y_center=0.42)])
+    # 图像比到回波聚焦处（展开坐标 633 mm）：只看 590–600 mm 时整片是旁瓣，|Σ| 比各项和小几个量级，GPU DAS 内层单精度（SPEC §9）
+    # 的舍入被放大（实测 GPU 对 CPU 2e-4，2.25 MHz 时 2%）；含聚焦回波时 2.6e-7
+    wide = dict(job, grid=dict(job["grid"], z=[0.59, 0.65]))
+    eng = Engine()
+    img_wide = _python(eng, wide)[1]
+    r, _ = _python(eng, job)
+    t_py = _peak_t(eng._fmc[1], r["t0"], r["fs"])
+    assert r["n_t"] == 1024 and abs(t_py - 214.69e-6) < 0.05e-6
+    for be in backends:
+        ctx, _ = _ctx(lib, be)
+        try:
+            nat = _native(lib, ctx, job)
+            res = nat["res"]
+            assert res.n_t == r["n_t"] and abs(res.t0 - r["t0"]) < 1e-12, be
+            assert _relerr(nat["fmc"], eng._fmc[1]) < TOL, be
+            assert abs(_peak_t(nat["fmc"], res.t0, res.fs) - t_py) < 0.5 / res.fs, be
+            assert _relerr(_native(lib, ctx, wide)["image"], img_wide) < TOL, be
+        finally:
+            lib.undt_destroy(ctx)
+
+
+def test_auto_t0_keeps_wedge_reverb(lib, backends):
+    """#5（SPEC §11.2）：100 mm 板、15 mm 楔块、开楔块混响（+20 dB）。自动 t0 在最早的楔块界面回波 t_ij 之前（旧版 40.24 μs，混响整段在窗外）、
+    与本库相同；同一后端的自动窗 FMC 与 t0 = 0 的重叠样点相同（混响按绝对时刻生成、n_t 不变），混响主峰的时刻不变。"""
+    job = _case(mode="tfm", backwall=True, wedge_reverb_db=20.0, part=dict(T=0.1), probe=dict(x_center=-0.03),
+                grid=dict(x=[-0.04, 0.03], z=[1e-3, 0.1], step=1e-3))   # 网格到底面：两个窗 n_t 同为 2560，频率格与混响随机谱相同
+    r, _ = _python(Engine(), dict(job, t0=-1.0))
+    el = WedgeArray(n_el=16, x_center=-0.03).elements()
+    t_ij = np.hypot(el[:, None, 0] - el[None, :, 0], el[:, None, 1] + el[None, :, 1]) / MATERIALS["rexolite"].cl
+    assert 0 < r["t0"] < t_ij.min() - 2e-6
+    for be in backends:
+        ctx, _ = _ctx(lib, be)
+        try:
+            zero, auto = _native(lib, ctx, job), _native(lib, ctx, dict(job, t0=-1.0))
+            res = auto["res"]
+            assert res.n_t == zero["res"].n_t == r["n_t"] and abs(res.t0 - r["t0"]) < 1e-12, be
+            k, n = round(res.t0 * res.fs), res.n_t - round(res.t0 * res.fs)
+            assert np.abs(auto["fmc"][..., :n] - zero["fmc"][..., k:]).max() < 1e-9 * np.abs(zero["fmc"]).max(), be
+            t_pk = _peak_t(zero["fmc"], 0.0, res.fs)
+            assert t_ij.min() <= t_pk < t_ij.max() + 10e-6 and abs(_peak_t(auto["fmc"], res.t0, res.fs) - t_pk) < 0.5 / res.fs, be
         finally:
             lib.undt_destroy(ctx)
 

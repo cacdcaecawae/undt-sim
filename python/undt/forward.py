@@ -316,6 +316,13 @@ def _splat_numpy(ta, tb, Ba, Bb, w, dtu, fc, s):
             flat[q] += np.bincount(idx, wt.real, R * N * M) + 1j * np.bincount(idx, wt.imag, R * N * M)
 
 
+def _band(probe, f_all):
+    """带内频点：f > 0 且 |S(f)| > 1e-3·max_{f>0}|S|。门限相对谱峰：标定成弱参考回波（如 0.001×）的系统函数绝对幅值本身就在 1e-3 量级，
+    绝对门限会把整个频带滤掉；名义高斯谱峰值 ≈ 1，两种门限只在恰好落在 [1e-3·max, 1e-3] 的格点上不同。全零谱 → 空频带（调用方报错）。"""
+    a = np.abs(probe.spectrum(f_all)) * (f_all > 0)
+    return a > 1e-3 * a.max()
+
+
 def simulate_fmc(probe, wedge, part, T, flaws, mode="T", fs=25e6, n_t=2560,
                  grains=None, snr_db=None, seed=0, t0=0.0, views=None, exact_grains=False,
                  include_backwall=False, roughness=0.0, wedge_reverb_db=None, reverb_decay=5e-6, cache=None,
@@ -340,8 +347,8 @@ def simulate_fmc(probe, wedge, part, T, flaws, mode="T", fs=25e6, n_t=2560,
     """
     rng = np.random.default_rng(seed)
     f_all = np.fft.rfftfreq(n_t, 1 / fs)
-    # 允许复数系统函数（实测/外部给定的波形）；去掉 DC：宽带探头的谱在 f=0 处可能仍 >1e-3，而 k=0 时 2.5D 因子和 SDH 级数奇异
-    band = (np.abs(probe.spectrum(f_all)) > 1e-3) & (f_all > 0)
+    # 允许复数系统函数（实测/外部给定的波形）；去掉 DC：宽带探头的谱在 f=0 处可能仍超过门限，而 k=0 时 2.5D 因子和 SDH 级数奇异
+    band = _band(probe, f_all)
     f = f_all[band]
     if not len(f):
         raise ValueError(f"采样率 {fs / 1e6:g} MHz、{n_t} 点下探头频带内没有频点（中心频率 {probe.f0 / 1e6:g} MHz）")
@@ -437,7 +444,7 @@ def _clutter(rf, probe, wedge, fs, t0, rng, reverb_db=None, decay=5e-6, snr_db=N
         if wedge is None:
             raise ValueError("楔块混响杂波需要楔块")
         f_all = np.fft.rfftfreq(n_t, 1 / fs)
-        band = (np.abs(probe.spectrum(f_all)) > 1e-3) & (f_all > 0)
+        band = _band(probe, f_all)
         rf = rf + _wedge_reverb(probe, wedge, f_all, band, probe.spectrum(f_all[band]), fs, n_t, t0, decay, rng) \
             * np.abs(rf).max() * 10 ** (reverb_db / 20)
     if snr_db is not None:

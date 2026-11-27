@@ -18,7 +18,7 @@ import numpy as np
 from .forward import _bilinear, _clutter, cache_key, simulate_fmc, split_flaw
 from .imaging import ascan, sscan, sscan_grid, tfm, tfm_views, tof, tof_path
 from .materials import MATERIALS, SPECKLE, TYPICAL_SPECKLE, Material, section_grains
-from .physics import beam_field, beam_pulse, exit_point, fermat_bounce, focal_law, travel_time
+from .physics import beam_field, beam_pulse, exit_point, fermat_bounce, focal_law, oop_distance, travel_time
 from .probe import WedgeArray
 from .scatter import SDH, Crack, DiscFBH, Hole, Notch, PolygonFlaw, PolylineCrack, Pore
 
@@ -183,17 +183,21 @@ def sample_rate(probe, fs=None):
     return fs, sig, f_hi
 
 
-def window_points(probe, wedge, part, T, wave, fs, sig, f_hi, xg, zg, flaws, views, combos, grain_z, angles, depth, t0=0.0):
+def window_points(probe, wedge, part, T, wave, fs, sig, f_hi, xg, zg, flaws, views, combos, grain_z, angles, depth, t0=0.0,
+                  y=0.0, reverb=False):
     """采集窗 [t0_eff, t0_eff + n_t/fs)，返回 (t0_eff, n_t)，n_t = 512·ceil((t_max − t0_eff)·fs / 512)。
     t_max 为下列各项的最大值 + 2·δ_max + 脉冲尾长：
     成像网格四角（展开坐标）的直线双程走时；每个缺陷（长裂纹按分块后的每块）中心沿缺陷各声路的 2·max 走时 + 2·半径 / c_min；
+    点状缺陷（气孔、平底孔，阵元长度 H > 0）的每个阵元走时再加出平面延时 (|y − y_c| + H/2)² / (2·Σ r_m c_m)：forward 的点目标因子
+    E(Δy) 是阵元长度上 e^{ik(y' − Δy)²/(2R)} = e^{iω(y' − Δy)²/(2Σ r_m c_m)} 的积分，这是其中最晚的一份（600 mm 板、离面 200 mm 约 11 μs）；
     底面回波各波型组合、各收发对的 Fermat 走时；散斑区四角（grain_z = 晶粒区真实深度 (z_lo, z_hi)，无散斑为 None）的直射与经底面同型双程走时。
     δ_max 为扇扫全部角度与 A 扫角度的聚焦法则最大延时（与成像模式无关，换模式时 FMC 缓存仍有效），尾长 2 μs + 6/(2πσ_f)。
     窗太短时深处的回波（如厚板底面）在频域合成里循环折返到浅层，成为不存在的缺陷指示。
     分块用 f_hi 代替正演频带的最高频点（二者差不到一个频率格；这里只需上界，避免 n_t ↔ 频带的循环依赖）。
     起点 t0：0 → 0；< 0 → t_safe；> 0 → min(t0, t_safe)，再向下落到采样格。t_safe = max(0, t_first − 尾长)，
     t_first = 2·(h_min / c_楔块 + z_first / c_L) 是全部回波最早到达的严格下界（竖直距离是各段长度的下界，c_L 是工件里最快的声速）：
-    h_min 为子线源离工件表面的最小高度（接触式 0），z_first 为各缺陷块 max(0, z − ext)、底面 T、晶粒区 z_lo 的最小值，一项都没有时 t_safe = 0。"""
+    h_min 为子线源离工件表面的最小高度（接触式 0），z_first 为各缺陷块 max(0, z − ext)、底面 T、晶粒区 z_lo、楔块混响开启时 0
+    （楔块–工件界面首波，reverb = True）的最小值，一项都没有时 t_safe = 0。y 为探头沿焊缝位置。"""
     tt = lambda pts, path=wave: travel_time(probe, wedge, part, np.asarray(pts, float), path, T if len(path) == 2 else None)
     t = [2 * tt([[xg[0], zg[-1]], [xg[-1], zg[-1]], [xg[0], 0.0], [xg[-1], 0.0]]).max()]
     paths = list(dict.fromkeys(p for v in views for p in v))
@@ -202,8 +206,14 @@ def window_points(probe, wedge, part, T, wave, fs, sig, f_hi, xg, zg, flaws, vie
     for fl in flaws:
         for b in split_flaw(fl, probe, 2 * np.pi * f_hi / c_min):
             ext = np.hypot(*b.surface()[0].T).max() if hasattr(b, "surface") else b.radius
-            t.append(2 * max(tt([b.center], p).max() for p in paths) + 2 * ext / c_min)
+            c = np.array([b.center], float)
+            off = (abs(y - b.y_center) + probe.elevation / 2) ** 2 if getattr(b, "point", False) and probe.elevation else 0.0
+            late = [tt(c, p)[:, 0] + (off / (2 * oop_distance(probe, wedge, part, c, p, T if len(p) == 2 else None)[:, 0] * part.c(p[-1]))
+                                      if off else 0.0) for p in paths]
+            t.append(2 * max(v.max() for v in late) + 2 * ext / c_min)
             z_first.append(max(0.0, b.center[1] - ext))
+    if reverb:
+        z_first.append(0.0)
     if combos:
         el = probe.elements()
         src = np.stack(np.broadcast_arrays(el[:, None, 0], el[:, None, 1] + el[None, :, 1]), -1)
@@ -361,7 +371,7 @@ class Engine:
         zr = np.clip(np.where(zg <= T, zg, 2 * T - zg), 0.0, T)          # 网格各行的真实深度
         grain_z = (float(max(zr.min() - 5e-3, 0.0)), float(min(zr.max() + 5e-3, T))) if eta > 0 else None
         t0, n_t = window_points(probe, wedge, part, T, wave, fs, sig, f_hi, xg, zg, flaws, views, combos, grain_z,
-                                law_angles, depth, float(job.get("t0", 0.0)))
+                                law_angles, depth, float(job.get("t0", 0.0)), y, reverb is not None)
         g_step = max(0.5e-3, min(step, 1e-3))                  # 晶粒插值表步长：粗网格的大范围成像放大到 1 mm，表的内存为 1/4
         fkey = cache_key((geo, T, fs, t0, n_t, flaws, eta, grain_z, g_step, all_modes, combos, rough, reverb, noise, y, xg[0], xg[-1]))
         t_fmc = 0.0

@@ -77,6 +77,20 @@ def test_one_reference_hole_calibrates_absolute_amplitude_and_waveform(tmp_path)
         assert cc.min() > 0.99 and np.abs(20 * np.log10(eb / ea)).max() < 0.2, type(fl).__name__
 
 
+def test_weak_reference_calibration_keeps_the_band_and_absolute_gain():
+    # 实测参考回波只有名义仿真的 0.001×（低增益采集）：标定后 |S_cal| 的峰值 0.99985e-3。旧版正演按绝对门限 |S| > 1e-3 取频带，
+    # 一个频点都不剩（报“频带内没有频点”）；按谱峰的相对门限频带不变，预测 = 1e-3 × 满幅参考的标定（实测 3e-16），
+    # 对 0.001 × 名义的峰值差 −0.025 dB（Tikhonov 正则 eps = 1e-4 的偏差，满幅参考一样）
+    nominal, fs, n_t, t0 = WedgeArray(n_el=8), 25e6, 1024, 8e-6
+    run = lambda probe, fl: simulate_fmc(probe, REXOLITE, STEEL, None, [fl], fs=fs, n_t=n_t, t0=t0)
+    ref, tgt = SDH((-15e-3, 10e-3), 1e-3), SDH((-10e-3, 15e-3), 1.5e-3)
+    cal = {g: calibrate_system_spectrum(FMCData(g * run(nominal, ref), fs, t0), nominal, REXOLITE, STEEL, None, [ref]) for g in (1.0, 1e-3)}
+    assert not (np.abs(cal[1e-3].spectrum(np.fft.rfftfreq(n_t, 1 / fs))) > 1e-3).any()
+    weak, strong, a = run(cal[1e-3], tgt), run(cal[1.0], tgt), 1e-3 * run(nominal, tgt)
+    assert np.abs(weak - 1e-3 * strong).max() < 1e-12 * np.abs(weak).max()
+    assert abs(20 * np.log10(np.abs(weak).max() / np.abs(a).max())) < 0.05
+
+
 def test_converted_ray_lands_on_a_target_exactly_on_the_backwall():
     # 19 mm 板、源高 15 mm、横向 50 mm 的 TL 声路，目标恰在底面（末段长度 0）：旧版末段仍限制水平慢度 p < 1/cL，
     # 横波段到不了 50 mm，声线错过目标 31 mm。零长段不参与二分后正好落到目标；末段长度、走时都有限

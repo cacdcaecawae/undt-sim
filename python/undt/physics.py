@@ -304,7 +304,7 @@ def beam_pulse(probe, m1, m2, pts, f, spec, delays, mode="T", T=None, n_nodes=6,
     """相控阵脉冲声场的快速时域合成（交互显示用），返回 snapshot(t) → 解析信号 (P,)；
     实部 = np.real(Σ_f spec·beam_field·e^{−iωt})，即 t 时刻的瞬时声场。
 
-    f, spec：频点 (F,) 与系统频谱（e^{−iωt} 约定）。T 不为 None 时 pts 为展开坐标：z ∈ (nT, (n+1)T] 是经 n 次同型反射
+    f, spec：频点 (F,) 与系统频谱（e^{−iωt} 约定）。T 不为 None 时 pts 为展开坐标：z ∈ (nT, (n+1)T]（n ≥ 1；[0, T] 为 n = 0）是经 n 次同型反射
     （底面、上表面交替）后的镜像位置，展开后声线是直线，振幅乘 r_free^n（n = 1 与 beam_field(skip_T=T) 一致）。
     做法同 forward._grains_fast：阵元场 V_i = B_i e^{iωτ_i}，光滑的 B_i 只在 n_nodes 个频率节点上算、频率上帽函数插值，
       Σ_f spec·V_i e^{iω(δ_i − t)} = Σ_k B_ik g_k(t − τ_i − δ_i)，g_k(s) = Σ_f spec·h_k(f) e^{−iωs}（|s| < span）预先算好。
@@ -316,7 +316,7 @@ def beam_pulse(probe, m1, m2, pts, f, spec, delays, mode="T", T=None, n_nodes=6,
     tau = travel_time(probe, m1, m2, pts, mode)
     B = V * np.exp(-2j * np.pi * fk[:, None, None] * tau)
     if T is not None:
-        B = B * r_free(d[..., 0], m2, mode) ** np.floor(pts[:, 1] / T)
+        B = B * r_free(d[..., 0], m2, mode) ** np.maximum(0, np.ceil(pts[:, 1] / T) - 1)   # [0, T] 直射、(T, 2T] 一次（z = T 属直射）
     tau = tau + np.asarray(delays)[:, None]
     s = np.arange(-span, span, 1 / (20 * f[-1]))
     h = np.clip(1 - np.abs(f[:, None] - fk) / (fk[1] - fk[0]), 0, None)          # (F, K) 帽函数
