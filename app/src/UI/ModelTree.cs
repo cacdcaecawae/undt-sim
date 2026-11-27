@@ -245,7 +245,7 @@ namespace UndtSim
             m.Show(this, at);
         }
 
-        /// <summary>「新增」菜单：6 种缺陷。</summary>
+        /// <summary>「新增」菜单：7 种缺陷。</summary>
         internal ContextMenuStrip AddMenu()
         {
             var m = Ios.Menu();

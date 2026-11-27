@@ -123,7 +123,7 @@ namespace UndtSim
     static class UndtNative
     {
         public const int AbiVersion = 3, Ok = 0, Cancelled = 1;
-        public const int FlawSdh = 0, FlawPore = 1, FlawCrack = 2, FlawPolyline = 3, FlawNotch = 4, FlawFbh = 5;
+        public const int FlawSdh = 0, FlawPore = 1, FlawCrack = 2, FlawPolyline = 3, FlawNotch = 4, FlawFbh = 5, FlawPolygon = 7;
         const string Dll = "undt.dll";
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern int undt_abi_version();
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern IntPtr undt_create();
@@ -152,7 +152,7 @@ namespace UndtSim
         public string Mode;                       // sscan / tfm / multiview_tfm / beam_field
         public string Wedge = "rexolite", Part = "carbon_steel", Speckle = "none";
         public UndtFlaw[] Flaws = new UndtFlaw[0];
-        public double[][] Vertices = new double[0][];   // 和 Flaws 一一对应：折线顶点 x, z 交错（m）；不是折线为 null
+        public double[][] Vertices = new double[0][];   // 和 Flaws 一一对应：折线 / 多边形顶点 x, z 交错（m）；别的类型为 null
         public string[] Ids = new string[0];      // 缺陷名：结果里的截面内下标换回名字
         public int[] Index = new int[0];          // 缺陷在 WeldSetup.Flaws 里的下标
         public double SnrDb = double.NaN;         // 开了电子噪声：后台按参考孔的 fmc_peak 换成 noise_rms（SPEC §7）
@@ -333,6 +333,32 @@ namespace UndtSim
                 return v == UndtNative.AbiVersion ? null : "焊缝仿真内核 undt.dll 版本不对（接口 " + v + "，要 " + UndtNative.AbiVersion + "）";
             }
             catch (Exception ex) when (ex is DllNotFoundException || ex is EntryPointNotFoundException || ex is BadImageFormatException) { return Missing; }
+        }
+
+        /// <summary>只用 CPU：进程环境变量 UNDT_BACKEND = cpu（顶栏菜单选的，或启动前外面设的；内核同样不分大小写比）。</summary>
+        public static bool CpuOnly { get { return string.Equals(Environment.GetEnvironmentVariable("UNDT_BACKEND"), "cpu", StringComparison.OrdinalIgnoreCase); } }
+
+        /// <summary>换计算后端（顶栏 GPU ▾）："cpu" 只用 CPU 多线程，"auto" 有 NVIDIA 显卡用 GPU、没有回落 CPU（原因写在 Backend 里）。
+        /// 内核在 undt_create 时读进程环境变量 UNDT_BACKEND（engine\gpu.cpp 用 GetEnvironmentVariableW），所以不动 ABI：正在算的帧置取消，
+        /// 等它返回后在 io 锁里改变量、销毁两个 ctx（缓存跟着丢），下一帧按新后端重建；Backend 到那时才更新，这之前为 null。</summary>
+        public void SetBackend(string mode)
+        {
+            lock (gate)
+            {
+                if (disposed) return;
+                Marshal.WriteInt32(cancel, 1);
+            }
+            lock (io)
+            {
+                if (disposed) return;
+                Environment.SetEnvironmentVariable("UNDT_BACKEND", mode);
+                if (ctx != IntPtr.Zero) UndtNative.undt_destroy(ctx);
+                if (refCtx != IntPtr.Zero) UndtNative.undt_destroy(refCtx);
+                ctx = refCtx = IntPtr.Zero;
+                Backend = null;
+                // 拿到 io 锁时要取消的那帧已经返回：清掉标志，不然直接调 Compute 的（测试）会一上来就被取消；排着新事时不清（那是 Post 要取消正在等锁的旧帧）
+                lock (gate) if (pending == null) Marshal.WriteInt32(cancel, 0);
+            }
         }
 
         /// <summary>有排着或正在算的事。</summary>

@@ -153,6 +153,8 @@ namespace UndtSim
             // 色标：拖柄 / 平移 / 滚轮给新的色窗，双击复位（固定 +6 / 40 dB，归一 0 / 40 dB）；只在界面这边重画，不调内核
             view.ColorWindow += (top, low) => { topDb = top; rangeBox.Value = Math.Round(top - low); Redraw(); };
             view.ColorReset += () => { topDb = topFixed ? 6 : 0; rangeBox.Value = 40; Redraw(); };
+            view.ColorReleased += () => ShowGrid();   // 拖色标期间小图墙不重画（21 张一次约 200 ms），松手画一次
+            drawer.TabChanged += ShowInfo;            // 抽屉换页：幅值读数跟着换来源（A 扫页取 A 扫，其余取截面）
             // 双击放大 / 还原
             view.DoubleClick += (s, e) => ToggleMax(0);
             scene.DoubleClicked += () => ToggleMax(1);
@@ -380,7 +382,7 @@ namespace UndtSim
             drawer.SetFmc(r, stale);
             LinkAscan();
             SetSection();
-            ShowGrid();
+            if (!view.BarDragging) ShowGrid();
             drawer.Invalidate();
         }
 
@@ -397,15 +399,28 @@ namespace UndtSim
             grid.SetData(r.Views, r.NX, rows, r.ViewIds.Select(b => WeldSetup.ViewNames[b]).ToArray(), r.ViewIds.Select(b => (m & (1u << b)) != 0).ToArray(), rangeBox.Value);
         }
 
-        /// <summary>光标处的读数：包络 dB（固定增益相对参考孔，归一相对这一帧最大值）；射频是相对参考孔的幅值。过期的图不给读数。</summary>
-        double CursorValue(double x, double z)
+        /// <summary>光标处的读数：包络 dB（固定增益相对参考孔，归一相对这一帧最大值）；射频是相对同一个 0 dB 的幅值（= 1 时色标正满幅）。过期的图、全零的图（没有回波）不给读数。</summary>
+        double CursorValue(double x, double z) { return Amplitude(result, result == null ? double.NaN : result.ValueAt(x / 1e3, z / 1e3)); }
+
+        /// <summary>一个幅值（截面像素或 A 扫样点，同一刻度）→ 读数：包络 dB、射频线性幅值；参考是 0（全零归一）或包络为 0 时 NaN，不写 ±∞ dB。</summary>
+        double Amplitude(UndtResult r, double v)
         {
-            UndtResult r = result;
-            if (r == null || stale) return double.NaN;
-            double v = r.ValueAt(x / 1e3, z / 1e3), reference = FixedGain && r.Mode != "beam_field" ? Reference(r) : double.NaN;
-            if (double.IsNaN(v)) return double.NaN;
+            if (r == null || stale || double.IsNaN(v)) return double.NaN;
+            double reference = GainRef(r);
             if (double.IsNaN(reference)) reference = r.MaxAbs;
-            return r.Kind == "rf" ? v / reference : 20 * Math.Log10(Math.Max(1e-30, Math.Abs(v)) / reference);
+            if (!(reference > 0) || r.Kind != "rf" && v == 0) return double.NaN;
+            return r.Kind == "rf" ? v / reference : 20 * Math.Log10(Math.Abs(v) / reference);
+        }
+
+        /// <summary>A 扫在 t（µs）处的样点（线性插值；射频取 RF、包络取包络），出了这条 A 扫 NaN。和 S 扫图像同一刻度（图像就是各角度 A 扫按声时取样）。</summary>
+        static double AscanAt(UndtResult r, double t)
+        {
+            float[] a = r.Kind == "rf" ? r.AscanRf : r.AscanEnv;
+            if (a == null || a.Length < 2 || double.IsNaN(t) || !(r.AscanDt > 0)) return double.NaN;
+            double u = (t * 1e-6 - r.AscanT0) / r.AscanDt;
+            if (!(u >= 0 && u <= a.Length - 1)) return double.NaN;
+            int k = Math.Min((int)u, a.Length - 2);
+            return a[k] + (a[k + 1] - a[k]) * (u - k);
         }
 
         /// <summary>截面光标的深度 → 所选声线上那一深度的 A 扫时刻（内核给的声线表）。</summary>
@@ -429,20 +444,25 @@ namespace UndtSim
             ShowProfiles();
             UndtResult r = result;
             if (r == null) return;
+            if (stale) { stateBar.SetReadout(null, null, -1); drawer.SetReadout(null, null, -1); return; }   // 过期（手动模式等 F5、实时在算）：不留上一帧的测量值
             double reference = Reference(r);
             Func<double, string> mm = d => Theme.Num(d, "0.0");
-            if (r.Views != null && !(r.PeakValue > 0)) stateBar.SetReadout(new[] { "" }, new[] { "一个视图都没选（点小图勾选）" }, -1);
+            if (r.Views != null && ShownViews == 0) stateBar.SetReadout(new[] { "" }, new[] { "一个视图都没选（点小图勾选）" }, -1);
+            else if (!(r.PeakValue > 0)) stateBar.SetReadout(new[] { "" }, new[] { "无回波" }, -1);   // 空白工程、视图里没有反射体：不写 −∞ dB
             else if (r.Mode == "beam_field") stateBar.SetReadout(new[] { "峰值深度", "x" }, new[] { mm(RealDepth(r.PeakZ * 1e3)) + " mm", mm(r.PeakX * 1e3) + " mm" }, 0);
             else if (!double.IsNaN(reference) && r.Kind != "rf")
                 stateBar.SetReadout(new[] { "峰值", "x", "z" }, new[] { Theme.Num(20 * Math.Log10(r.PeakValue / reference), "+0.0;-0.0") + " dB", mm(r.PeakX * 1e3), mm(r.PeakZ * 1e3) + " mm" }, 0);
             else stateBar.SetReadout(new[] { "峰值 x", "z" }, new[] { mm(r.PeakX * 1e3), mm(r.PeakZ * 1e3) + " mm" }, -1);
             drawer.Title = r.AscanRf != null ? "A 扫 " + Theme.Num(r.Angle, "0.#") + "°" : "A 扫";
             if (double.IsNaN(view.CursorZ)) { drawer.SetReadout(null, null, -1); return; }
-            double t = r.Mode == "sscan" && r.AscanRf != null ? ascan.CursorTime : double.NaN, v = CursorValue(view.CursorX, view.CursorZ);   // A 扫时刻只有 S 扫有
+            double t = r.Mode == "sscan" && r.AscanRf != null ? ascan.CursorTime : double.NaN;   // A 扫时刻只有 S 扫有
+            // 停在 A 扫页：幅值就是 A 扫在这个时刻的样点（横移光标深度不变、时刻不变，幅值也不变）；别的页是截面光标处的像素，写明「截面幅值」
+            bool onAscan = !double.IsNaN(t) && drawer.Tab == Drawer.AscanTab;
+            double v = onAscan ? Amplitude(r, AscanAt(r, t)) : CursorValue(view.CursorX, view.CursorZ);
             var labels = new System.Collections.Generic.List<string> { "深度" };
             var values = new System.Collections.Generic.List<string> { mm(RealDepth(view.CursorZ)) + " mm" };
             if (!double.IsNaN(t)) { labels.Add(""); values.Add(Theme.Num(t, "0.00") + " µs"); }
-            if (!double.IsNaN(v)) { labels.Add("幅值"); values.Add(r.Kind == "rf" ? Theme.Num(v, "0.00") : Theme.Num(v, "0.0") + " dB"); }
+            if (!double.IsNaN(v)) { labels.Add(onAscan ? "幅值" : "截面幅值"); values.Add(r.Kind == "rf" ? Theme.Num(v, "0.00") : Theme.Num(v, "0.0") + " dB"); }
             drawer.SetReadout(labels.ToArray(), values.ToArray(), 0);
         }
 
@@ -458,12 +478,14 @@ namespace UndtSim
                 iz = (int)Math.Round((view.CursorZ / 1e3 - r.Z0) / r.DZ);
                 ix = (int)Math.Round((view.CursorX / 1e3 - r.X0) / r.DX);
             }
+            double refValue = r == null ? double.NaN : GainRef(r), reference = r == null ? 0 : double.IsNaN(refValue) ? r.MaxAbs : refValue, top = topDb;   // 和主图、色标同一个色窗
             bool inRow = iz >= 0 && iz < (r != null ? r.NZ : 0), inCol = ix >= 0 && ix < (r != null ? r.NX : 0);
-            h.EmptyText = c.EmptyText = r == null ? "剖线" : "光标不在成像范围里";
+            bool none = r != null && (!(reference > 0) || !(r.PeakValue > 0));   // 全零图（空白工程、视图里没有反射体）：没有 0 dB，不画一条贴底的线
+            if (none) inRow = inCol = false;
+            h.EmptyText = c.EmptyText = r == null ? "剖线" : none ? "无回波" : "光标不在成像范围里";
             if (r == null || !inRow) h.Set("", "", null, 0, 1, 1, 0, 40, double.NaN, false);
             if (r == null || !inCol) c.Set("", "", null, 0, 1, 1, 0, 40, double.NaN, false);
             if (r == null || !inRow && !inCol) return;
-            double refValue = GainRef(r), reference = double.IsNaN(refValue) ? r.MaxAbs : refValue, top = topDb;   // 和主图、色标同一个色窗
             Func<double, string> mm = d => Theme.Num(d, "0.0") + " mm";
             if (inRow)
             {

@@ -20,16 +20,17 @@ namespace UndtSim
         public bool On = true;
         public double X, Z, Size = 2, Angle, Width = 0.5, Y0 = 100, Y1 = 200;   // Size：横通孔 / 气孔半径、裂纹长度、刻槽深度、平底孔直径（mm）；Angle：裂纹方向角、平底孔倾角（°，z 向下为正）
         public bool Tip = false, Bottom = false;   // 尖端衍射；刻槽开口在底面（否则在上表面）。显式初值：只编 src\Sim 的测试里没人赋值，不写会报 CS0649
-        public string Vertices = "";  // 折线裂纹顶点「x,z; x,z; …」（mm）
+        public string Vertices = "";  // 折线裂纹 / 多边形空腔的顶点「x,z; x,z; …」（mm）
 
-        public static readonly string[] Kinds = { "sdh", "crack", "polyline", "notch", "pore", "fbh" };
-        public static readonly string[] KindNames = { "横通孔", "裂纹", "折线裂纹", "开口刻槽", "气孔", "平底孔" };
+        public static readonly string[] Kinds = { "sdh", "crack", "polyline", "notch", "pore", "fbh", "polygon" };
+        public static readonly string[] KindNames = { "横通孔", "裂纹", "折线裂纹", "开口刻槽", "气孔", "平底孔", "多边形空腔" };
         [ScriptIgnore] public string KindName { get { int k = Array.IndexOf(Kinds, Type); return k < 0 ? Type : KindNames[k]; } }
 
         /// <summary>点状缺陷（气孔、平底孔）：出平面按点目标衰减，要阵元长度 > 0（SPEC §3）。</summary>
         [ScriptIgnore] public bool Point { get { return Type == "pore" || Type == "fbh"; } }
 
-        /// <summary>折线顶点（mm）；写错返回 null，error 写原因。</summary>
+        /// <summary>折线裂纹 / 多边形空腔的顶点（mm）；写错返回 null，error 写原因。多边形：末点照抄首点（手动「闭合」）的那个去掉；
+        /// 相邻顶点不能重合 —— 内核对闭合多边形不查这个，零长边的法向是 0 / 0（NaN）。</summary>
         public double[][] Polyline(out string error)
         {
             error = null;
@@ -43,11 +44,15 @@ namespace UndtSim
                 if (!WeldSetup.Finite(x) || !WeldSetup.Finite(z)) { error = "顶点坐标不能是 NaN / 无穷大"; return null; }   // TryParse 认 "NaN"、"Infinity"
                 pts.Add(new[] { x, z });
             }
-            if (pts.Count < 2) { error = "至少两个顶点"; return null; }
+            bool closed = Type == "polygon";
+            Func<double[], double[], bool> same = (p, q) => p[0] == q[0] && p[1] == q[1];
+            if (closed && pts.Count > 1 && same(pts[0], pts[pts.Count - 1])) pts.RemoveAt(pts.Count - 1);
+            if (pts.Count < (closed ? 3 : 2)) { error = closed ? "至少三个顶点" : "至少两个顶点"; return null; }
+            if (closed && pts.Where((p, i) => same(p, pts[(i + 1) % pts.Count])).Any()) { error = "相邻顶点不能重合"; return null; }
             return pts.ToArray();
         }
 
-        /// <summary>截面上的轮廓（mm）：线段型（裂纹、折线、平底孔圆盘在截面上的弦）是顶点序列，闭合型（孔、刻槽）是多边形，供截面图和三维用。</summary>
+        /// <summary>截面上的轮廓（mm）：线段型（裂纹、折线、平底孔圆盘在截面上的弦）是顶点序列，闭合型（孔、刻槽、多边形空腔）是多边形，供截面图和三维用。</summary>
         public double[][] Outline(double T, double y)
         {
             string e;
@@ -60,7 +65,8 @@ namespace UndtSim
                 case "fbh":
                     h = Math.Sqrt(Math.Max(0, Size * Size / 4 - (y - Y0) * (y - Y0)));
                     return new[] { new[] { X - h * Math.Cos(a), Z - h * Math.Sin(a) }, new[] { X + h * Math.Cos(a), Z + h * Math.Sin(a) } };
-                case "polyline": return Polyline(out e) ?? new double[0][];
+                case "polyline":
+                case "polygon": return Polyline(out e) ?? new double[0][];
                 case "notch":
                     double m = Bottom ? T : 0, tip = Bottom ? T - Size : Size, w = Width / 2;
                     return new[] { new[] { X - w, m }, new[] { X - w, tip }, new[] { X + w, tip }, new[] { X + w, m } };
@@ -70,7 +76,15 @@ namespace UndtSim
             }
         }
 
-        [ScriptIgnore] public bool Closed { get { return Type == "sdh" || Type == "pore" || Type == "notch"; } }
+        [ScriptIgnore] public bool Closed { get { return Type == "sdh" || Type == "pore" || Type == "notch" || Type == "polygon"; } }
+
+        /// <summary>整个缺陷（不按探头截面切）的深度范围 [z 最浅, z 最深]（mm）：孔 / 气孔按半径，平底孔按整个圆盘，其余（裂纹、折线、刻槽口和底）按截面轮廓的全部顶点。</summary>
+        public double[] ZRange(double T)
+        {
+            if (Type == "sdh" || Type == "pore") return new[] { Z - Size, Z + Size };
+            double[][] o = Outline(T, Type == "fbh" ? Y0 : 0);   // 平底孔在圆盘中心那个截面上是整个直径
+            return o.Length == 0 ? new[] { Z, Z } : new[] { o.Min(p => p[1]), o.Max(p => p[1]) };
+        }
 
         /// <summary>截面 y 上的半径：横通孔就是 Size；气孔是球在截面上的圆。</summary>
         public double Radius(double y) { return Type == "pore" ? Math.Sqrt(Math.Max(0, Size * Size - (y - Y0) * (y - Y0))) : Size; }
@@ -396,10 +410,13 @@ namespace UndtSim
                 WeldFlaw f = Flaws[k];
                 if (!f.On) continue;
                 string e;
-                if (f.Type == "polyline" && f.Polyline(out e) == null) return new Problem(StageFlaws, k, f.Id + "：" + e);
+                if ((f.Type == "polyline" || f.Type == "polygon") && f.Polyline(out e) == null) return new Problem(StageFlaws, k, f.Id + "：" + e);
                 if (!f.Point && f.Y1 < f.Y0) return new Problem(StageFlaws, k, f.Id + "：沿焊缝范围起点大于终点");
                 if (f.Type == "notch" && f.Size >= T) return new Problem(StageFlaws, k, f.Id + "：刻槽深度要小于板厚");
                 if (f.Point && !(Length > 0)) return new Problem(StageFlaws, k, f.Id + "：" + f.KindName + "是点状缺陷，探头阵元长度要大于 0");
+                double[] zr = f.ZRange(T);
+                if (zr[0] < -1e-9 || zr[1] > T + 1e-9)   // 内核按无限大平板算：伸出上表面 / 底面的缺陷照样有回波，图上会出板内的假指示
+                    return new Problem(StageFlaws, k, f.Id + "：伸出工件了（z " + zr[0].ToString("0.##", CultureInfo.InvariantCulture) + " ~ " + zr[1].ToString("0.##", CultureInfo.InvariantCulture) + " mm，" + (IsForging ? "高度" : "板厚") + " " + T.ToString("0.##", CultureInfo.InvariantCulture) + " mm）");
             }
             return null;
         }
@@ -438,15 +455,20 @@ namespace UndtSim
             if (f.Id.EndsWith(" " + old)) f.Id = f.Id.Substring(0, f.Id.Length - old.Length) + WeldFlaw.KindNames[kind];
         }
 
-        // 类型和这种缺陷的默认尺寸、角度；沿焊缝范围按中心 y 定（keepRange：原来就是线状，范围不动）
+        // 类型和这种缺陷的默认尺寸、角度；沿焊缝范围按中心 y 定（keepRange：原来就是线状，范围不动）。
+        // 多边形空腔：从折线换过来、顶点又围得成多边形就沿用，否则在 (X, Z) 周围给一个约 3 × 2.7 mm 的五边形
         void Shape(WeldFlaw f, int kind, double y, bool keepRange)
         {
-            string type = WeldFlaw.Kinds[kind];
+            string type = WeldFlaw.Kinds[kind], old = f.Type, e;
             f.Type = type;
             f.Size = type == "crack" || type == "fbh" ? 3 : type == "notch" ? 2 : 1;
             f.Angle = type == "fbh" ? 0 : 90;
             if (f.Point) { f.Y0 = y; f.Y1 = Math.Min(YMax, y + 20); }   // 点状只用 Y0（中心）
             else if (!keepRange) { f.Y0 = Math.Max(YMin, y - 20); f.Y1 = Math.Min(YMax, y + 20); }
+            if (type != "polygon" || old == "polyline" && f.Polyline(out e) != null) return;
+            double[] dx = { -1.5, 0.3, 1.5, 0.9, -1.1 }, dz = { -0.8, -1.4, -0.3, 1.3, 1.0 };
+            Func<double, string> mm = v => Math.Round(v, 2).ToString(CultureInfo.InvariantCulture);
+            f.Vertices = string.Join("; ", dx.Select((d, i) => mm(f.X + d) + "," + mm(f.Z + dz[i])));
         }
 
         /// <summary>不拦仿真的提示（橙字）：扇扫终止角那条主声线的入射点出了楔块底面前端（楔块不跟着拉长）。null = 没有。</summary>
@@ -473,7 +495,8 @@ namespace UndtSim
                 case "fbh": d.type = UndtNative.FlawFbh; d.length = f.Size / 1e3; d.angle_deg = f.Angle; d.y1 = d.y0; break;   // length = 直径，y0 = 圆盘中心 y
                 case "crack": d.type = UndtNative.FlawCrack; d.length = f.Size / 1e3; d.angle_deg = f.Angle; break;   // n_pts = 0：内核按 c_wave / f0 / 16 定面元
                 case "polyline":
-                    d.type = UndtNative.FlawPolyline;
+                case "polygon":   // 内核按有向面积自己定外法向，顶点顺逆时针都行
+                    d.type = f.Type == "polygon" ? UndtNative.FlawPolygon : UndtNative.FlawPolyline;
                     vertices = f.Polyline(out e).SelectMany(p => new[] { p[0] / 1e3, p[1] / 1e3 }).ToArray();
                     d.n_vertices = vertices.Length / 2;
                     break;
@@ -526,14 +549,21 @@ namespace UndtSim
             s.X = s.Y = 0;
             // 各模态共用主波型默认融合图上的参考孔峰值；接触式只用直射 L-L：探头正下方 L-LL 视图各深度同一时刻（竖成一条），没有深度峰
             s.FusionMask = 0; s.SingleView = HasWedge ? -1 : 0;
-            double a = Math.Max(A0, Math.Min(A1, HasWedge ? 60 : 0)), d = Math.Min(Focus, 0.8 * T), hx = s.ExitX(a, 0) + d * Math.Tan(a * Math.PI / 180);
+            // 内核实际扫到的最后一个角是 np.arange(A0, A1 + 步长/2, 步长) 的末项（A1 ± 半步），不一定是 A1；参考声线夹进 [A0, 末项] 并离两端 1e-6°
+            // （正好在扇区边上的像素会被舍入判到扇区外：59.8° ~ 60.2° 这种窄扇扫里扇区内只有孔心那一个像素）
+            double aEnd = A0 + (Math.Ceiling((A1 + AStep / 2 - A0) / AStep) - 1) * AStep;   // 同 engine np_arange 的个数 ceil((stop − start) / step)
+            double a = Math.Max(A0 + 1e-6, Math.Min(aEnd - 1e-6, HasWedge ? 60 : 0)), d = Math.Min(Focus, 0.8 * T), hx = s.ExitX(a, 0) + d * Math.Tan(a * Math.PI / 180);
             s.T = Math.Max(T, 2 * d + 10);
             s.AutoGrid = false; s.GridStep = Area[4];   // 步长同主网格（加厚后自动步长会变）；范围下面另给
             s.Angle = a;
             s.Flaws = new List<WeldFlaw> { new WeldFlaw { Id = "参考孔", Type = "sdh", X = hx, Z = d, Size = 1, Y0 = -1, Y1 = 1 } };
             UndtRequest q = s.Job(mode);
-            q.Job.grid_x0 = (hx - 3) / 1e3; q.Job.grid_x1 = (hx + 3) / 1e3;
-            q.Job.grid_z0 = Math.Max(0, d - 3) / 1e3; q.Job.grid_z1 = (d + 3) / 1e3;
+            // 孔心（在标定声线上）一定是网格点：±3 mm 放宽到步长的整数倍。原来 hx ± 3 在 2 mm 步长下是 hx − 3、−1、+1、+3，孔心不在网格上，
+            // 窄扇扫时扇区里一个像素都没有（内核报「网格与成像区域没有交集」，固定增益和电子噪声就悄悄没了）。步长整除 3 mm、孔深 ≥ 3 mm 时（默认 0.25 mm、15 mm）网格和原来一样
+            double st = s.GridStep;
+            int nx = Math.Max(1, (int)Math.Ceiling(3 / st - 1e-9)), nz = Math.Min(nx, (int)Math.Floor(d / st + 1e-9));
+            q.Job.grid_x0 = (hx - nx * st) / 1e3; q.Job.grid_x1 = (hx + nx * st) / 1e3;
+            q.Job.grid_z0 = (d - nz * st) / 1e3; q.Job.grid_z1 = (d + nx * st) / 1e3;
             return q;
         }
 

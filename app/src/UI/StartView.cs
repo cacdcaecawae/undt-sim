@@ -1,8 +1,7 @@
-// 启动页（没带工程文件双击启动、「文件 ▾ → 返回启动页」时窗口里先看到的；同一个窗口，不另弹窗）。浅灰底上三块，和工作台同一套颜色、字号、圆角：
-//   新建空白工程：三张卡片（对接焊缝 / 平板试块 / 圆柱锻件）—— 工件和探头是默认的，没有缺陷（进工作台后在模型树「缺陷」上 ＋）；
-//   最近工程：「打开工程…」和最近打开 / 保存过的工程（最多 6 个，工作台存在 %LocalAppData%\UndtSim\recent.txt）；
-//   示例工程：带演示缺陷的焊缝、锻件，快速看效果、做对照。
-// 整页自己画（每张卡片、每一行是一块热区）：鼠标点；或 Tab 进来，方向键挑、回车 / 空格打开。
+// 启动页（没带工程文件双击启动、「文件 ▾ → 新建工程… / 返回启动页」时窗口里看到的；同一个窗口，不另弹窗）。两步，浅灰底上居中一列，和工作台同一套颜色、圆角：
+//   第 1 步（首页）：大标题和一行简介；「+ 新建工程」（蓝）、「打开工程…」（白底细边）并排，下面同宽一张「最近工程」卡片（最多 6 个，工作台存在 %LocalAppData%\UndtSim\recent.txt）。
+//   第 2 步（新建）：← 返回、「选择工件类型」；三张等高卡片（对接焊缝 / 平板试块 / 圆柱锻件），下面「包含示例缺陷」开关：关 = 空白工程（没有缺陷），开 = 带演示缺陷的示例。
+// 整页自己画（按钮、卡片、每一行是一块热区），只有开关是真控件（OnOff）。鼠标点；或 Tab 进来，方向键挑、回车 / 空格打开。
 using System;
 using System.Collections.Generic;
 using System.Drawing;
@@ -15,26 +14,31 @@ namespace UndtSim
 {
     class StartView : Control
     {
-        public const string NewKind = "new", OpenKind = "open", RecentKind = "recent", ExampleKind = "example";
+        public const string NewKind = "new", OpenKind = "open", RecentKind = "recent", PieceKind = "piece", BackKind = "back", SwitchKind = "switch";
 
-        /// <summary>一块热区：种类、参数（新建 / 示例是工件键，最近工程是路径）、两行字、位置。</summary>
-        internal sealed class Item { public string Kind, Arg, Title, Sub; public Rectangle R; }
+        /// <summary>一块热区：种类、参数（工件键 / 最近工程的路径）、字（卡片：名字、模板一行、示例缺陷一行；最近工程：文件名、目录）、位置。</summary>
+        internal sealed class Item { public string Kind, Arg, Title, Sub, Alt; public Rectangle R; }
 
         internal readonly List<Item> Items = new List<Item>();
+        /// <summary>第 2 步的「包含示例缺陷」：关 = 空白工程（WeldSetup.NewBlank），开 = 示例（WeldSetup.New）。</summary>
+        internal readonly OnOff Examples = new OnOff { Visible = false, AccessibleName = "包含示例缺陷" };
         static readonly string[] Pieces = { "weld", "plate", "forging" };
-        static readonly string[] CardSubs = { "单 V 坡口 19.05 mm 钢板 · 斜楔块横波", "25 mm 平板 · 探头可在全宽上拖", "Ø150 × 400 端面 · 接触式纵波" };
-        internal static readonly string[] ExampleNames = { "对接焊缝示例（4 个缺陷）", "圆柱锻件示例（平底孔）" }, ExamplePieces = { "weld", "forging" };
-        static readonly string[] ExampleSubs = { "未熔合、未焊透、焊趾裂纹、气孔", "Φ3 平底孔和一个气孔，接触式纵波" };
+        // 卡片上的两行灰字现取自模板：改了默认板厚、探头、示例缺陷，这里跟着变
+        static readonly WeldSetup[] Templates = Pieces.Select(p => WeldSetup.New(p)).ToArray();
+        const string Blank = "空白，不带缺陷", Intro = "超声相控阵半解析快速仿真与多视图成像", SwitchText = "包含示例缺陷";
         List<string> recent = new List<string>();
         string note = "";
         Color noteColor = Theme.Muted;
-        int hover = -1, focusAt = -1;
-        bool keyed;                                      // 用过方向键才画焦点框（一进来就框着第一张卡片，像是选中了）
-        Rectangle head, newHead, openHead, exampleHead, recentBox, exampleBox, noteRect;
+        int hover = -1, focusAt = -1, nameW;             // nameW：最近工程的文件名一栏宽（目录从同一条竖线起，不跟着文件名长短参差）
+        bool keyed;                                      // 用过方向键才画焦点框（一进来就框着第一块，像是选中了）
+        Rectangle head, recentBox, noteRect;
         readonly ToolTip tip = new ToolTip { InitialDelay = 400 };
 
-        /// <summary>点了一块：(种类, 参数)。</summary>
+        /// <summary>点了一块（打开工程、最近工程、工件卡片）：(种类, 参数)。新建 / 返回 / 开关在启动页里自己处理。</summary>
         public event Action<string, string> Picked;
+
+        /// <summary>在第 2 步（选工件类型）。</summary>
+        public bool Choosing { get; private set; }
 
         public StartView()
         {
@@ -43,73 +47,121 @@ namespace UndtSim
             TabStop = true;
             AccessibleRole = AccessibleRole.List;
             AccessibleName = "启动页";
+            Controls.Add(Examples);
+            Examples.Changed += () => Invalidate();   // 卡片第二行跟着换：空白 / 示例缺陷
         }
 
-        /// <summary>换最近工程列表和底下一行提示（文件不在了、打不开；warn = 橙字）。</summary>
-        public void Set(List<string> recentFiles, string text, bool warn)
+        /// <summary>换最近工程列表、首页底下一行提示（文件不在了、打不开；warn = 橙字）和页（choose：第 2 步）。</summary>
+        public void Set(List<string> recentFiles, string text, bool warn, bool choose = false)
         {
             recent = recentFiles ?? new List<string>();
             note = text ?? "";
             noteColor = warn ? Theme.Orange : Theme.Muted;
+            Page(choose);
+        }
+
+        void Page(bool choose)
+        {
+            Choosing = choose;
+            Examples.Visible = choose;
             hover = -1;
+            Cursor = Cursors.Default;
             LayoutItems();
+            focusAt = choose ? Items.FindIndex(i => i.Kind == PieceKind) : 0;   // 方向键从第一张卡片 / 「新建工程」起
             Invalidate();
         }
 
         public string Note { get { return note; } }
+        internal Rectangle RecentBox { get { return recentBox; } }
 
         /// <summary>测试用：点某一块（arg = null：这种的第一块）。</summary>
         internal void ClickForTest(string kind, string arg = null) { Pick(Items.FindIndex(i => i.Kind == kind && (arg == null || i.Arg == arg))); }
 
-        /// <summary>测试用：排版自查 —— 热区出界、互相压着，或卡片 / 示例的字放不下（最近工程的路径可以省略号），返回第一处；都好返回 null。</summary>
-        internal string Overlap()
+        /// <summary>测试用：排版自查 —— 热区出界、互相压着、标题 / 按钮 / 卡片的字放不下（最近工程的路径可以省略号）；
+        /// 首页两个按钮和最近工程卡片同宽、左右对齐；第 2 步三张卡片等宽等高、顶对齐、整排居中。返回第一处毛病，都好返回 null。</summary>
+        internal string LayoutCheck()
         {
+            string title = Choosing ? "选择工件类型" : "UNDT Sim";
+            if (Wide(title, Theme.Hero) > head.Width) return title + "（放不下）";
             for (int i = 0; i < Items.Count; i++)
             {
                 Item a = Items[i];
                 if (!ClientRectangle.Contains(a.R)) return a.Title + "（出界）";
                 if (Items.Skip(i + 1).Any(b => b.R.IntersectsWith(a.R))) return a.Title + "（重叠）";
-                if (a.Kind == NewKind || a.Kind == ExampleKind)
-                    foreach (string s in new[] { a.Title, a.Sub })
-                        if (TextRenderer.MeasureText(s, s == a.Title ? Theme.Body : Theme.Small, Size.Empty, Measure).Width > TextWidth(a)) return s + "（放不下）";
+                int room = a.R.Width - Theme.Px(24);
+                if ((a.Kind == NewKind || a.Kind == OpenKind || a.Kind == PieceKind) && Wide(a.Title, a.Kind == PieceKind ? Theme.Head : Theme.Body) > room) return a.Title + "（放不下）";
+                if (a.Kind == PieceKind)
+                    foreach (string s in new[] { a.Sub, a.Alt, Blank })
+                        if (Wide(s, Theme.Small) > room) return s + "（放不下）";
+            }
+            if (!Choosing)
+            {
+                Item n = Items.First(i => i.Kind == NewKind), o = Items.First(i => i.Kind == OpenKind);
+                if (n.R.Left != recentBox.Left || o.R.Right != recentBox.Right || n.R.Top != o.R.Top || n.R.Height != o.R.Height) return "按钮和最近工程卡片没对齐";
+                if (!ClientRectangle.Contains(recentBox)) return "最近工程（出界）";
+            }
+            else
+            {
+                List<Item> c = Items.Where(i => i.Kind == PieceKind).ToList();
+                if (c.Any(k => k.R.Top != c[0].R.Top || k.R.Size != c[0].R.Size)) return "工件卡片不等高 / 没对齐";
+                if (Math.Abs(c[0].R.Left + c[c.Count - 1].R.Right - Width) > 1) return "工件卡片没居中";
             }
             return null;
         }
 
-        void Add(string kind, string arg, string title, string sub, Rectangle r) { Items.Add(new Item { Kind = kind, Arg = arg, Title = title, Sub = sub, R = r }); }
+        static int Wide(string s, Font f) { return TextRenderer.MeasureText(s, f, Size.Empty, Measure).Width; }
+
+        void Add(string kind, string arg, string title, string sub, Rectangle r, string alt = null) { Items.Add(new Item { Kind = kind, Arg = arg, Title = title, Sub = sub, Alt = alt, R = r }); }
 
         protected override void OnResize(EventArgs e) { base.OnResize(e); LayoutItems(); }
 
-        // 竖排：标题、新建（三张卡片）、最近工程 | 示例工程（左宽右窄两栏）、提示一行；整块在窗口里居中，最宽 880
+        // 卡片第一行：板厚（锻件：直径 × 高）· 探头；第二行（开关开着）：示例缺陷的名字
+        static string Brief(WeldSetup s)
+        {
+            string body = s.IsForging ? "Ø" + s.D.ToString("0.##") + " × " + s.T.ToString("0.##") + " mm" : "板厚 " + s.T.ToString("0.##") + " mm";
+            return body + " · " + (!s.HasWedge ? "接触式纵波" : s.WaveIn == "L" ? "斜楔块纵波" : "斜楔块横波");
+        }
+
+        static string FlawNames(WeldSetup s) { return string.Join(" · ", s.Flaws.Select(f => f.Id.Substring(f.Id.IndexOf(' ') + 1))); }   // 「#1 未熔合」→「未熔合」
+
+        // 居中一列，略偏上（上下空白 2 : 3）
         void LayoutItems()
         {
             Items.Clear();
-            int W = Math.Min(Math.Max(Width - Theme.Px(80), Theme.Px(560)), Theme.Px(880)), x0 = (Width - W) / 2;
-            int gap = Theme.Px(12), secH = Theme.Px(30), cardH = Theme.Px(104), rowH = Theme.Px(32), exH = Theme.Px(48);
-            int listH = Math.Max(1, recent.Count) * rowH + Theme.Px(8), exBoxH = 2 * exH + Theme.Px(8);
-            int total = Theme.Px(56) + secH + cardH + Theme.Px(28) + secH + Math.Max(listH, exBoxH) + Theme.Px(30);
-            int y = Math.Max(Theme.Px(24), (Height - total) / 2);
-            head = new Rectangle(x0, y, W, Theme.Px(56));
-            y += head.Height;
-            newHead = new Rectangle(x0, y, W, secH);
-            y += secH;
-            int cw = (W - 2 * gap) / 3;
-            for (int i = 0; i < 3; i++) Add(NewKind, Pieces[i], WeldSetup.PieceNames[Array.IndexOf(WeldSetup.PieceKeys, Pieces[i])], CardSubs[i], new Rectangle(x0 + i * (cw + gap), y, cw, cardH));
-            y += cardH + Theme.Px(28);
-            int lw = (W - Theme.Px(24)) * 3 / 5, rw = W - Theme.Px(24) - lw, rx = x0 + lw + Theme.Px(24);
-            openHead = new Rectangle(x0, y, lw, secH);
-            exampleHead = new Rectangle(rx, y, rw, secH);
-            const string open = "打开工程…";
-            int bw = TextRenderer.MeasureText(open, Theme.Body).Width + Theme.Px(20);
-            Add(OpenKind, null, open, "", new Rectangle(openHead.Right - bw, openHead.Top + (secH - Theme.CtlH) / 2 - Theme.Px(2), bw, Theme.CtlH));   // 在「最近工程」标题行右头
-            y += secH;
-            recentBox = new Rectangle(x0, y, lw, listH);
-            for (int i = 0; i < recent.Count; i++)
-                Add(RecentKind, recent[i], Path.GetFileName(recent[i]), Path.GetDirectoryName(recent[i]) ?? "", new Rectangle(x0 + Theme.Px(4), y + Theme.Px(4) + i * rowH, lw - Theme.Px(8), rowH));
-            exampleBox = new Rectangle(rx, y, rw, exBoxH);
-            for (int i = 0; i < ExampleNames.Length; i++)
-                Add(ExampleKind, ExamplePieces[i], ExampleNames[i], ExampleSubs[i], new Rectangle(rx + Theme.Px(4), y + Theme.Px(4) + i * exH, rw - Theme.Px(8), exH));
-            noteRect = new Rectangle(x0, recentBox.Bottom + Theme.Px(8), lw, Theme.Px(20));
+            int y;
+            if (!Choosing)
+            {
+                int W = Math.Min(Theme.Px(560), Width - Theme.Px(48)), x0 = (Width - W) / 2, bh = Theme.Px(38), rowH = Theme.Px(34), top = Theme.Px(38);
+                int cardH = top + Math.Max(1, recent.Count) * rowH + Theme.Px(8);   // 空列表也留一行放灰字
+                y = Math.Max(Theme.Px(24), (Height - (Theme.Px(64 + 32 + 20) + bh + cardH)) * 2 / 5);
+                head = new Rectangle(x0, y, W, Theme.Px(64));   // 大标题 44 + 简介 20
+                y = head.Bottom + Theme.Px(32);
+                int bw = (W - Theme.Px(12)) / 2;
+                Add(NewKind, null, "+ 新建工程", null, new Rectangle(x0, y, bw, bh));
+                Add(OpenKind, null, "打开工程…", null, new Rectangle(x0 + W - bw, y, bw, bh));
+                recentBox = new Rectangle(x0, y + bh + Theme.Px(20), W, cardH);
+                nameW = Math.Min(W * 2 / 5, recent.Select(p => Wide(Path.GetFileName(p), Theme.Body) + 1).DefaultIfEmpty(0).Max());
+                for (int i = 0; i < recent.Count; i++)
+                    Add(RecentKind, recent[i], Path.GetFileName(recent[i]), Path.GetDirectoryName(recent[i]) ?? "",
+                        new Rectangle(x0 + Theme.Px(6), recentBox.Y + top + i * rowH, W - Theme.Px(12), rowH));
+                noteRect = new Rectangle(x0, recentBox.Bottom + Theme.Px(8), W, Theme.Px(20));
+            }
+            else
+            {
+                int cw = Theme.Px(220), ch = Theme.Px(156), gap = Theme.Px(16), W = 3 * cw + 2 * gap, x0 = (Width - W) / 2;
+                y = Math.Max(Theme.Px(24), (Height - (Theme.Px(40 + 44 + 28 + 24) + ch + Theme.CtlH)) * 2 / 5);
+                const string back = "← 返回";
+                Add(BackKind, null, back, null, new Rectangle(x0, y, Wide(back, Theme.Body) + Theme.Px(20), Theme.Px(28)));
+                head = new Rectangle(x0, y + Theme.Px(40), W, Theme.Px(44));
+                y = head.Bottom + Theme.Px(28);
+                for (int i = 0; i < Pieces.Length; i++)
+                    Add(PieceKind, Pieces[i], Templates[i].PieceName, Brief(Templates[i]), new Rectangle(x0 + i * (cw + gap), y, cw, ch), FlawNames(Templates[i]));
+                y += ch + Theme.Px(24);
+                int rw = Theme.Px(8) + Examples.Width + Theme.Px(8) + Wide(SwitchText, Theme.Body) + Theme.Px(10);
+                var r = new Rectangle((Width - rw) / 2, y, rw, Theme.CtlH);   // 开关连字一块热区：点字也切换
+                Add(SwitchKind, null, SwitchText, null, r);
+                Examples.Location = new Point(r.X + Theme.Px(8), r.Y + (r.Height - Examples.Height) / 2);
+            }
             if (focusAt >= Items.Count) focusAt = Items.Count - 1;
             AccessibleDescription = string.Join("；", Items.Select(i => i.Title));
         }
@@ -118,9 +170,7 @@ namespace UndtSim
 
         const TextFormatFlags Measure = TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix;   // 量宽度不能带 EndEllipsis
         const TextFormatFlags One = Measure | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis;
-
-        // 卡片和示例行里字能占的宽（左右各留 16 / 示例右边还有 ›）
-        static int TextWidth(Item a) { return a.R.Width - Theme.Px(a.Kind == NewKind ? 32 : 44); }
+        const TextFormatFlags Center = One | TextFormatFlags.HorizontalCenter;
 
         static void Fill(Graphics g, Rectangle r, int radius, Color fill, Color border, float width = 1)
         {
@@ -133,27 +183,21 @@ namespace UndtSim
             g.SmoothingMode = SmoothingMode.None;
         }
 
-        // 小标题：8.5 pt 灰字 + 右边一道细线（同属性面板的 GroupHeader），right 是线画到哪
-        static void Section(Graphics g, Rectangle r, string title, int right)
-        {
-            TextRenderer.DrawText(g, title, Theme.Small, r, Theme.Muted, One);
-            int x = r.X + TextRenderer.MeasureText(g, title, Theme.Small, Size.Empty, Measure).Width + Theme.Px(8), y = r.Y + r.Height / 2;
-            if (x < right) using (var p = new Pen(Theme.Border)) g.DrawLine(p, x, y, right, y);
-        }
-
         protected override void OnPaint(PaintEventArgs e)
         {
             Graphics g = e.Graphics;
             g.Clear(BackColor);
-            TextRenderer.DrawText(g, "UNDT Sim", Theme.Head, new Rectangle(head.X, head.Y, head.Width, Theme.Px(24)), Theme.Text, One);
-            TextRenderer.DrawText(g, "超声相控阵半解析仿真：新建一个空白工程、打开已有的，或从示例开始", Theme.Small, new Rectangle(head.X, head.Y + Theme.Px(24), head.Width, Theme.Px(20)), Theme.Muted, One);
-            Section(g, newHead, "新建空白工程", newHead.Right);
-            Item openItem = Items.First(i => i.Kind == OpenKind);
-            Section(g, openHead, "最近工程", openItem.R.Left - Theme.Px(10));
-            Section(g, exampleHead, "示例工程", exampleHead.Right);
-            Fill(g, recentBox, Theme.PanelRadius, Theme.Panel, Theme.Border);
-            Fill(g, exampleBox, Theme.PanelRadius, Theme.Panel, Theme.Border);
-            if (recent.Count == 0) TextRenderer.DrawText(g, "还没有最近的工程", Theme.Small, recentBox, Theme.Muted, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+            float thick = Math.Max(1.5f, Theme.K * 1.5f);
+            TextRenderer.DrawText(g, Choosing ? "选择工件类型" : "UNDT Sim", Theme.Hero, new Rectangle(head.X, head.Y, head.Width, Theme.Px(44)), Theme.Text, Center);
+            if (!Choosing)
+            {
+                TextRenderer.DrawText(g, Intro, Theme.Small, new Rectangle(head.X, head.Y + Theme.Px(44), head.Width, Theme.Px(20)), Theme.Muted, Center);
+                Fill(g, recentBox, Theme.PanelRadius, Theme.Panel, Theme.Border);
+                TextRenderer.DrawText(g, "最近工程", Theme.Small, new Rectangle(recentBox.X + Theme.Px(16), recentBox.Y + Theme.Px(4), recentBox.Width - Theme.Px(32), Theme.Px(34)), Theme.Muted, One);
+                if (recent.Count == 0)
+                    TextRenderer.DrawText(g, "还没有最近的工程", Theme.Small, new Rectangle(recentBox.X, recentBox.Y + Theme.Px(38), recentBox.Width, Theme.Px(34)), Theme.Muted, Center);
+                if (note.Length > 0) TextRenderer.DrawText(g, note, Theme.Small, noteRect, noteColor, Center);
+            }
             for (int i = 0; i < Items.Count; i++)
             {
                 Item a = Items[i];
@@ -162,32 +206,42 @@ namespace UndtSim
                 switch (a.Kind)
                 {
                     case NewKind:
-                        Fill(g, r, Theme.PanelRadius, Theme.Panel, hot || focus ? Theme.Accent : Theme.Border, hot || focus ? Math.Max(1.5f, Theme.K * 1.5f) : 1);
-                        PieceIcon(g, a.Arg, new RectangleF(r.X + Theme.Px(16), r.Y + Theme.Px(16), Theme.Px(34), Theme.Px(30)), hot ? Theme.Accent : Theme.Axis);
-                        TextRenderer.DrawText(g, a.Title, Theme.Body, new Rectangle(r.X + Theme.Px(16), r.Y + Theme.Px(56), TextWidth(a), Theme.Px(20)), Theme.Text, One);
-                        TextRenderer.DrawText(g, a.Sub, Theme.Small, new Rectangle(r.X + Theme.Px(16), r.Y + Theme.Px(76), TextWidth(a), Theme.Px(18)), Theme.Muted, One);
+                        Fill(g, r, Theme.CtlRadius, hot ? Theme.Shade(Theme.Accent, 0.08f) : Theme.Accent, focus ? Theme.AccentDark : Color.Empty, thick);
+                        TextRenderer.DrawText(g, a.Title, Theme.Body, r, Color.White, Center);
                         break;
                     case OpenKind:
-                        Fill(g, r, Theme.CtlRadius, hot ? Theme.Shade(Theme.Accent, 0.06f) : Theme.Accent, focus ? Theme.AccentDark : Color.Empty, Math.Max(1.5f, Theme.K * 1.5f));
-                        TextRenderer.DrawText(g, a.Title, Theme.Body, r, Color.White, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+                        Fill(g, r, Theme.CtlRadius, hot ? Theme.Fill : Theme.Panel, focus ? Theme.Accent : hot ? Theme.Line : Theme.Border, focus ? thick : 1);
+                        TextRenderer.DrawText(g, a.Title, Theme.Body, r, Theme.Text, Center);
                         break;
-                    case RecentKind:
+                    case BackKind:
                         if (hot || focus) Fill(g, r, Theme.CtlRadius, Theme.Fill, focus ? Theme.Accent : Color.Empty);
-                        int nw = Math.Min(r.Width * 3 / 5, TextRenderer.MeasureText(g, a.Title, Theme.Body, Size.Empty, Measure).Width + 1);
-                        TextRenderer.DrawText(g, a.Title, Theme.Body, new Rectangle(r.X + Theme.Px(10), r.Y, nw, r.Height), Theme.Text, One);
-                        int dx = r.X + Theme.Px(10) + nw + Theme.Px(12);
+                        TextRenderer.DrawText(g, a.Title, Theme.Body, r, Theme.Accent, Center);
+                        break;
+                    case PieceKind:
+                        Fill(g, r, Theme.PanelRadius, Theme.Panel, hot || focus ? Theme.Accent : Theme.Border, hot || focus ? thick : 1);
+                        PieceIcon(g, a.Arg, new RectangleF(r.X + (r.Width - Theme.Px(44)) / 2f, r.Y + Theme.Px(22), Theme.Px(44), Theme.Px(38)), hot ? Theme.Accent : Theme.Axis);
+                        var line = new Rectangle(r.X + Theme.Px(12), r.Y + Theme.Px(72), r.Width - Theme.Px(24), Theme.Px(22));
+                        TextRenderer.DrawText(g, a.Title, Theme.Head, line, Theme.Text, Center);
+                        line.Offset(0, Theme.Px(26));
+                        line.Height = Theme.Px(18);
+                        TextRenderer.DrawText(g, a.Sub, Theme.Small, line, Theme.Muted, Center);
+                        line.Offset(0, Theme.Px(20));
+                        TextRenderer.DrawText(g, Examples.On ? a.Alt : Blank, Theme.Small, line, Examples.On ? Theme.Accent : Theme.Muted, Center);
+                        break;
+                    case SwitchKind:
+                        if (focus) Fill(g, r, Theme.CtlRadius, BackColor, Theme.Accent);
+                        int tx = Examples.Right + Theme.Px(8);
+                        TextRenderer.DrawText(g, a.Title, Theme.Body, new Rectangle(tx, r.Y, r.Right - tx, r.Height), Theme.Text, One);
+                        break;
+                    default:   // 最近工程一行：文件名，后面灰字目录（太长中间省略，悬停看全路径）
+                        if (hot || focus) Fill(g, r, Theme.CtlRadius, Theme.Fill, focus ? Theme.Accent : Color.Empty);
+                        TextRenderer.DrawText(g, a.Title, Theme.Body, new Rectangle(r.X + Theme.Px(10), r.Y, nameW, r.Height), Theme.Text, One);
+                        int dx = r.X + Theme.Px(10) + nameW + Theme.Px(16);
                         if (dx < r.Right - Theme.Px(40))
                             TextRenderer.DrawText(g, a.Sub, Theme.Small, new Rectangle(dx, r.Y, r.Right - Theme.Px(10) - dx, r.Height), Theme.Muted, Measure | TextFormatFlags.VerticalCenter | TextFormatFlags.PathEllipsis);
                         break;
-                    default:
-                        if (hot || focus) Fill(g, r, Theme.CtlRadius, Theme.Fill, focus ? Theme.Accent : Color.Empty);
-                        TextRenderer.DrawText(g, a.Title, Theme.Body, new Rectangle(r.X + Theme.Px(10), r.Y + Theme.Px(5), TextWidth(a), Theme.Px(20)), Theme.Text, One);
-                        TextRenderer.DrawText(g, a.Sub, Theme.Small, new Rectangle(r.X + Theme.Px(10), r.Y + Theme.Px(25), TextWidth(a), Theme.Px(18)), Theme.Muted, One);
-                        Theme.Arrow(g, r.Right - Theme.Px(16), r.Y + r.Height / 2f, hot ? Theme.Text : Theme.Muted, false);
-                        break;
                 }
             }
-            if (note.Length > 0) TextRenderer.DrawText(g, note, Theme.Small, noteRect, noteColor, One);
         }
 
         // 卡片上的工件轮廓：对接焊缝 = 上面开 V 坡口的钢板截面，平板 = 一块板，圆柱锻件 = 圆柱
@@ -216,8 +270,11 @@ namespace UndtSim
         void Pick(int i)
         {
             if (i < 0 || i >= Items.Count) return;
+            Item a = Items[i];
+            if (a.Kind == NewKind || a.Kind == BackKind) { note = ""; Page(a.Kind == NewKind); return; }
+            if (a.Kind == SwitchKind) { Examples.Flip(); return; }
             var h = Picked;
-            if (h != null) h(Items[i].Kind, Items[i].Arg);
+            if (h != null) h(a.Kind, a.Arg);
         }
 
         protected override void OnMouseMove(MouseEventArgs e)

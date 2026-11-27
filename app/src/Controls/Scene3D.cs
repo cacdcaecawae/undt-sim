@@ -330,6 +330,9 @@ namespace UndtSim
             Dirty();
         }
 
+        /// <summary>某一层现在的模型（测试看三维里画了什么）。</summary>
+        internal Model3D Content(int layer) { return contents[layer]; }
+
         public void ShowLayer(int layer, bool show)
         {
             shown[layer] = show;

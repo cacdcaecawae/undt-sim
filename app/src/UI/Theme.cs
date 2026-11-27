@@ -1,6 +1,6 @@
 // 界面主题：iOS 浅色配色、4 级字号、DPI 缩放（Theme.Px）、圆角规则，以及几个基础控件：圆角按钮、输入框外壳、开关、ⓘ 提示、结果区状态条。
 // 颜色和字体沿用 iOS，形状和密度向工程软件靠（docs\界面风格与演进路线.md 第 4 节）：控件高 24（窄屏的参数行 22）、圆角 4；
-// 面板里的图框、三维视口圆角 6；浮层（菜单、弹窗、图上的光标读数药丸）圆角 12。字号只有 4 级：标题 10 pt 粗体、正文 9 pt、辅助 8.5 pt 灰字、图上刻度 8 pt。
+// 面板里的图框、三维视口圆角 6；浮层（菜单、弹窗、图上的光标读数药丸）圆角 12。字号只有 4 级：标题 10 pt 粗体、正文 9 pt、辅助 8.5 pt 灰字、图上刻度 8 pt（启动页的大标题另有一级 18 pt）。
 using System;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -24,8 +24,9 @@ namespace UndtSim
         public static readonly Icon AppIcon = LoadIcon();
         static Icon LoadIcon() { using (var s = typeof(Theme).Assembly.GetManifestResourceStream("UndtSim.app.ico")) return s == null ? null : new Icon(s); }
 
-        /// <summary>4 级字号：Head 窗口 / 面板标题 10 pt 粗体；Body 正文 9 pt（Bold 只给极少数强调）；Small 辅助灰字 8.5 pt（摘要、单位、小标题）；Tick 图上刻度、轴名、光标读数 8 pt。</summary>
-        public static Font Body, Bold, Head, Small, Tick;
+        /// <summary>4 级字号：Head 窗口 / 面板标题 10 pt 粗体；Body 正文 9 pt（Bold 只给极少数强调）；Small 辅助灰字 8.5 pt（摘要、单位、小标题）；Tick 图上刻度、轴名、光标读数 8 pt。
+        /// Hero 18 pt 粗体只给启动页的大标题（工作台里不用）。</summary>
+        public static Font Body, Bold, Head, Small, Tick, Hero;
         public static float K { get; private set; }   // 像素缩放 = 系统 DPI/96 × 字号倍数；界面里的像素常数都过 Px
 
         static Theme() { Init(1f); }
@@ -41,6 +42,7 @@ namespace UndtSim
             Head = new Font("Microsoft YaHei UI", 10F * fontScale, FontStyle.Bold);
             Small = new Font("Microsoft YaHei UI", 8.5F * fontScale);
             Tick = new Font("Microsoft YaHei UI", 8F * fontScale);
+            Hero = new Font("Microsoft YaHei UI", 18F * fontScale, FontStyle.Bold);
         }
 
         /// <summary>界面上显示的数：负号用「−」（U+2212，和数字一样宽，不像连字符那么短）。导出的文件、输入框里照旧是 ASCII「-」。</summary>

@@ -317,7 +317,7 @@ namespace UndtSim
             typeDrop = Drop("类型", WeldFlaw.KindNames, Array.IndexOf(WeldFlaw.Kinds, f.Type), i => Restructure(() => s.Retype(f, i), false));
             Head("截面");
             Func<double, double, double, Action<double>, NumBox> num = (v, min, max, set) => { NumBox b = Num(v, min, max, set); flawBoxes.Add(b); return b; };
-            if (f.Type == "polyline") Vertices(f, tag);
+            if (f.Type == "polyline" || f.Type == "polygon") Vertices(f, tag);
             else if (f.Type == "notch")
             {
                 flawBoxes.Add(Row("位置 x", "mm", f.X, -600, 600, v => f.X = v, tag));
@@ -352,7 +352,7 @@ namespace UndtSim
             page.Add(new Control[] { copy, del }, new Control[0], Theme.Px(44));
         }
 
-        // 折线裂纹的顶点：一行字「x,z; x,z; …」（mm），回车或离开生效；写错了底部红字、不发给内核
+        // 折线裂纹 / 多边形空腔的顶点：一行字「x,z; x,z; …」（mm），回车或离开生效；写错了底部红字、不发给内核
         void Vertices(WeldFlaw f, int tag)
         {
             var tb = new TextBox { Text = f.Vertices };

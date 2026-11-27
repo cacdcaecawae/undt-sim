@@ -1,4 +1,4 @@
-// 仿真工作台（外壳）：顶栏 | 模型树 | 属性面板 | 结果区，最下面一整行底部抽屉（A 扫 / 剖线 / 原始 FMC / 消息 / 日志）。模型树、属性面板都能手动收起。双击 UndtSim.exe（Program.cs）先到同一窗口里的启动页（StartView），新建 / 打开 / 示例以后进工作台。
+// 仿真工作台（外壳）：顶栏 | 模型树 | 属性面板 | 结果区，最下面一整行底部抽屉（A 扫 / 剖线 / 原始 FMC / 消息 / 日志）。模型树、属性面板都能手动收起。双击 UndtSim.exe（Program.cs）先到同一窗口里的两步启动页（StartView：首页新建 / 打开 / 最近工程，第 2 步选工件），选好以后进工作台。
 // 按区域拆在几个文件里，是同一个类：几块共用一套参数、帧序号和结果，拆成几个类只会多出互相传话的接口。
 //   WeldForm.cs          外壳：布局、顶栏（文件 ▾、实时 / 手动、▶ 计算、后端）、窄屏、键盘、工程文件、帧序号闭环
 //   WeldForm.Tree.cs     模型树的行（摘要、状态点）、缺陷新增 / 复制 / 启用关闭 / 删除；消息抽屉（参数诊断，点一条跳到节点）
@@ -30,9 +30,9 @@ namespace UndtSim
         internal readonly AScanView ascan;                   // 抽屉里那个 A 扫
         internal readonly Segmented calcSeg = new Segmented("实时", "手动");
         internal readonly RButton calcButton = new RButton { Text = "计算", Icon = Icons.Play, FillColor = Theme.Fill, TextColor = Theme.Text, AutoSize = true };
-        internal ContextMenuStrip fileMenu;
-        internal RButton fileButton;
-        internal Label nameLabel, backendLabel;
+        internal ContextMenuStrip fileMenu, backendMenu;
+        internal RButton fileButton, backendButton;          // backendButton：顶栏右上角「GPU ▾ / CPU ▾」
+        internal Label nameLabel;
         readonly ToolTip toolTip = new ToolTip { InitialDelay = 300 };
         string backendTip;
         internal SoftSplit cols, inner;                      // 模型树 | （属性面板 | 结果区）
@@ -44,6 +44,7 @@ namespace UndtSim
         bool started, previewed, shownPreview, laidOut;      // previewed：拖动中发过纯单波型预览帧，松手要按用户设置补一帧；shownPreview：正在显示的是预览帧
         double lastMs;                                       // 上一帧（完整帧）的耗时：超过 50 ms 时拖动中用纯单波型预览
         string engineError, loggedBackend, computeError;     // undt.dll 不能用的原因；已写进日志的后端；当前帧内核报的错
+        internal string refError;                            // 当前帧的参考孔没算成（固定增益退回按本帧归一、电子噪声没加）：状态条橙字、消息里写原因
         internal string launchError;                         // 命令行给的工程打不开的原因（照常开模板，显示出来后写进状态条、消息、日志）
         internal string fsText;                              // 实际采样率「采样率 25 MHz（自动）」：探头页 ⓘ 和消息里的说明
         internal Problem problem;                            // 当前参数的问题（null = 没问题）：属性面板底部红字、模型树 ⚠、不发内核
@@ -102,8 +103,7 @@ namespace UndtSim
             drawer.Messages.Picked += m => { if (m.Stage >= 0) tree.Select(m.Stage, m.Flaw); };
             startView.Picked += (kind, arg) => BeginInvoke((Action)(() =>   // 下一轮消息再换：不在启动页自己的鼠标事件里把它藏起来
             {
-                if (kind == StartView.NewKind) NewProject(arg);
-                else if (kind == StartView.ExampleKind) NewProject(arg, true);
+                if (kind == StartView.PieceKind) NewProject(arg, startView.Examples.On);
                 else if (kind == StartView.OpenKind) OpenProject();
                 else OpenPath(arg);
             }));
@@ -125,7 +125,7 @@ namespace UndtSim
             UpdateState();
         }
 
-        /// <summary>双击 UndtSim.exe（窗口最大化，还原是 1440×860 居中）：先到启动页（新建空白 / 打开 / 最近 / 示例，还不发内核）；
+        /// <summary>双击 UndtSim.exe（窗口最大化，还原是 1440×860 居中）：先到启动页首页（新建工程 / 打开 / 最近工程，还不发内核）；
         /// 命令行给了工程文件（.undt / 旧 .utweld）直接打开进工作台，打不开就停在启动页、底下写原因。</summary>
         internal static WeldForm Launch(string path)
         {
@@ -139,11 +139,12 @@ namespace UndtSim
             return f;
         }
 
-        /// <summary>到启动页（启动、「文件 ▾ → 返回启动页」）：藏起工作台，最近工程重读一遍；note：底下一行提示（warn = 橙字）。</summary>
-        internal void ShowStart(string note = null, bool warn = false)
+        /// <summary>到启动页（启动、「文件 ▾ → 返回启动页」到首页；「文件 ▾ → 新建工程…」choose = true 到第 2 步选工件）：藏起工作台，最近工程重读一遍；
+        /// note：首页底下一行提示（warn = 橙字）。</summary>
+        internal void ShowStart(string note = null, bool warn = false, bool choose = false)
         {
             onStart = true;
-            startView.Set(RecentFiles(), note, warn);
+            startView.Set(RecentFiles(), note, warn, choose);
             Ios.Relayout(this, () => { topBar.Visible = cols.Visible = drawer.Visible = false; startView.Visible = true; });
             Text = "UNDT Sim";
             startView.Focus();
@@ -206,36 +207,25 @@ namespace UndtSim
             calcButton.Click += (s, e) => ComputeNow();
             toolTip.SetToolTip(calcButton, "按当前参数算一帧（F5）");
             toolTip.SetToolTip(calcSeg, "实时：改参数立刻算；手动：改参数只标过期，F5 才算");
-            backendLabel = new Label { AutoSize = true, Font = Theme.Small, ForeColor = Theme.Muted, Anchor = AnchorStyles.Right, Margin = Padding.Empty, Text = "引擎" };
+            backendButton = new RButton { Text = "自动 ▾", Font = Theme.Small, FillColor = Theme.Back, TextColor = Theme.Muted, AutoSize = true, Anchor = AnchorStyles.Right, Margin = Padding.Empty };
+            backendMenu = BackendMenu();
+            backendButton.Click += (s, e) => { SyncBackendMenu(); backendMenu.Show(backendButton, new Point(backendButton.Width, backendButton.Height + Theme.Px(2)), ToolStripDropDownDirection.BelowLeft); };
+            Disposed += (s, e) => backendMenu.Dispose();
             t.Controls.Add(brand, 0, 0);
             t.Controls.Add(fileButton, 1, 0);
             t.Controls.Add(nameLabel, 2, 0);
             t.Controls.Add(calcSeg, 3, 0);
             t.Controls.Add(calcButton, 4, 0);
-            t.Controls.Add(backendLabel, 6, 0);
+            t.Controls.Add(backendButton, 6, 0);
             bar.Controls.Add(t);
             return bar;
         }
 
-        // 文件 ▾：新建 ▸ 三种工件（空白，没有缺陷）、示例工程 ▸、打开、保存、另存为、导出截图、恢复默认、返回启动页
+        // 文件 ▾：新建工程…（启动页第 2 步选工件，那里的开关决定带不带示例缺陷）、打开、保存、另存为、导出截图、恢复默认、返回启动页
         ContextMenuStrip FileMenu()
         {
             var m = Ios.Menu();
-            var create = Ios.Menu();
-            for (int i = 0; i < WeldSetup.PieceKeys.Length; i++)
-            {
-                string key = WeldSetup.PieceKeys[i];
-                create.Items.Add(new ToolStripMenuItem(WeldSetup.PieceNames[i], null, (s, e) => NewProject(key)));
-            }
-            var examples = Ios.Menu();
-            for (int i = 0; i < StartView.ExampleNames.Length; i++)
-            {
-                string key = StartView.ExamplePieces[i];
-                examples.Items.Add(new ToolStripMenuItem(StartView.ExampleNames[i], null, (s, e) => NewProject(key, true)));
-            }
-            Disposed += (s, e) => { create.Dispose(); examples.Dispose(); };
-            m.Items.Add(new ToolStripMenuItem("新建") { DropDown = create });
-            m.Items.Add(new ToolStripMenuItem("示例工程") { DropDown = examples });
+            m.Items.Add(new ToolStripMenuItem("新建工程…", null, (s, e) => { if (ConfirmSave()) ShowStart(choose: true); }));
             m.Items.Add(new ToolStripMenuItem("打开…", null, (s, e) => OpenProject()) { ShortcutKeyDisplayString = "Ctrl+O" });
             m.Items.Add(new ToolStripSeparator());
             m.Items.Add(new ToolStripMenuItem("保存", null, (s, e) => SaveProject(false)) { ShortcutKeyDisplayString = "Ctrl+S" });
@@ -248,18 +238,39 @@ namespace UndtSim
             return m;
         }
 
-        /// <summary>文件菜单里的一项（测试点它）：「新建」下面的按工件名找。</summary>
-        internal ToolStripMenuItem FileItem(string text)
+        // 后端 ▾：自动（优先 GPU）/ 仅 CPU 多线程，分隔线下一行灰字是实际设备（没有 N 卡时自动也是 CPU，灰字里写原因）
+        ContextMenuStrip BackendMenu()
         {
-            foreach (ToolStripItem it in fileMenu.Items)
-            {
-                var mi = it as ToolStripMenuItem;
-                if (mi == null) continue;
-                if (mi.Text == text) return mi;
-                foreach (ToolStripItem sub in mi.DropDownItems) if (sub.Text == text) return (ToolStripMenuItem)sub;
-            }
-            return null;
+            var m = Ios.Menu();
+            m.ShowCheckMargin = true;
+            m.Items.Add(new ToolStripMenuItem("自动（优先 GPU）", null, (s, e) => SetBackend("auto")));
+            m.Items.Add(new ToolStripMenuItem("仅 CPU 多线程", null, (s, e) => SetBackend("cpu")));
+            m.Items.Add(new ToolStripSeparator());
+            m.Items.Add(new ToolStripMenuItem("") { Enabled = false });
+            return m;
         }
+
+        /// <summary>后端菜单打开前：勾当前选择，灰字换成实际设备。</summary>
+        internal void SyncBackendMenu()
+        {
+            bool cpu = UndtEngine.CpuOnly;
+            ((ToolStripMenuItem)backendMenu.Items[0]).Checked = !cpu;
+            ((ToolStripMenuItem)backendMenu.Items[1]).Checked = cpu;
+            backendMenu.Items[3].Text = engineError ?? engine.Backend ?? "还没算过（下一帧按所选后端建）";
+        }
+
+        /// <summary>换计算后端：内核那边取消正在算的帧、丢掉两个 ctx（下一帧按新后端重建）；参考孔缓存一起清掉（新后端重算），记日志；实时就重算，手动标过期。选的就是当前的不动。</summary>
+        internal void SetBackend(string mode)
+        {
+            if ((mode == "cpu") == UndtEngine.CpuOnly) return;
+            engine.SetBackend(mode);
+            refs.Clear();
+            AppendLog("计算后端：" + (mode == "cpu" ? "仅 CPU 多线程" : "自动（优先 GPU）"));
+            Recompute();
+        }
+
+        /// <summary>文件菜单里的一项（测试点它）；没有返回 null。</summary>
+        internal ToolStripMenuItem FileItem(string text) { return fileMenu.Items.OfType<ToolStripMenuItem>().FirstOrDefault(mi => mi.Text == text); }
 
         // 窄屏：窗口宽 < 1280 或高 < 800（1366×768 这类笔记本屏：宽度够放三栏，高度放不下 160 px 的抽屉和 26 px 行距）
         bool IsNarrow { get { return Width < Theme.Px(1280) || Height < Theme.Px(800); } }
@@ -384,6 +395,7 @@ namespace UndtSim
             }
             stale = true;
             view.Invalidate();
+            ShowInfo();   // 过期的帧不留峰值、光标处的测量值
             UpdateState();
         }
 
@@ -393,6 +405,7 @@ namespace UndtSim
         /// <summary>F5 / ▶ 计算：按现在的参数算一帧（手动模式下唯一的入口；实时模式下就是重算一遍）。</summary>
         internal void ComputeNow()
         {
+            CommitActive();
             if (!started || engineError != null || problem != null) return;
             MarkStale();
             Request();
@@ -451,6 +464,7 @@ namespace UndtSim
                 return;
             }
             computeError = null;
+            refError = rr != null && !rr.Ok ? rr.Error : null;   // rr == null：声场不要参考孔，或用的是缓存里算成功的
             SyncViewMenu();
             string be = engine.Backend;
             if (be != null && be != loggedBackend) { loggedBackend = be; AppendLog("焊缝仿真内核：" + be); }   // 首帧写一次；GPU 出错改用 CPU 时再写
@@ -500,7 +514,7 @@ namespace UndtSim
         /// 内核不能用、参数不合理、内核出错红字。</summary>
         void UpdateState()
         {
-            if (backendLabel == null) return;
+            if (backendButton == null) return;
             string be = engine.Backend, mode = manual ? "手动" : "实时", kind = be == null ? null : be.StartsWith("CUDA") ? "GPU" : "CPU";
             Color m = Theme.Muted;
             UndtResult r = result;
@@ -510,7 +524,7 @@ namespace UndtSim
             else if (computeError != null && r == null) stateBar.SetState(mode, m, "仿真内核出错（详见日志）", Theme.Red);
             else if (stale && (engine.Busy || !manual)) stateBar.SetState(mode, m, kind ?? "…", m, "计算中…", m);
             else if (stale) stateBar.SetState(mode, m, "已过期（按 F5 计算）", Theme.Orange);
-            else if (r != null) stateBar.SetState(mode, m, kind ?? "…", m, Theme.Num(r.RoundMs, "0") + " ms", m, shownPreview ? "预览（仅主波）" : "最新", shownPreview ? Theme.Orange : Theme.Green);
+            else if (r != null) stateBar.SetState(mode, m, kind ?? "…", m, Theme.Num(r.RoundMs, "0") + " ms", m, shownPreview ? "预览（仅主波）" : refError != null ? "参考孔标定失败" : "最新", shownPreview || refError != null ? Theme.Orange : Theme.Green);
             stateBar.SetNote(notice.Length > 0 ? notice : mixed ? MixedHint : "", notice.Length > 0 ? noticeColor : Theme.Orange);
             bool can = started && engineError == null && problem == null, primary = can && stale && !engine.Busy;
             calcButton.Enabled = can;
@@ -520,10 +534,11 @@ namespace UndtSim
                 calcButton.TextColor = primary ? Color.White : Theme.Text;
                 calcButton.Invalidate();
             }
-            backendLabel.Text = engineError != null ? "无引擎" : kind ?? "引擎";
-            backendLabel.ForeColor = engineError != null ? Theme.Red : Theme.Muted;
+            string bt = (engineError != null ? "无引擎" : kind ?? (UndtEngine.CpuOnly ? "CPU" : "自动")) + " ▾";   // 还没算过 / 刚换后端（手动模式等 F5）：先按所选的写
+            Color bc = engineError != null ? Theme.Red : Theme.Muted;
+            if (backendButton.Text != bt || backendButton.TextColor != bc) { backendButton.Text = bt; backendButton.TextColor = bc; backendButton.Invalidate(); }
             string tip = engineError ?? be ?? "还没算过（有 NVIDIA 显卡时自动用 GPU）";
-            if (tip != backendTip) { backendTip = tip; toolTip.SetToolTip(backendLabel, tip); }
+            if (tip != backendTip) { backendTip = tip; toolTip.SetToolTip(backendButton, tip); }
         }
 
         /// <summary>状态条上的一条提示；level ≥ 提示时也进消息抽屉。</summary>
@@ -546,6 +561,9 @@ namespace UndtSim
             while (c is ContainerControl cc && cc.ActiveControl != null) c = cc.ActiveControl;
             return c;
         }
+
+        /// <summary>焦点还在数值框里、打了字没回车：先提交（F5 / ▶ 计算、保存、关窗 / 换工程之前），不然这个值没进参数、也不算「改过」。</summary>
+        void CommitActive() { var nb = FocusedLeaf() as NumBox; if (nb != null) nb.Commit(); }
 
         /// <summary>←/→ 沿焊缝挪 2 mm（换截面），↑/↓ 前后挪 1 mm；几何马上跟着变，停下 0.25 s 再重算。输入框里的方向键照常移光标，模型树里 ↑/↓ 换节点、下拉里换选项。
         /// F5 计算；Ctrl+S 保存、Ctrl+Shift+S 另存为、Ctrl+O 打开。</summary>
@@ -610,7 +628,7 @@ namespace UndtSim
             scene.Home();
         }
 
-        /// <summary>新建（文件 ▾ → 新建、启动页的卡片）：空白工程 —— 工件、探头默认，没有缺陷；example：带演示缺陷的示例工程。先问未保存的修改。</summary>
+        /// <summary>新建（启动页第 2 步的工件卡片）：空白工程 —— 工件、探头默认，没有缺陷；example（「包含示例缺陷」开着）：带演示缺陷的示例工程。先问未保存的修改。</summary>
         internal void NewProject(string piece, bool example = false)
         {
             if (!ConfirmSave()) return;
@@ -676,6 +694,7 @@ namespace UndtSim
         /// <summary>保存：有 .undt 文件名就直接写，否则（新建、旧 .utweld、另存为）问文件名。真存下了返回 true；取消存、写不进去返回 false（要丢工程的地方据此停下）。</summary>
         internal bool SaveProject(bool saveAs)
         {
+            CommitActive();
             string path = file;
             if (saveAs || path == null || !path.EndsWith(WeldSetup.Ext, StringComparison.OrdinalIgnoreCase))
                 using (var d = new SaveFileDialog { Filter = "UNDT 工程 (*" + WeldSetup.Ext + ")|*" + WeldSetup.Ext, FileName = ProjectName() + WeldSetup.Ext, Title = "保存工程" })
@@ -693,8 +712,10 @@ namespace UndtSim
         /// 保存（真存下了才继续：取消存、写不进去都留在原工程）、不保存 → true；取消 → false。在启动页、没改过直接 true。</summary>
         internal bool ConfirmSave()
         {
-            if (onStart || !modified) return true;
-            string q = "当前工程「" + ProjectName() + "」有未保存的修改，是否保存？";
+            if (onStart) return true;
+            CommitActive();
+            if (!modified) return true;
+            string q ="当前工程「" + ProjectName() + "」有未保存的修改，是否保存？";
             DialogResult a = SavePrompt != null ? SavePrompt(q) : AskSave(q);
             if (a == DialogResult.Yes) return SaveProject(false);
             return a == DialogResult.No;

@@ -1,8 +1,8 @@
-// 界面冒烟测试：双击先到窗口里的启动页（WeldForm.Launch：没带文件 / 打不开 → 启动页，命令行打开工程 → 工作台）→ 新建空白 / 示例 → 工作台实调 bin\undt.dll；
-// 色标拖柄、发收 / 动态范围框滚轮、最近工程、未保存提示（保存 / 不保存 / 取消）；
+// 界面冒烟测试：双击先到窗口里的两步启动页（WeldForm.Launch：没带文件 / 打不开 → 启动页首页，命令行打开工程 → 工作台）→ 新建工程（选工件、示例缺陷开关）→ 工作台实调 bin\undt.dll；
+// 色标拖柄、发收 / 动态范围框滚轮、最近工程、未保存提示（保存 / 不保存 / 取消）、多边形空腔（顶点一行字、截面 / 三维闭合轮廓、实算）、顶栏 GPU ▾ / CPU ▾ 换后端；
 // 没有 dll 就只用假结果核对帧序号状态机。覆盖：模型树（节点、摘要、状态点 ✓ ● ⚠ ○、右键 / ＋ / Delete 增删缺陷、洋红高亮）、下拉、实时 / 手动（F5、500 ms 自动转手动）、
 // 小图墙、底部抽屉（A 扫只在 S 扫 / 剖线和图像逐点一致 / 原始 FMC 换阵元对、互易 / 消息跳节点 / 日志、收起展开）、TFM 不画 S 扫声线、
-// 侧栏手动收起（模型树图标条、属性面板，点节点展开）、最小化和缩到极小不崩、文件 ▾ 新建三种工件、局部成像范围（探头在范围外照样看得见、拖得动）、窄屏 1366×768、旧 .utweld。
+// 侧栏手动收起（模型树图标条、属性面板，点节点展开）、最小化和缩到极小不崩、文件 ▾ 新建工程…三种工件、局部成像范围（探头在范围外照样看得见、拖得动）、窄屏 1366×768、旧 .utweld。
 // 截图只截程序自己的窗口（窗口放在屏幕外），在 bin\ui_weld_*.png：1440×860 常规屏、1366×768 窄屏、21 视图小图墙、圆柱锻件、抽屉收起 / 展开等。
 //   build.bat test UiSmokeTest Sim UI Controls
 using System;
@@ -84,20 +84,23 @@ class UiSmokeTest
                 {
                     wf.tree.Select(Probe, -1);
                     await Task.Delay(400);
-                    Check(wf.view.EmptyText == undt && wf.stateBar.State.Contains(undt) && wf.backendLabel.Text == "无引擎" && wf.drawer.Messages.Items.Any(m => m.Text.Contains(undt))
+                    Check(wf.view.EmptyText == undt && wf.stateBar.State.Contains(undt) && wf.backendButton.Text == "无引擎 ▾" && wf.drawer.Messages.Items.Any(m => m.Text.Contains(undt))
                         && wf.drawer.Messages.Items.Any(m => m.Text.Contains("第二临界角")), "没有 dll：状态条、消息写原因，只看几何：" + wf.stateBar.State);
                     Shot(wf, Path.Combine(bin, "ui_weld_nodll.png"));
                 }
                 await WeldTree(wf, bin, undt == null);
+                await WeldPolygon(wf, bin, undt == null);
+                await WeldBackend(wf, bin, undt == null);
                 await WeldManual(wf, bin, undt == null);
                 await WeldFrames(wf);
                 await WeldGridFake(wf, bin);
-                if (undt == null) await WeldGridLive(wf, bin);
+                if (undt == null) { await WeldGridLive(wf, bin); await WeldFixes(wf, bin); }
                 await WeldDrawer(wf, bin, undt == null);
                 await WeldFold(wf, bin, undt == null);
                 await WeldMinimize(wf);
                 await WeldPieces(wf, bin, undt == null);
                 await WeldNarrow(wf, bin);
+                WeldCommit(wf);
                 await WeldProject(wf, legacy);
             }
             catch (Exception ex) { Console.WriteLine("FAILED: " + ex.Message + "\n" + ex.StackTrace); fails++; }
@@ -128,25 +131,62 @@ class UiSmokeTest
         finally { File.Delete(bad); }
     }
 
-    // 无参启动：窗口里先是启动页（不发内核）—— 新建空白三张卡片、打开工程…、最近工程（命令行打开过的旧 .utweld）、两个示例；最近工程里的文件不在了：温和提示、从列表去掉。
-    // 新建空白对接焊缝 → 工作台，0 个缺陷、照常出图、右边有色标；再从「文件 ▾ → 示例工程」载入 4 个缺陷的焊缝（后面的测试都在它上面）。截图 ui_weld_start / blank.png
+    // 无参启动：窗口里先是启动页首页（不发内核）—— 大标题、「+ 新建工程」「打开工程…」并排、下面同宽的最近工程卡片（命令行打开过的旧 .utweld 等），没有示例区、没有工件卡片；
+    // 最近工程空着：卡片里一行灰字；文件不在了：温和提示、从列表去掉。+ 新建工程 → 第 2 步（三张等高卡片 + 「包含示例缺陷」开关，默认关），← 返回回首页；1366×768 两步都不挤。
+    // 开关关着点对接焊缝 → 工作台，0 个缺陷、照常出图、右边有色标；再「文件 ▾ → 新建工程…」开关打开点对接焊缝：4 个缺陷的示例（后面的测试都在它上面）。
+    // 截图 ui_weld_start（首页，有最近工程）/ start_empty（最近工程空着）/ start_new（第 2 步）/ start_small（1366×768，开关开着）/ blank.png
     static async Task<int> WeldStart(WeldForm f, string bin, string legacy, bool live)
     {
         await Task.Delay(300);
         StartView sv = f.startView;
-        Check(f.onStart && sv.Visible && !f.cols.Visible && !f.drawer.Visible && f.Text == "UNDT Sim" && f.frames == 0 && !f.engine.Busy && f.engine.Computed == 0, "无参启动：停在启动页，不发内核");
-        Check(sv.Items.Count(i => i.Kind == StartView.NewKind) == 3 && sv.Items.Count(i => i.Kind == StartView.ExampleKind) == 2 && sv.Items.Count(i => i.Kind == StartView.OpenKind) == 1
-            && sv.Items.Any(i => i.Kind == StartView.RecentKind && string.Equals(i.Arg, Path.GetFullPath(legacy), StringComparison.OrdinalIgnoreCase)), "启动页：新建三张卡片、打开工程…、最近工程（命令行打开过的旧 .utweld）、两个示例");
-        Check(sv.Overlap() == null, "启动页排版：" + sv.Overlap());
+        Check(f.onStart && sv.Visible && !sv.Choosing && !f.cols.Visible && !f.drawer.Visible && f.Text == "UNDT Sim" && f.frames == 0 && !f.engine.Busy && f.engine.Computed == 0, "无参启动：停在启动页首页，不发内核");
+        Check(Kinds(sv) == "new open recent" && sv.Items.Any(i => i.Kind == StartView.RecentKind && string.Equals(i.Arg, Path.GetFullPath(legacy), StringComparison.OrdinalIgnoreCase)),
+            "首页只有新建工程、打开工程…、最近工程（命令行打开过的旧 .utweld），没有示例区和工件卡片：" + Kinds(sv));
+        string demo = Path.Combine(Path.GetTempPath(), "undt_demo_" + Guid.NewGuid().ToString("N"));   // 截图里多两个像样的最近工程
+        Directory.CreateDirectory(demo);
+        string[] demos = { Path.Combine(demo, "焊缝 V 坡口 A 区" + WeldSetup.Ext), Path.Combine(demo, "锻件 Ø150 平底孔" + WeldSetup.Ext) };
+        WeldSetup.New("weld").Save(demos[0]);
+        WeldSetup.New("forging").Save(demos[1]);
+        foreach (string p in demos) WeldForm.Remember(p, true);
+        f.ShowStart();
+        Check(sv.Items.Count(i => i.Kind == StartView.RecentKind) == 3 && sv.LayoutCheck() == null, "首页排版（3 个最近工程；按钮和卡片同宽对齐）：" + sv.LayoutCheck());
         Shot(f, Path.Combine(bin, "ui_weld_start.png"));
+        string keep = WeldForm.RecentPath;
+        WeldForm.RecentPath = keep + ".none";   // 还没有最近工程的样子
+        f.ShowStart();
+        Check(!sv.Items.Any(i => i.Kind == StartView.RecentKind) && sv.LayoutCheck() == null, "最近工程空着：排版照常：" + sv.LayoutCheck());
+        Shot(f, Path.Combine(bin, "ui_weld_start_empty.png"));
+        WeldForm.RecentPath = keep;
+        foreach (string p in demos) WeldForm.Remember(p, false);
+        Directory.Delete(demo, true);
         string gone = Path.Combine(Path.GetTempPath(), "undt_gone_" + Guid.NewGuid().ToString("N") + WeldSetup.Ext);
         WeldForm.Remember(gone, true);
         f.ShowStart();
         sv.ClickForTest(StartView.RecentKind, gone);
         await Task.Delay(200);
         Check(f.onStart && sv.Note.Contains("找不到") && !sv.Items.Any(i => i.Arg == gone) && !WeldForm.RecentFiles().Contains(gone), "最近工程的文件不在了：还在启动页，提示一句、从列表去掉：" + sv.Note);
+
+        sv.ClickForTest(StartView.NewKind);
+        Check(f.onStart && sv.Choosing && Kinds(sv) == "back piece switch" && sv.Note == ""
+            && sv.Items.Where(i => i.Kind == StartView.PieceKind).Select(i => i.Arg).SequenceEqual(new[] { "weld", "plate", "forging" })
+            && sv.Examples.Visible && !sv.Examples.On && f.engine.Computed == 0, "+ 新建工程 → 第 2 步：← 返回、三张工件卡片、「包含示例缺陷」（默认关），还不发内核：" + Kinds(sv));
+        Check(sv.LayoutCheck() == null, "第 2 步排版（三张卡片等高、顶对齐、居中）：" + sv.LayoutCheck());
+        Shot(f, Path.Combine(bin, "ui_weld_start_new.png"));
+        sv.ClickForTest(StartView.SwitchKind);
+        Check(sv.Examples.On, "点「包含示例缺陷」的字也切换开关");
+        Fit(f, 1366, 768);
+        await Task.Delay(200);
+        Check(sv.LayoutCheck() == null, "1366×768 第 2 步排版：" + sv.LayoutCheck());
+        Shot(f, Path.Combine(bin, "ui_weld_start_small.png"));
+        sv.ClickForTest(StartView.BackKind);
+        Check(f.onStart && !sv.Choosing && !sv.Examples.Visible && sv.LayoutCheck() == null, "← 返回：回到首页；1366×768 首页排版：" + sv.LayoutCheck());
+        Fit(f, 1440, 860);
+        await Task.Delay(200);
+        sv.ClickForTest(StartView.NewKind);
+        sv.ClickForTest(StartView.SwitchKind);
+        Check(sv.Choosing && !sv.Examples.On, "开关这次运行里记着，再点一下关掉（空白工程）");
         var sw = Stopwatch.StartNew();
-        sv.ClickForTest(StartView.NewKind, "weld");
+        sv.ClickForTest(StartView.PieceKind, "weld");
         await Task.Delay(300);
         Check(!f.onStart && f.cols.Visible && !sv.Visible && f.setup.Piece == "weld" && f.setup.Flaws.Count == 0 && f.tree.Rows.Count == 5 && f.tree.Rows[2].Text == "缺陷 (0)"
             && f.propText == "属性 · 工件" && f.Text == "UNDT Sim · 未命名 · 对接焊缝" && !f.modified, "新建空白对接焊缝：进工作台，0 个缺陷，选中工件：" + f.Text + " / " + f.propText);
@@ -161,9 +201,23 @@ class UiSmokeTest
         await Task.Delay(400);
         Shot(f, Path.Combine(bin, "ui_weld_blank.png"));
         int fr = f.frames;
-        f.FileItem(StartView.ExampleNames[0]).PerformClick();
-        Check(f.setup.Flaws.Count == 4 && f.tree.Flaw == 0 && f.propText == "属性 · #1 未熔合" && f.stateBar.Note == "示例：对接焊缝", "文件 ▾ → 示例工程：4 个缺陷的对接焊缝，选中 #1：" + f.stateBar.Note);
+        await NewVia(f, "weld", true);
+        Check(f.setup.Flaws.Count == 4 && f.tree.Flaw == 0 && f.propText == "属性 · #1 未熔合" && f.stateBar.Note == "示例：对接焊缝", "新建工程 → 开关打开点对接焊缝：4 个缺陷的示例，选中 #1：" + f.stateBar.Note);
         return fr;
+    }
+
+    /// <summary>启动页当前这一步有哪几种热区（按出现顺序去重）。</summary>
+    static string Kinds(StartView sv) { return string.Join(" ", sv.Items.Select(i => i.Kind).Distinct()); }
+
+    /// <summary>工作台「文件 ▾ → 新建工程…」→ 启动页第 2 步，开关拨到 examples、点 piece 卡片，等回到工作台。</summary>
+    static async Task NewVia(WeldForm f, string piece, bool examples)
+    {
+        f.FileItem("新建工程…").PerformClick();
+        Check(f.onStart && f.startView.Choosing && !f.cols.Visible, "文件 ▾ → 新建工程…：到启动页第 2 步");
+        f.startView.Examples.On = examples;
+        f.startView.ClickForTest(StartView.PieceKind, piece);
+        for (int t = 0; t < 100 && f.onStart; t++) await Task.Delay(20);
+        Check(!f.onStart && f.cols.Visible && f.setup.Piece == piece && (f.setup.Flaws.Count > 0) == examples, "新建 " + piece + (examples ? "（示例缺陷）" : "（空白）") + "：回到工作台");
     }
 
     static System.Collections.Generic.IEnumerable<T> All<T>(Control c) where T : Control
@@ -235,7 +289,7 @@ class UiSmokeTest
         Check(f.fsText != null && f.fsText.StartsWith("采样率 ") && f.fsText.Contains("MHz") && f.drawer.Messages.Items.Any(m => m.Text == f.fsText && m.Level == MessageList.Info), "实际采样率进消息（说明）：" + f.fsText);
         Check(f.refs.Count == 1 && f.stateBar.Readout.StartsWith("峰值 +"), "固定增益：峰值相对 Φ2 参考孔（未熔合比它强）：" + f.stateBar.Readout);
         Check((f.stateBar.State.StartsWith("实时 · GPU · ") || f.stateBar.State.StartsWith("实时 · CPU · ")) && f.stateBar.State.EndsWith(" ms · 最新"), "状态条：实时 · 后端 · 耗时 · 最新：" + f.stateBar.State);
-        Check(f.backendLabel.Text == (f.engine.Backend.StartsWith("CUDA") ? "GPU" : "CPU"), "顶栏后端：" + f.backendLabel.Text + "（" + f.engine.Backend + "）");
+        Check(f.backendButton.Text == (f.engine.Backend.StartsWith("CUDA") ? "GPU ▾" : "CPU ▾"), "顶栏后端：" + f.backendButton.Text + "（" + f.engine.Backend + "）");
         Check(r.AscanRf != null && f.drawer.Title == "A 扫 60°" && f.drawer.ReadoutText.StartsWith("深度 ") && f.drawer.ReadoutText.Contains(" µs") && f.drawer.ReadoutText.Contains("幅值 "),
             "抽屉里是 60° 的 A 扫，读数深度 · 时刻 · 幅值：" + f.drawer.Title + " · " + f.drawer.ReadoutText);
         Check(!double.IsNaN(f.view.CursorX) && Math.Abs(f.view.CursorX - r.PeakX * 1e3) < 1e-6, "十字光标先放在峰值上");
@@ -584,6 +638,151 @@ class UiSmokeTest
         f.tree.Select(Flaws, 0);
     }
 
+    /// <summary>当前帧图像在 x0 ~ x1、z0 ~ z1（mm，展开坐标）里的最大值（NaN 不算；没有像素为 0）。</summary>
+    static double WindowMax(UndtResult r, double x0, double x1, double z0, double z1)
+    {
+        double m = 0;
+        for (int i = 0; i < r.NX * r.NZ; i++)
+        {
+            double x = (r.X0 + i % r.NX * r.DX) * 1e3, z = (r.Z0 + i / r.NX * r.DZ) * 1e3, v = r.Image[i];
+            if (x >= x0 && x <= x1 && z >= z0 && z <= z1 && v > m) m = v;
+        }
+        return m;
+    }
+
+    /// <summary>截面图上 (x, z)（mm）周围 ±3 px 有没有洋红（正在改的缺陷）。</summary>
+    static bool MagentaAt(Bitmap b, WeldForm f, double x, double z)
+    {
+        PointF c = f.view.S(x, z);
+        for (int dy = -3; dy <= 3; dy++)
+            for (int dx = -3; dx <= 3; dx++)
+            {
+                int px = (int)c.X + dx, py = (int)c.Y + dy;
+                if (px < 0 || py < 0 || px >= b.Width || py >= b.Height) continue;
+                Color k = b.GetPixel(px, py);
+                if (k.R > 200 && k.G < 90 && k.B > 150) return true;
+            }
+        return false;
+    }
+
+    // 多边形空腔：模型树 ＋ 新增（默认五边形、选中、洋红）→ 属性页「顶点」一行字回车生效：两个顶点、出了底面 → ⚠ 红字不发内核；L 形（凹、末点照抄首点）→ 没问题
+    // → 实算：截面内、图上空腔那块比关掉它时强；截面图上洋红闭合轮廓（镜像区虚线也是）、三维里沿 y 拉伸的 L 形棱柱（凹多边形端盖耳切成 4 个三角形）
+    // → 截图 ui_weld_polygon.png → Delete 删掉，回到 4 条
+    static async Task WeldPolygon(WeldForm f, string bin, bool live)
+    {
+        await Idle(f);
+        ModelTree t = f.tree;
+        string mode = f.result != null ? f.result.Mode : "sscan";
+        Item(t.AddMenu(), "多边形空腔").PerformClick();
+        await Task.Delay(150);
+        int k = f.setup.Flaws.Count - 1;
+        WeldFlaw p = f.setup.Flaws[k];
+        Check(k == 4 && p.Type == "polygon" && p.Id == "#5 多边形空腔" && t.Flaw == k && f.view.HotFlaw == k && Shows(f, "顶点") && !Shows(f, "位置") && f.problem == null && t.Rows[2].Text == "缺陷 (5)",
+            "＋ 新增多边形空腔：#5，选中、洋红，属性页是「顶点」（默认五边形）：" + p.Vertices);
+        TextBox tb = All<TextBox>(f.page).First(x => !(x is NumBox) && x.Text == p.Vertices);
+        Action<string> type = v => { tb.Text = v; SendMessage(tb.Handle, 0x0100, (IntPtr)Keys.Enter, IntPtr.Zero); };   // WM_KEYDOWN 回车：和用户一样回车生效
+        type("9,11; 13,11");
+        Check(p.Vertices == "9,11; 13,11" && t.StateOf(Flaws, k) == ModelTree.Error && f.propNote.Text.Contains("至少三个顶点") && f.propNote.ForeColor == Theme.Red && !f.calcButton.Enabled,
+            "两个顶点：#5 ⚠、底部红字、▶ 计算灰掉：" + f.propNote.Text);
+        type("9,11; 13,11; 11,21");
+        Check(t.StateOf(Flaws, k) == ModelTree.Error && f.propNote.Text.Contains("伸出工件了"), "顶点出了底面：⚠、红字：" + f.propNote.Text);
+        int fr = f.frames;
+        type("9,11; 13,11; 13,12.5; 10.5,12.5; 10.5,15; 9,15; 9,11");
+        Check(f.problem == null && f.propNote.Text == "" && t.StateOf(Flaws, k) != ModelTree.Error && p.Outline(f.setup.T, f.setup.Y).Length == 6, "L 形（末点照抄首点）：没问题，6 个顶点");
+        if (live)
+        {
+            UndtResult r = await WeldFrame(f, mode, fr);
+            if (r == null) return;
+            double on = WindowMax(r, 7.5, 14.5, 9.5, 16.5);
+            Check(r.FlawsInSection.Contains(p.Id) && f.view.InSectionAt(k), "多边形空腔在截面里（内核判的）：" + string.Join(",", r.FlawsInSection));
+            fr = f.frames;
+            f.flawSwitch.Flip();
+            r = await WeldFrame(f, mode, fr);
+            double off = r == null ? double.NaN : WindowMax(r, 7.5, 14.5, 9.5, 16.5);
+            Console.WriteLine("多边形空腔 " + mode + "：空腔那块开着比关掉强 " + (20 * Math.Log10(on / off)).ToString("F1") + " dB");
+            Check(on > 2 * off, "多边形空腔出图：开着比关掉强 6 dB 以上：" + on + " / " + off);
+            fr = f.frames;
+            f.flawSwitch.Flip();
+            await WeldFrame(f, mode, fr);
+        }
+        await Task.Delay(300);
+        using (var b = new Bitmap(f.view.Width, f.view.Height))
+        {
+            f.view.DrawToBitmap(b, new Rectangle(Point.Empty, f.view.Size));
+            double T = f.setup.T;
+            Check(MagentaAt(b, f, 11, 11) && MagentaAt(b, f, 13, 11.75) && MagentaAt(b, f, 9, 13), "截面图：多边形洋红闭合轮廓（上边、右边、左边）");
+            Check(Enumerable.Range(0, 19).Any(i => MagentaAt(b, f, 9.2 + 0.2 * i, 2 * T - 11)), "截面图：镜像区（二次波）洋红虚线轮廓");
+        }
+        var grp = f.scene.Content(Scene3D.Defect) as System.Windows.Media.Media3D.Model3DGroup;
+        System.Windows.Media.Media3D.MeshGeometry3D prism = grp == null ? null : grp.Children.OfType<System.Windows.Media.Media3D.GeometryModel3D>()
+            .Select(m => m.Geometry as System.Windows.Media.Media3D.MeshGeometry3D)
+            .FirstOrDefault(m => m != null && Math.Abs(m.Bounds.X - 9) < 1e-6 && Math.Abs(m.Bounds.SizeX - 4) < 1e-6 && Math.Abs(m.Bounds.Y + 15) < 1e-6 && Math.Abs(m.Bounds.SizeY - 4) < 1e-6
+                && Math.Abs(m.Bounds.Z - p.YFrom) < 1e-6 && Math.Abs(m.Bounds.SizeZ - (p.YTo - p.YFrom)) < 1e-6);
+        Check(prism != null && prism.TriangleIndices.Count == 3 * (6 * 2 + 2 * 4), "三维：L 形沿 y 拉成棱柱（6 个侧面 + 两头凹多边形端盖各 4 个三角形）：" + (prism == null ? "没找到" : prism.TriangleIndices.Count / 3 + " 个三角形"));
+        Tidy(f, "多边形空腔");
+        Shot(f, Path.Combine(bin, "ui_weld_polygon.png"));
+        t.Focus();
+        t.KeyForTest(Keys.Delete);
+        Check(f.setup.Flaws.Count == 4 && f.setup.Flaws.All(x => x.Type != "polygon"), "Delete 删掉多边形空腔，回到 4 条");
+        f.tree.Select(Flaws, 0);
+        if (live) await WeldFrame(f, mode, f.frames);
+    }
+
+    /// <summary>弹出菜单是单独的窗口，SaveWindow 截不到：截完窗口，再把菜单画在它挂着的按钮下面（右对齐，和 BelowLeft 弹出的位置一样）。</summary>
+    static void ShotMenu(Form f, ToolStripDropDown m, Control under, string path)
+    {
+        Shot(f, path);
+        Point at = under.PointToScreen(Point.Empty);
+        using (var shot = new Bitmap(path))
+        using (var copy = new Bitmap(shot))
+        using (var mb = new Bitmap(m.Width, m.Height))
+        {
+            m.DrawToBitmap(mb, new Rectangle(Point.Empty, m.Size));
+            using (Graphics g = Graphics.FromImage(copy)) g.DrawImage(mb, at.X - f.Left + under.Width - m.Width, at.Y - f.Top + under.Height + Theme.Px(2));
+            shot.Dispose();
+            copy.Save(path, System.Drawing.Imaging.ImageFormat.Png);
+        }
+    }
+
+    // 顶栏右上角后端 ▾：菜单「自动（优先 GPU）/ 仅 CPU 多线程」+ 灰字实际设备。实时下换成仅 CPU：丢掉 ctx 和参考孔缓存、马上按 CPU 重算（参考孔也重算）、日志记一条；
+    // 手动下换回自动只标过期、不发内核，F5 才按自动（有 N 卡就是 GPU）算。截图 ui_weld_backend_gpu.png（菜单打开）/ ui_weld_backend_cpu.png
+    static async Task WeldBackend(WeldForm f, string bin, bool live)
+    {
+        await Idle(f);
+        ContextMenuStrip m = f.backendMenu;
+        string first = f.engine.Backend, mode = f.result != null ? f.result.Mode : "sscan";
+        f.backendButton.PerformClick();
+        await Task.Delay(100);
+        Check(m.Visible && ((ToolStripMenuItem)m.Items[0]).Checked && !((ToolStripMenuItem)m.Items[1]).Checked && !m.Items[3].Enabled && m.Items[0].Text == "自动（优先 GPU）" && m.Items[1].Text == "仅 CPU 多线程"
+            && m.Items[3].Text == (live ? first : UndtEngine.Check()), "后端菜单：自动（勾着）/ 仅 CPU 多线程，灰字是实际设备：" + m.Items[3].Text);
+        ShotMenu(f, m, f.backendButton, Path.Combine(bin, "ui_weld_backend_gpu.png"));
+        m.Close();
+        if (!live) return;
+        int fr = f.frames;
+        m.Items[1].PerformClick();
+        UndtResult r = await WeldFrame(f, mode, fr);
+        Check(r != null && UndtEngine.CpuOnly && f.engine.Backend.StartsWith("CPU (") && f.backendButton.Text == "CPU ▾" && f.stateBar.State.StartsWith("实时 · CPU · ") && f.refs.Count == 1
+            && f.drawer.Log.Text.Contains("计算后端：仅 CPU 多线程") && f.drawer.Log.Text.Contains("焊缝仿真内核：CPU ("), "换成仅 CPU：马上按 CPU 重算（参考孔也重算），顶栏 CPU ▾，日志记下：" + f.engine.Backend + " / " + f.stateBar.State);
+        f.backendButton.PerformClick();
+        await Task.Delay(100);
+        Check(((ToolStripMenuItem)m.Items[1]).Checked && !((ToolStripMenuItem)m.Items[0]).Checked && m.Items[3].Text == f.engine.Backend, "菜单勾到仅 CPU，灰字跟着换：" + m.Items[3].Text);
+        m.Close();
+        Tidy(f, "CPU 后端");
+        Shot(f, Path.Combine(bin, "ui_weld_backend_cpu.png"));
+        f.SetManual(true, null);
+        fr = f.frames;
+        int computed = f.engine.Computed;
+        m.Items[0].PerformClick();
+        await Task.Delay(300);
+        Check(!UndtEngine.CpuOnly && f.engine.Backend == null && f.backendButton.Text == "自动 ▾" && f.stale && f.frames == fr && f.engine.Computed == computed && f.stateBar.State.Contains("已过期"),
+            "手动下换回自动：只标过期、不发内核，顶栏先写「自动 ▾」：" + f.backendButton.Text + " / " + f.stateBar.State);
+        f.KeyForTest(Keys.F5);
+        r = await WeldFrame(f, mode, fr);
+        Check(r != null && f.engine.Backend == first && f.backendButton.Text == (first.StartsWith("CUDA") ? "GPU ▾" : "CPU ▾"), "F5：按自动重建，回到 " + first + "：" + f.engine.Backend);
+        f.SetManual(false, null);
+        await Idle(f);
+    }
+
     static UndtResult Fake(WeldForm f, double ms)
     {
         return new UndtResult
@@ -792,6 +991,212 @@ class UiSmokeTest
         await WeldFrame(f, "sscan", fr);
     }
 
+    // 桌面端审查修复（实算）：#1 焦点框没回车按 F5；#10 手动过期清读数；#2 板减薄后板外缺陷拦计算；#4 窄扇扫 + 粗步长参考孔能算、参考孔失败时状态条和消息报警；
+    // #6 零信号不写 ±∞ dB、不误报没选视图；#7 只框 z > T 时三维截面贴图不空；#8 射频色标和光标同一刻度、点色标不改角；#9 A 扫页的幅值取 A 扫；#11 拖色标时小图墙不重画
+    static async Task WeldFixes(WeldForm f, string bin)
+    {
+        await Idle(f);
+        Drawer d = f.drawer;
+        WeldView v = f.view;
+        var inv = System.Globalization.CultureInfo.InvariantCulture;
+        double f0 = f.setup.Freq, T0 = f.setup.T;
+
+        // #1 + #10：手动模式，频率框里打了 3 没回车就按 F5：先提交再算；过期时状态条、抽屉不留上一帧的测量值
+        f.calcSeg.Selected = 1;
+        f.tree.Select(Probe, -1);
+        NumBox fq = Box(f, "中心频率");
+        fq.Text = "3";
+        f.ActiveControl = fq;
+        Check(fq.Typing && f.setup.Freq == f0 && !f.stale, "打了字还没回车：参数没变");
+        int fr = f.frames;
+        f.KeyForTest(Keys.F5);
+        Check(f.setup.Freq == 3 && f.stale && f.stateBar.Readout == "" && d.ReadoutText == "", "#1 焦点框里打了 3 直接按 F5：先提交再算；#10 过期这段峰值、光标读数清空：" + f.stateBar.Readout + " / " + d.ReadoutText);
+        UndtResult r = await WeldFrame(f, "sscan", fr);
+        Check(r != null && f.stateBar.Readout.StartsWith("峰值") && d.ReadoutText.Contains("幅值 "), "F5 算完：读数回来：" + f.stateBar.Readout);
+        f.ActiveControl = null;
+        fq = Box(f, "中心频率");
+        fq.Text = f0.ToString(inv);
+        fq.Commit();
+        Check(f.stale && f.stateBar.State == "手动 · 已过期（按 F5 计算）" && f.stateBar.Readout == "" && d.ReadoutText == "" && !v.Readout.Contains("dB"), "#10 手动改参数过期：不在「已过期」旁留旧的 dB 读数：" + f.stateBar.Readout);
+        fr = f.frames;
+        f.calcSeg.Selected = 0;
+        await WeldFrame(f, "sscan", fr);
+
+        // #2：板厚 19.05 → 10，#1 未熔合（z ≈ 12.6）出了底面：树上 ⚠、消息写原因、不发内核
+        int done = f.engine.Computed;
+        fr = f.frames;
+        f.tree.Select(Piece, -1);
+        NumBox tb = Box(f, "板厚 T");
+        tb.Text = "10";
+        tb.Commit();
+        await Task.Delay(300);
+        Check(f.tree.StateOf(Flaws, 0) == ModelTree.Error && f.stateBar.State.Contains("参数不合理") && d.Messages.Items.Any(m => m.Level == MessageList.Failure && m.Text.StartsWith("#1 未熔合：伸出工件"))
+            && f.engine.Computed == done && f.frames == fr, "#2 板减薄到 10 mm：板外缺陷报错、树上 #1 ⚠、不发内核：" + f.stateBar.State);
+        tb = Box(f, "板厚 T");
+        tb.Text = T0.ToString(inv);
+        tb.Commit();
+        await WeldFrame(f, "sscan", fr);
+
+        // #4：窄扇扫 59.8° ~ 60.2° + 2 mm 网格：参考孔照样算成（原来「网格与成像区域没有交集」后悄悄没了固定增益）；参考孔失败时状态条橙字、消息写原因
+        fr = f.frames;
+        WeldSetup s = f.setup;
+        double[] grid0 = { s.GridX0, s.GridX1, s.GridZ0, s.GridZ1, s.GridStep };
+        s.A0 = 59.8; s.A1 = 60.2; s.AStep = 0.1; s.AutoGrid = false; s.GridStep = 2;
+        s.GridZ0 = 10; s.GridZ1 = 30; s.GridX0 = s.ExitX(60, s.X) + 10 * Math.Tan(Math.PI / 3) - 40; s.GridX1 = s.GridX0 + 80;   // 主网格第 0 行有一个点正好在 60° 声线上：主图一定有像素（这里只考参考孔）
+        f.Changed();
+        r = await WeldFrame(f, "sscan", fr);
+        string key = f.setup.ReferenceKey("sscan");
+        Check(r != null && f.refError == null && f.refs.ContainsKey(key) && f.stateBar.State.EndsWith("最新") && f.stateBar.Readout.StartsWith("峰值 "), "#4 窄扇扫 + 粗步长：参考孔算成、固定增益照常：" + f.stateBar.State);
+        f.setup.Noise = true;
+        f.MarkStale();
+        f.ShowResult(f.seq, r, key, UndtResult.Fail("模拟：参考孔没算成"));
+        Check(f.refError == "模拟：参考孔没算成" && f.stateBar.State.EndsWith("参考孔标定失败") && !f.stateBar.State.EndsWith("最新")
+            && d.Messages.Items.Any(m => m.Level == MessageList.Warning && m.Text.StartsWith("参考孔标定失败：模拟") && m.Text.Contains("电子噪声没加")), "#4 参考孔失败：状态条不写绿字「最新」、消息写原因：" + f.stateBar.State);
+        await Task.Delay(300);
+        Shot(f, Path.Combine(bin, "ui_weld_ref_fail.png"));
+        s.Noise = false;
+        s.A0 = 35; s.A1 = 75; s.AStep = 1; s.AutoGrid = true;
+        s.GridX0 = grid0[0]; s.GridX1 = grid0[1]; s.GridZ0 = grid0[2]; s.GridZ1 = grid0[3]; s.GridStep = grid0[4];
+        fr = f.frames;
+        f.Changed();
+        r = await WeldFrame(f, "sscan", fr);
+        key = s.ReferenceKey("sscan");
+        Check(r != null && f.refError == null && f.stateBar.State.EndsWith("最新"), "参考孔好了：警告撤掉：" + f.stateBar.State);
+
+        // #9：停在 A 扫页时幅值取 A 扫在光标时刻的包络（横移光标深度、时刻不变，幅值也不变）；别的页写「截面幅值」
+        d.Tab = Drawer.AscanTab;
+        v.CursorX = r.PeakX * 1e3; v.CursorZ = r.PeakZ * 1e3;   // 前面假帧的测试把光标留在扇区外了
+        var c = new PointF((float)v.CursorX, (float)v.CursorZ);
+        v.DragForTest(c, new PointF(c.X + 1, c.Y), 2);   // 先让光标落在像素对得上的位置
+        string s1 = d.ReadoutText;
+        c = new PointF((float)v.CursorX, (float)v.CursorZ);
+        v.DragForTest(c, new PointF(c.X + 3, c.Y), 6);
+        string s2 = d.ReadoutText;
+        double u = (f.ascan.CursorTime * 1e-6 - r.AscanT0) / r.AscanDt;
+        int k = (int)u;
+        double env = r.AscanEnv[k] + (r.AscanEnv[k + 1] - r.AscanEnv[k]) * (u - k);
+        string want = "幅值 " + Theme.Num(20 * Math.Log10(env / f.refs[key].PeakValue), "0.0") + " dB";
+        Check(s1 == s2 && s2.EndsWith(want), "#9 A 扫页：幅值就是 A 扫在光标时刻的样点，横移光标不变：" + s1 + " → " + s2 + "（应为 " + want + "）");
+        d.Tab = Drawer.ProfileTab;
+        Check(d.ReadoutText.Contains("截面幅值 ") && d.ReadoutText.Contains(" µs"), "#9 剖线页：写明「截面幅值」：" + d.ReadoutText);
+        d.Tab = Drawer.AscanTab;
+
+        // #8：射频 —— v = 参考孔峰值时色标正满幅 +1、光标读 1.00（原来按 2 × 参考画，差 2 倍）；点射频色标（色带、刻度字）、双击都不改 A 扫角度
+        fr = f.frames;
+        f.dispSeg.Selected = 1;
+        r = await WeldFrame(f, "sscan", fr);
+        double refv = f.refs[key].PeakValue, pv = r.ValueAt(r.PeakX, r.PeakZ);
+        v.CursorX = r.PeakX * 1e3; v.CursorZ = r.PeakZ * 1e3;
+        Check(r.Kind == "rf" && WeldView.Level(refv, true, refv, 0, 40) == 1 && Math.Abs(WeldView.Level(pv, true, refv, 0, 40) - pv / refv) < 1e-12 && v.Readout.EndsWith(" · " + Theme.Num(pv / refv, "0.00")),
+            "#8 射频：色标和光标同一刻度（v = 参考 → +1）：" + v.Readout);
+        Rectangle cb = v.BarBounds;
+        double a0 = f.setup.Angle;
+        int sq = f.seq;
+        foreach (Point p in new[] { new Point(cb.Left + cb.Width / 2, cb.Top + cb.Height / 2), new Point(cb.Right + Theme.Px(8), cb.Top + Theme.Px(12)), new Point(cb.Left + 1, cb.Bottom - 2) })
+            v.MouseForTest(p, p, 1);
+        v.DoubleClickForTest(new Point(cb.Left + cb.Width / 2, cb.Top + cb.Height / 2));
+        Check(f.setup.Angle == a0 && f.seq == sq && f.maxed < 0, "#8 点射频色标、刻度字、双击：不改 A 扫角度、不重算、不放大：" + f.setup.Angle);
+        await Task.Delay(300);
+        Shot(f, Path.Combine(bin, "ui_weld_rf.png"));
+        fr = f.frames;
+        f.dispSeg.Selected = 0;
+        await WeldFrame(f, "sscan", fr);
+
+        // #7：成像范围只框二次波展开区（z 在 T 之下）：三维截面贴图按真实深度 2T − z 折回来，不空
+        fr = f.frames;
+        s.AutoGrid = false; s.GridX0 = -80; s.GridX1 = 50; s.GridStep = 0.25; s.GridZ0 = Math.Round(T0 + 1, 2); s.GridZ1 = Math.Round(2 * T0, 2);
+        f.Changed();
+        r = await WeldFrame(f, "sscan", fr);
+        Check(r != null && r.Z0 * 1e3 > T0 && f.scene.Content(Scene3D.Result) != null, "#7 只看 z > T：三维截面贴图不空");
+        await Task.Delay(300);
+        Shot(f, Path.Combine(bin, "ui_weld_mirror3d.png"));
+        s.AutoGrid = true; s.GridX0 = grid0[0]; s.GridX1 = grid0[1]; s.GridZ0 = grid0[2]; s.GridZ1 = grid0[3]; s.GridStep = grid0[4];
+        fr = f.frames;
+        f.Changed();
+        await WeldFrame(f, "sscan", fr);
+
+        // #6：全零的图（空白工程、视图里没有反射体）：峰值写「无回波」，不写 ±∞ dB、不说「一个视图都没选」；剖线空着；固定、归一都一样
+        int nx = 3, nz = 2;
+        var zero = new UndtResult
+        {
+            Ok = true, Mode = "multiview_tfm", Kind = "envelope", Y = f.setup.Y / 1e3, T = f.setup.T / 1e3, NX = nx, NZ = nz, X0 = -0.01, DX = 0.25e-3, Z0 = 0.25e-3, DZ = 0.25e-3,
+            MaxAbs = 0, PeakX = -0.01, PeakZ = 0.5e-3, PeakValue = 0, Image = new float[nx * nz], Fs = 25e6, RoundMs = 12,
+            ViewIds = Enumerable.Range(0, 21).ToArray(), Views = Enumerable.Range(0, 21).Select(i => new float[nx * nz]).ToArray(),
+        };
+        foreach (int gain in new[] { 0, 1 })
+        {
+            f.gainSeg.Selected = gain;
+            v.CursorX = -10; v.CursorZ = 0.5;
+            f.MarkStale();
+            f.ShowResult(f.seq, zero, null, null);
+            string all = f.stateBar.Readout + " | " + d.ReadoutText + " | " + v.Readout;
+            Check(f.stateBar.Readout == "无回波" && !all.Contains("∞") && !all.Contains("dB") && d.RowProfile.Raw == null && d.ColProfile.Raw == null && d.RowProfile.EmptyText == "无回波",
+                "#6 零信号（" + (gain == 0 ? "固定" : "归一") + "）：读数「无回波」、没有 ±∞ dB、剖线空着：" + all);
+        }
+        f.gainSeg.Selected = 0;
+        fr = f.frames;
+        f.Changed();
+        await WeldFrame(f, "sscan", fr);
+
+        // #11：多视图小图墙，拖色标上柄：拖的每一步只重画主图、三维贴图、剖线（< 10 ms），21 张小图松手才重画一次
+        fr = f.frames;
+        f.modeSeg.Selected = 2;
+        await WeldFrame(f, "multiview_tfm", fr);
+        fr = f.frames;
+        f.layoutSeg.Selected = 1;
+        r = await WeldFrame(f, "multiview_tfm", fr);
+        if (r != null && r.Views != null)
+        {
+            int renders = f.grid.Renders;
+            var stamps = new System.Collections.Generic.List<double>();
+            var sw = Stopwatch.StartNew();
+            Action<double, double> tick = (a, b) => stamps.Add(sw.Elapsed.TotalMilliseconds);
+            v.ColorWindow += tick;
+            v.MouseForTest(v.BarPoint(6), v.BarPoint(18), 8);
+            v.ColorWindow -= tick;
+            double per = stamps.Count > 1 ? (stamps.Last() - stamps.First()) / (stamps.Count - 1) : double.NaN;
+            Console.WriteLine("小图墙开着拖色标上柄：每步 " + per.ToString("F1") + " ms（" + stamps.Count + " 步；21 张小图松手重画一次）");
+            Check(f.topDb == 18 && f.rangeBox.Value == 52 && f.grid.Renders == renders + 1 && per < 10, "#11 拖色标：小图墙只在松手时重画一次（" + (f.grid.Renders - renders) + " 次），每步 " + per.ToString("F1") + " ms");
+            v.DoubleClickForTest(v.BarPoint(-10));
+        }
+        fr = f.frames;
+        f.layoutSeg.Selected = 0;
+        f.modeSeg.Selected = 0;
+        await WeldFrame(f, "sscan", fr);
+        f.tree.Select(Flaws, 0);
+        Check(f.setup.Freq == f0 && f.setup.T == T0 && f.topDb == 6 && f.rangeBox.Value == 40 && d.Tab == Drawer.AscanTab, "审查修复测完：参数、色窗、抽屉都回原样");
+    }
+
+    // #1：焦点还在数值框里、打了字没回车：Ctrl+S 存的是框里的值；关窗先提交、照样问保存（取消就留在工程里）
+    static void WeldCommit(WeldForm f)
+    {
+        string path = Path.Combine(Path.GetTempPath(), "undt_commit_" + Guid.NewGuid().ToString("N") + WeldSetup.Ext);
+        var prompt = f.SavePrompt;
+        try
+        {
+            f.file = path;
+            f.tree.Select(Probe, -1);
+            double f0 = f.setup.Freq, typed = f0 == 3 ? 4 : 3;
+            NumBox fq = Box(f, "中心频率");
+            fq.Text = typed.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            f.ActiveControl = fq;
+            Check(fq.Typing && f.setup.Freq == f0, "打了字还没回车：参数没变");
+            f.KeyForTest(Keys.Control | Keys.S);
+            WeldSetup back;
+            Check(WeldSetup.TryLoad(path, out back) == null && back.Freq == typed && f.setup.Freq == typed && !f.modified, "#1 焦点框里打了字直接 Ctrl+S：存的是框里的值");
+            int asked = 0;
+            f.SavePrompt = q => { asked++; return DialogResult.Cancel; };
+            fq = Box(f, "中心频率");
+            fq.Text = f0.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            f.ActiveControl = fq;
+            Check(!f.modified, "打了字没回车：还不算改过");
+            f.Close();
+            Check(asked == 1 && !f.IsDisposed && f.Visible && f.setup.Freq == f0 && f.modified,"#1 焦点框里打了字直接关窗：先提交、问保存（取消留在工程里）：问了 " + asked + " 次");
+            f.ActiveControl = null;
+        }
+        finally { File.Delete(path); f.SavePrompt = prompt; }
+    }
+
     // 底部抽屉：默认展开 160 px、A 扫页；日志页有后端信息；消息页列出当前的错误 / 提示 / 说明，点错误跳到模型树对应节点；收起只剩一行（A 扫迷你条），再展开回 160 px
     static async Task WeldDrawer(WeldForm f, string bin, bool live)
     {
@@ -903,13 +1308,13 @@ class UiSmokeTest
             "缩到极小再放回 1440×860：没有异常，布局还原：" + f.cols.SplitterDistance + " / " + f.inner.SplitterDistance);
     }
 
-    // 文件 ▾ → 新建空白平板、示例工程（圆柱锻件平底孔、对接焊缝）；平底孔、接触式、楔块外形（下拉）、自定义成像范围（有 dll 时实算，否则只看几何和属性页）。
+    // 文件 ▾ → 新建工程…：空白平板、示例（圆柱锻件平底孔、对接焊缝）；平底孔、接触式、楔块外形（下拉）、自定义成像范围（有 dll 时实算，否则只看几何和属性页）。
     // 截图 ui_weld_plate / forging / contact / contact_grid / wedge / area.png
     static async Task WeldPieces(WeldForm f, string bin, bool live)
     {
         await Idle(f);
         int fr = f.frames;
-        f.FileItem("平板试块").PerformClick();
+        await NewVia(f, "plate", false);
         await Task.Delay(300);
         Check(f.setup.Piece == "plate" && f.file == null && !f.modified && f.Text == "UNDT Sim · 未命名 · 平板试块" && f.setup.Flaws.Count == 0 && f.tree.Rows.Count == 5 && f.tree.Stage == Piece
             && f.propText == "属性 · 工件" && f.stateBar.Note == "新建平板试块", "文件 ▾ → 新建平板试块：空白（没有缺陷），默认选中工件：" + f.Text + " / " + f.tree.Rows.Count + " 行 / " + f.stateBar.Note);
@@ -926,7 +1331,7 @@ class UiSmokeTest
         Shot(f, Path.Combine(bin, "ui_weld_plate.png"));
 
         fr = f.frames;
-        f.FileItem(StartView.ExampleNames[1]).PerformClick();   // 示例：Φ3 平底孔 + 气孔
+        await NewVia(f, "forging", true);   // 示例：Φ3 平底孔 + 气孔
         await Task.Delay(300);
         Check(f.setup.IsForging && f.setup.Y == 0 && f.setup.X == 0 && f.view.InSectionAt(0) && f.Text == "UNDT Sim · 未命名 · 圆柱锻件" && f.tree.Rows[0].Summary == "圆柱锻件 · 碳钢"
             && f.tree.Rows[1].Summary == "16 阵元 · 接触式", "新建圆柱锻件：探头在圆心、平底孔在截面里，接触式");
@@ -952,7 +1357,7 @@ class UiSmokeTest
 
         // 新建对接焊缝 → 接触式
         fr = f.frames;
-        f.FileItem(StartView.ExampleNames[0]).PerformClick();   // 后面窄屏要看缺陷列表：用 4 个缺陷的示例
+        await NewVia(f, "weld", true);   // 后面窄屏要看缺陷列表：用 4 个缺陷的示例
         await Task.Delay(300);
         f.tree.Select(Probe, -1);
         await Task.Delay(100);
@@ -1084,10 +1489,10 @@ class UiSmokeTest
     // 未保存提示（SavePrompt 代替弹窗）：没改过不问；取消 → 新建 / 打开 / 返回启动页 / 恢复默认 / 关窗都停下；保存但写不进去 → 停下；保存 → 存好再新建；不保存 → 照常回启动页
     static async Task WeldProject(WeldForm f, string legacy)
     {
-        Check(f.FileItem("打开…") != null && f.FileItem("保存") != null && f.FileItem("另存为…") != null && f.FileItem("导出截图…") != null && f.FileItem("圆柱锻件") != null
-            && f.FileItem(StartView.ExampleNames[1]) != null && f.FileItem("返回启动页") != null
+        Check(f.FileItem("新建工程…") != null && f.FileItem("打开…") != null && f.FileItem("保存") != null && f.FileItem("另存为…") != null && f.FileItem("导出截图…") != null
+            && f.FileItem("返回启动页") != null && f.FileItem("新建") == null && f.FileItem("示例工程") == null
             && f.FileItem("保存").ShortcutKeyDisplayString == "Ctrl+S" && f.FileItem("打开…").ShortcutKeyDisplayString == "Ctrl+O" && f.FileItem("另存为…").ShortcutKeyDisplayString == "Ctrl+Shift+S",
-            "文件 ▾：新建（三种）、示例工程、打开、保存、另存为、导出截图、返回启动页，带快捷键");
+            "文件 ▾：新建工程…（没有新建 ▸ / 示例工程 ▸ 子菜单）、打开、保存、另存为、导出截图、返回启动页，带快捷键");
         f.NewProject("plate");
         Check(f.setup.Piece == "plate" && f.file == null && !f.modified && f.Text == "UNDT Sim · 未命名 · 平板试块", "新建平板试块：" + f.Text);
         string path = Path.Combine(Path.GetTempPath(), "undt_sim_" + Guid.NewGuid().ToString("N") + WeldSetup.Ext);
@@ -1115,7 +1520,7 @@ class UiSmokeTest
         Action<string> modify = name => { f.tree.Select(Piece, -1); NumBox t = Box(f, name); t.Text = "21"; t.Commit(); };   // 和用户一样在属性页改
         modify("板厚 T");
         string title = f.Text;
-        f.FileItem("平板试块").PerformClick();
+        f.FileItem("新建工程…").PerformClick();
         f.KeyForTest(Keys.Control | Keys.O);   // 打开：先问，取消就不弹文件框
         f.FileItem("返回启动页").PerformClick();
         f.FileItem("恢复默认参数").PerformClick();
@@ -1124,26 +1529,32 @@ class UiSmokeTest
             "取消：新建、打开、返回启动页、恢复默认、关窗都停下，留在原工程：问了 " + asked + " 次，" + f.Text);
         answer = DialogResult.Yes;
         f.file = Path.Combine(Path.GetTempPath(), "undt_nodir_" + Guid.NewGuid().ToString("N"), "x" + WeldSetup.Ext);   // 目录不在：写不进去
-        f.FileItem("平板试块").PerformClick();
-        Check(f.setup.Piece == "weld" && f.modified && f.stateBar.Note.StartsWith("保存失败"), "保存但写不进去：留在原工程，状态条写原因：" + f.stateBar.Note);
+        f.FileItem("新建工程…").PerformClick();
+        Check(!f.onStart && f.setup.Piece == "weld" && f.modified && f.stateBar.Note.StartsWith("保存失败"), "保存但写不进去：留在原工程，状态条写原因：" + f.stateBar.Note);
         string saved = Path.Combine(Path.GetTempPath(), "undt_prompt_" + Guid.NewGuid().ToString("N") + WeldSetup.Ext);
         f.file = saved;
         try
         {
-            f.FileItem("平板试块").PerformClick();
+            f.FileItem("新建工程…").PerformClick();
             WeldSetup back;
-            Check(f.setup.Piece == "plate" && f.setup.Flaws.Count == 0 && !f.modified && WeldSetup.TryLoad(saved, out back) == null && back.T == 21 && back.Piece == "weld",
-                "保存：先存好（板厚 21 的焊缝）再新建空白平板");
+            Check(f.onStart && f.startView.Choosing && WeldSetup.TryLoad(saved, out back) == null && back.T == 21 && back.Piece == "weld", "保存：先存好（板厚 21 的焊缝）再到第 2 步选工件");
+            f.startView.Examples.On = false;
+            f.startView.ClickForTest(StartView.PieceKind, "plate");
+            await Task.Delay(300);
+            Check(!f.onStart && f.setup.Piece == "plate" && f.setup.Flaws.Count == 0 && !f.modified, "第 2 步点平板试块：空白平板");
         }
         finally { File.Delete(saved); }
         answer = DialogResult.No;
         int before = asked;
         modify("厚 T");
         f.FileItem("返回启动页").PerformClick();
-        Check(asked == before + 1 && f.onStart && f.startView.Visible && !f.cols.Visible && f.Text == "UNDT Sim" && f.ConfirmSave() && asked == before + 1, "不保存：照常回到启动页；在启动页关窗、换工程都不再问");
-        f.startView.ClickForTest(StartView.ExampleKind, "weld");
+        Check(asked == before + 1 && f.onStart && f.startView.Visible && !f.startView.Choosing && !f.cols.Visible && f.Text == "UNDT Sim" && f.ConfirmSave() && asked == before + 1,
+            "不保存：照常回到启动页首页；在启动页关窗、换工程都不再问");
+        f.startView.ClickForTest(StartView.NewKind);
+        f.startView.Examples.On = true;
+        f.startView.ClickForTest(StartView.PieceKind, "weld");
         await Task.Delay(300);
-        Check(!f.onStart && f.cols.Visible && f.setup.Flaws.Count == 4 && f.Text == "UNDT Sim · 未命名 · 对接焊缝", "启动页点示例：回到工作台，4 个缺陷的焊缝：" + f.Text);
+        Check(!f.onStart && f.cols.Visible && f.setup.Flaws.Count == 4 && f.Text == "UNDT Sim · 未命名 · 对接焊缝", "首页 → 新建工程 → 开关打开点对接焊缝：回到工作台，4 个缺陷的焊缝：" + f.Text);
         f.SavePrompt = q => DialogResult.No;
     }
 

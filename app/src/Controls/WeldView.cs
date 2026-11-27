@@ -83,11 +83,11 @@ namespace UndtSim
             return Color.FromArgb((int)(RfMid.R + (a.R - RfMid.R) * t), (int)(RfMid.G + (a.G - RfMid.G) * t), (int)(RfMid.B + (a.B - RfMid.B) * t));
         }
 
-        /// <summary>像素值 → 0..1（包络 dB 的位置）或 −1..1（射频）；NaN 原样。</summary>
+        /// <summary>像素值 → 0..1（包络 dB 的位置）或 −1..1（射频：v = reference 正满幅，和光标读数 1.00、色标 +1 一致）；NaN 原样。</summary>
         internal static double Level(double v, bool rf, double reference, double top, double rangeDb)
         {
             if (double.IsNaN(v)) return double.NaN;
-            if (rf) return v / (2 * reference);
+            if (rf) return v / reference;
             double db = v > 0 ? 20 * Math.Log10(v / reference) : -999;
             return Math.Max(0, Math.Min(1, (db - (top - rangeDb)) / rangeDb));
         }
@@ -95,7 +95,7 @@ namespace UndtSim
         static Bitmap Render(UndtResult r, bool rf, double refValue, double top, double rangeDb)
         {
             bool fixedGain = !double.IsNaN(refValue) && refValue > 0;
-            double reference = fixedGain ? refValue : Math.Max(1e-30, rf ? r.MaxAbs / 2 : r.MaxAbs);
+            double reference = fixedGain ? refValue : Math.Max(1e-30, r.MaxAbs);
             var px = new int[r.NX * r.NZ];
             for (int i = 0; i < px.Length; i++)
             {
@@ -332,6 +332,9 @@ namespace UndtSim
         public event Action<double, double> ColorWindow;
         /// <summary>双击色标：复位默认色窗。</summary>
         public event Action ColorReset;
+        /// <summary>拖色标松手（拖的过程中只重画主图、三维贴图、剖线，小图墙等这一下）。</summary>
+        public event Action ColorReleased;
+        internal bool BarDragging { get { return barDrag > 0; } }
 
         Rectangle BarRect(RectangleF plot) { return new Rectangle((int)plot.Right + Theme.Px(10), (int)plot.Top, Theme.Px(11), Math.Max(2, (int)plot.Height)); }
         float BarY(Rectangle b, double db) { return b.Top + (float)((barHi - db) / (barHi - barLo) * b.Height); }
@@ -391,6 +394,9 @@ namespace UndtSim
             label("dB", plot.Bottom + Theme.Px(3), Theme.Muted);   // 和横轴刻度一行，在「x (mm)」右边隔开一截
         }
 
+        /// <summary>点在截面图右边色标那一栏里（色条、刻度字、射频的只读色带都算）：这里的点击不是截面上的点，不选角、不放大。</summary>
+        bool InBar(Point p) { return p.X >= Bar.Left - Theme.Px(4); }
+
         /// <summary>点在色标上的哪儿：0 不在（射频只读也算不在）、1 上柄、2 下柄、3 中间。热区包括右边的刻度字。</summary>
         int BarHit(Point p)
         {
@@ -425,7 +431,7 @@ namespace UndtSim
         // 双击色标复位色窗；双击别处照旧放大 / 还原截面图
         protected override void OnDoubleClick(EventArgs e)
         {
-            if (BarHit(lastDown) > 0) { if (ColorReset != null) ColorReset(); return; }
+            if (InBar(lastDown)) { if (BarHit(lastDown) > 0 && ColorReset != null) ColorReset(); return; }
             base.OnDoubleClick(e);
         }
 
@@ -454,8 +460,12 @@ namespace UndtSim
             base.OnMouseDown(e);
             lastDown = e.Location;
             if (e.Button != MouseButtons.Left) return;
-            int bh = BarHit(e.Location);
-            if (bh > 0) { barDrag = bh; grabDb = BarDb(Bar, e.Y); grabTop = TopDb; grabLow = TopDb - RangeDb; Invalidate(); return; }   // 色标在截面图外面，先判
+            if (InBar(e.Location))   // 色标在截面图外面，先判；射频只读色带上按下也不往下传（不然松手当成单击选角）
+            {
+                int bh = BarHit(e.Location);
+                if (bh > 0) { barDrag = bh; grabDb = BarDb(Bar, e.Y); grabTop = TopDb; grabLow = TopDb - RangeDb; Invalidate(); }
+                return;
+            }
             PointF w = W(e.Location);
             HitCursor(e.Location, out dragCX, out dragCZ);
             if (dragCX || dragCZ) return;
@@ -469,6 +479,7 @@ namespace UndtSim
             if (barDrag > 0) { BarMove(e.Y); return; }
             int bh = BarHit(e.Location);
             if (bh > 0 && !Dragging) { Cursor = bh == 3 ? Cursors.Hand : Cursors.SizeNS; return; }
+            if (!Dragging && InBar(e.Location)) { Cursor = Cursors.Default; return; }
             PointF w = W(e.Location);
             if (!double.IsNaN(dragX))
             {
@@ -493,7 +504,7 @@ namespace UndtSim
         protected override void OnMouseUp(MouseEventArgs e)
         {
             base.OnMouseUp(e);
-            if (barDrag > 0) { barDrag = 0; Invalidate(); return; }
+            if (barDrag > 0) { barDrag = 0; Invalidate(); if (ColorReleased != null) ColorReleased(); return; }
             if (!double.IsNaN(dragX)) { dragX = double.NaN; hold = null; Invalidate(); if (ProbeReleased != null) ProbeReleased(); return; }
             if (dragCX || dragCZ) { dragCX = dragCZ = false; return; }
             if (down.X < 0) return;

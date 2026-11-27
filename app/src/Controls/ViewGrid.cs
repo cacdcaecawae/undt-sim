@@ -47,6 +47,7 @@ namespace UndtSim
             if (n > 0 && ReferenceEquals(views, drawn) && rangeDb == drawnDb && bms[0].Height == rows) { Invalidate(); return; }
             drawn = views;
             drawnDb = rangeDb;
+            Renders++;
             var peaks = new float[n];
             for (int k = 0; k < n; k++) for (int p = 0; p < np; p++) if (views[k][p] > peaks[k]) peaks[k] = views[k][p];
             float top = n == 0 ? 0 : peaks.Max();
@@ -71,6 +72,8 @@ namespace UndtSim
 
         /// <summary>小图张数。</summary>
         internal int Count { get { return bms.Length; } }
+        /// <summary>测试用：真正重画了几次 21 张小图（数据或动态范围变了才画；拖色标期间不画）。</summary>
+        internal int Renders;
 
         static int Gap { get { return Theme.Px(6); } }
         static int LabelH { get { return Theme.Tick.Height + Theme.Px(2); } }

@@ -215,13 +215,19 @@ namespace UndtSim
             double refv = !double.IsNaN(reference) ? reference : Math.Max(1e-30, r.MaxAbs), top = topDb, range = rangeBox.Value;   // 和主图、色标、剖线同一个色窗
             int rows = 0;
             while (rows < r.NZ && (r.Z0 + rows * r.DZ) * 1e3 <= T + 1e-9) rows++;
+            double zs = r.Z0 * 1e3;   // 贴图第一行的真实深度（mm）
+            if (rows < 2)   // 成像范围只框了二次波展开区（z > T）：按真实深度 2T − z 折回 [0, T]，最后一行在最浅处
+            {
+                zs = 2 * T - (r.Z0 + (r.NZ - 1) * r.DZ) * 1e3;
+                rows = r.NZ - rows;
+            }
             if (rows < 2) { scene.SetLayer(Scene3D.Result, null); return; }
             var px = new byte[r.NX * rows * 4];
             double[] span = setup.Span(r.Y * 1e3);   // 工件外（锻件弦外）透明：内核按无限宽平板算
-            for (int i = 0; i < rows; i++)
+            for (int k = 0; k < rows; k++)
             {
-                double z = (r.Z0 + i * r.DZ) * 1e3;
-                int j = (int)Math.Round(((2 * T - z) / 1e3 - r.Z0) / r.DZ);   // 同一真实深度在二次波展开区的那一行
+                double z = zs + k * r.DZ * 1e3;
+                int i = (int)Math.Round((z / 1e3 - r.Z0) / r.DZ), j = (int)Math.Round(((2 * T - z) / 1e3 - r.Z0) / r.DZ);   // 同一真实深度在直射区、二次波展开区的那一行（不在网格里 At 给 NaN）
                 for (int ix = 0; ix < r.NX; ix++)
                 {
                     double xm = (r.X0 + ix * r.DX) * 1e3;
@@ -232,14 +238,14 @@ namespace UndtSim
                     Color c = Scene3D.Palette(t);
                     double alpha = Math.Min(1, t / 0.15) * (stale ? 0.35 : 0.92);
                     if (stale) { int gr = (c.R * 3 + c.G * 6 + c.B) / 10; c = Color.FromArgb(gr, gr, gr); }   // 和 Scene3D.Image 的过期画法一样
-                    int o = (i * r.NX + ix) * 4;   // Pbgra32：颜色预乘 alpha
+                    int o = (k * r.NX + ix) * 4;   // Pbgra32：颜色预乘 alpha
                     px[o] = (byte)(c.B * alpha); px[o + 1] = (byte)(c.G * alpha); px[o + 2] = (byte)(c.R * alpha); px[o + 3] = (byte)(255 * alpha);
                 }
             }
             var bmp = System.Windows.Media.Imaging.BitmapSource.Create(r.NX, rows, 96, 96, System.Windows.Media.PixelFormats.Pbgra32, null, px, r.NX * 4);
             bmp.Freeze();
             double h = r.DX * 1e3 / 2, x0 = r.X0 * 1e3 - h, x1 = (r.X0 + (r.NX - 1) * r.DX) * 1e3 + h;
-            double up = r.Z0 * 1e3 - h, down = (r.Z0 + (rows - 1) * r.DZ) * 1e3 + h, zt = Math.Max(0, up), zb = Math.Min(T, down);
+            double up = zs - h, down = zs + (rows - 1) * r.DZ * 1e3 + h, zt = Math.Max(0, up), zb = Math.Min(T, down);
             scene.SetLayer(Scene3D.Result, Scene3D.Section(x0, x1, r.Y * 1e3, zt, zb, bmp, 0, (zt - up) / (down - up), (zb - up) / (down - up)));
         }
     }

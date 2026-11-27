@@ -39,6 +39,7 @@ static class UndtTests
         Edits();
         Config();
         Blanks();
+        Polygons();
         FmcTraces();
         Live();
         Live3();
@@ -294,7 +295,18 @@ static class UndtTests
             && Near(r.Job.grid_step, 0.25e-3, 1e-18), "参考作业：网格只取孔周 ±3 mm");
         var c = new WeldSetup { A0 = 30, A1 = 50, Focus = 2 };
         r = c.ReferenceJob("sscan");
-        Check(r.Job.ascan_angle == 50 && Near(r.Flaws[0].z, 2e-3, 1e-15) && r.Job.grid_z0 == 0, "60° 不在扇区里时夹到 50°；孔浅时网格不出上表面");
+        Check(Near(r.Job.ascan_angle, 50, 1e-5) && r.Job.ascan_angle < 50 && Near(r.Flaws[0].z, 2e-3, 1e-15) && r.Job.grid_z0 == 0, "60° 不在扇区里时夹到 50°（离边 1e-6°）；孔浅时网格不出上表面");
+        // 内核实际扫到的最后一个角是 arange(A0, A1 + 步长/2, 步长) 的末项：30 ~ 50.3、步长 1 只扫到 50（原来夹到 50.3，在扇区外）；59.5 ~ 60.2、步长 0.4 扫到 60.3，60° 在里面
+        double a50 = new WeldSetup { A0 = 30, A1 = 50.3 }.ReferenceJob("sscan").Job.ascan_angle;
+        Check(Near(a50, 50, 1e-5) && a50 < 50 && new WeldSetup { A0 = 59.5, A1 = 60.2, AStep = 0.4 }.ReferenceJob("sscan").Job.ascan_angle == 60, "参考声线夹进内核实际扫的角度：" + a50);
+        // 窄扇扫 + 粗步长：孔心（标定声线上）是网格点，网格包住它
+        foreach (double st in new[] { 2.0, 0.7, 5.0 })
+        {
+            r = new WeldSetup { A0 = 59.8, A1 = 60.2, AStep = 0.1, AutoGrid = false, GridStep = st }.ReferenceJob("sscan");
+            double fx = (r.Flaws[0].x - r.Job.grid_x0) / r.Job.grid_step, fz = (r.Flaws[0].z - r.Job.grid_z0) / r.Job.grid_step;
+            Check(Near(fx, Math.Round(fx), 1e-6) && Near(fz, Math.Round(fz), 1e-6) && fx > 1 - 1e-6 && r.Job.grid_x1 >= r.Flaws[0].x + 1e-6 && r.Job.grid_z0 >= 0 && r.Job.grid_z1 > r.Flaws[0].z,
+                "步长 " + st + " mm：孔心在参考网格节点上：" + fx + ", " + fz);
+        }
     }
 
     // Check() / 导入的严格校验（审查 P0-08）
@@ -329,6 +341,22 @@ static class UndtTests
         Check(new WeldSetup { Piece = "pipe" }.Validate().Contains("Piece") && new WeldSetup { WedgeShape = 4 }.Validate().Contains("WedgeShape") && new WeldSetup { WedgeMat = -1 }.Validate().Contains("WedgeMat"), "工件类型、楔块外形 / 材料超出范围");
         Check(new WeldSetup { D = double.NaN }.Validate().StartsWith("D ") && new WeldSetup { GridStep = double.PositiveInfinity }.Validate().StartsWith("GridStep "), "新加的数值字段也查 NaN / 无穷大");
         Check(new WeldSetup { WedgeFront = -1 }.Check() != null && new WeldSetup { Piece = "forging", T = 400, Y = 0, D = 10 }.Check().Contains("外径"), "端距不能为负、锻件外径 20 ~ 1200");
+
+        // 缺陷伸出工件（内核按无限大平板算，板外缺陷会在图上出板内的假指示）：按整个缺陷的几何查 [0, T]
+        foreach (string k in WeldSetup.PieceKeys) Check(WeldSetup.New(k).Check() == null, "示例工程 " + k + " 的缺陷都在工件里：" + WeldSetup.New(k).Check());
+        s = new WeldSetup { T = 10 };   // 板减薄：#1 未熔合（z 12.6 附近）出了底面
+        Problem pb = s.Diagnose();
+        Check(pb != null && pb.Stage == WeldSetup.StageFlaws && pb.Flaw == 0 && pb.Text.StartsWith("#1 未熔合：伸出工件") && pb.Text.Contains("板厚 10"), "板减薄后板外缺陷报错、指回那条缺陷：" + (pb == null ? "null" : pb.Text));
+        Func<WeldFlaw, string> one = f => { var w = new WeldSetup(); w.Flaws.Clear(); f.Id = "#9"; f.Y0 = 100; f.Y1 = 200; w.Flaws.Add(f); return w.Check(); };
+        Check(one(new WeldFlaw { Type = "sdh", X = 0, Z = 1, Size = 1.5 }) != null && one(new WeldFlaw { Type = "sdh", X = 0, Z = 1.5, Size = 1.5 }) == null, "横通孔：z − r < 0 报错，贴着上表面可以");
+        Check(one(new WeldFlaw { Type = "pore", X = 0, Z = 18.5, Size = 1, Y0 = 150 }) != null && one(new WeldFlaw { Type = "pore", X = 0, Z = 18, Size = 1 }) == null, "气孔：按球半径查底面");
+        Check(one(new WeldFlaw { Type = "crack", X = 0, Z = 18, Size = 4, Angle = 90 }) != null && one(new WeldFlaw { Type = "crack", X = 0, Z = 18, Size = 4, Angle = 0 }) == null, "裂纹：两个端点都要在板内");
+        Check(one(new WeldFlaw { Type = "polyline", Vertices = "0,5; 1,-0.5; 2,3" }) != null && one(new WeldFlaw { Type = "polyline", Vertices = "0,5; 1,0; 2,3" }) == null, "折线：每个顶点都查");
+        Check(one(new WeldFlaw { Type = "fbh", X = 0, Z = 2, Size = 6, Angle = 90, Y0 = 150 }) != null && one(new WeldFlaw { Type = "fbh", X = 0, Z = 2, Size = 6, Angle = 0, Y0 = 150 }) == null, "平底孔：按整个圆盘（不按探头截面切）");
+        Check(one(new WeldFlaw { Type = "notch", X = 0, Size = 3, Bottom = true }) == null && one(new WeldFlaw { Type = "notch", X = 0, Size = 3 }) == null, "刻槽口在上表面 / 底面，深度小于板厚就在板内");
+        s = new WeldSetup { T = 10 };
+        s.Flaws[0].On = s.Flaws[1].On = s.Flaws[2].On = s.Flaws[3].On = false;
+        Check(s.Check() == null, "关掉的缺陷不查");
     }
 
     // 模型树要的：Diagnose 把问题指回该去改的节点（原因和 Check 一字不差）；缺陷的新增 / 复制 / 换类型：编号接着最大的、默认尺寸、沿焊缝范围、自动起的名字跟着类型改
@@ -416,6 +444,86 @@ static class UndtTests
         finally { File.Delete(path); }
     }
 
+    // 多边形空腔（内核 UNDT_FLAW_POLYGON = 7）：顶点解析（末点照抄首点去掉、少于 3 个 / 相邻重合 / 出了板厚报错）、作业里的类型和顶点（m）、
+    // 新增 / 换类型给的默认顶点、工程文件存了再读一样、外部手写的（小写键）也能打开；有 dll 时实算：截面内、图上比没有它时强
+    static void Polygons()
+    {
+        string e;
+        var s = new WeldSetup();
+        var p = new WeldFlaw { Id = "#5 空腔", Type = "polygon", Vertices = "9,11; 13,11; 13,12.5; 10.5,12.5; 10.5,15; 9,15; 9,11", Y0 = 200, Y1 = 240 };   // L 形（凹），末点照抄首点
+        s.Flaws.Add(p);
+        Check(p.Polyline(out e).Length == 6 && p.Closed && p.Outline(s.T, 220).Length == 6 && p.KindName == "多边形空腔" && s.Check() == null, "多边形：末点照抄首点的去掉，6 个顶点、闭合：" + s.Check());
+        UndtRequest q = s.Job("tfm");
+        Check(q.Flaws[4].type == 7 && q.Flaws[4].n_vertices == 6 && q.Vertices[4].Length == 12 && q.Vertices[4].Take(4).SequenceEqual(new[] { 0.009, 0.011, 0.013, 0.011 }) && Near(q.Flaws[4].y1, 0.24, 1e-15),
+            "作业：类型 7，顶点 x, z 交错（m），沿焊缝范围");
+        Func<string, string> check = vs => { p.Vertices = vs; Problem pr = s.Diagnose(); return pr == null ? null : pr.Stage + "/" + pr.Flaw + " " + pr.Text; };
+        Check(check("9,11; 13,11") == WeldSetup.StageFlaws + "/4 #5 空腔：至少三个顶点", "两个顶点不够：指回 #5：" + check("9,11; 13,11"));
+        Check(check("9,11; 13,11; 9,11") == WeldSetup.StageFlaws + "/4 #5 空腔：至少三个顶点", "去掉照抄的首点后只剩两个也不够");
+        Check(check("9,11; 13,11; 13,11; 9,15") == WeldSetup.StageFlaws + "/4 #5 空腔：相邻顶点不能重合", "相邻重合（零长边，内核法向是 NaN）要报错");
+        Check(check("9,-0.5; 13,11; 9,15") != null && check("9,11; 13,11; 9,19.1").Contains("伸出工件了（z 11 ~ 19.1 mm，板厚 19.05 mm）"), "顶点出了上表面 / 底面要报错：" + check("9,11; 13,11; 9,19.1"));
+        Check(check("9,0; 13,11; 9,19.05") == null && check("9,11;13,11;9,15") == null && check("9，11；13，11；9，15") == null, "贴着上表面 / 底面可以；分隔符不带空格、全角都认");
+        p.On = false;
+        Check(check("9,11") == null, "关掉的多边形不查");
+
+        var a = new WeldSetup();
+        WeldFlaw g = a.AddFlaw(Array.IndexOf(WeldFlaw.Kinds, "polygon"));
+        double[][] gv = g.Polyline(out e);
+        Func<WeldFlaw, bool> around = x => x.Polyline(out e).All(pt => Math.Abs(pt[0] - x.X) <= 1.51 && Math.Abs(pt[1] - x.Z) <= 1.41);   // 顶点取整到 0.01 mm
+        Check(g.Id == "#5 多边形空腔" && gv != null && gv.Length == 5 && around(g) && g.Y0 == a.Y - 20 && g.Y1 == a.Y + 20 && a.Check() == null,
+            "新增多边形空腔：(0, T/2) 周围的五边形，沿焊缝探头 y ± 20：" + g.Vertices);
+        WeldFlaw c = a.Flaws[0];
+        a.Retype(c, Array.IndexOf(WeldFlaw.Kinds, "polygon"));
+        Check(c.Type == "polygon" && c.Id == "#1 未熔合" && around(c) && a.Check() == null, "裂纹 → 多边形：在原来的中心周围给五边形：" + c.Vertices);
+        WeldFlaw line = a.AddFlaw(Array.IndexOf(WeldFlaw.Kinds, "polyline"));
+        line.Vertices = "0,5; 1,7; 0.5,9";
+        a.Retype(line, Array.IndexOf(WeldFlaw.Kinds, "polygon"));
+        Check(line.Vertices == "0,5; 1,7; 0.5,9" && line.Id == "#6 多边形空腔", "折线（3 个顶点）→ 多边形：顶点沿用，自动起的名字跟着改");
+        a.Retype(line, Array.IndexOf(WeldFlaw.Kinds, "polyline"));
+        Check(line.Vertices == "0,5; 1,7; 0.5,9" && line.Type == "polyline", "多边形 → 折线：顶点沿用");
+        line.Vertices = "0,5; 1,7";
+        a.Retype(line, Array.IndexOf(WeldFlaw.Kinds, "polygon"));
+        Check(line.Polyline(out e) != null && line.Polyline(out e).Length == 5, "两点的折线 → 多边形：围不成，换成默认五边形");
+
+        string path = Path.Combine(Path.GetTempPath(), "undt_poly_" + Guid.NewGuid().ToString("N") + WeldSetup.Ext);
+        try
+        {
+            p.On = true;
+            p.Vertices = "9,11; 13,11; 13,12.5; 10.5,12.5; 10.5,15; 9,15";
+            s.Save(path);
+            WeldSetup t = WeldSetup.Load(path);
+            Check(UndtJson.Write(t) == UndtJson.Write(s) && t.Flaws[4].Type == "polygon" && t.Check() == null, "带多边形的工程存了再读一样");
+            File.WriteAllText(path, "{\"piece\": \"plate\", \"t\": 25, \"flaws\": [{\"id\": \"#1 空腔\", \"type\": \"polygon\", \"vertices\": \"-2,10; 2,10; 0,13\", \"y0\": 0, \"y1\": 400}]}");
+            t = WeldSetup.Load(path);
+            Check(t.Piece == "plate" && t.T == 25 && t.Flaws.Count == 1 && t.Flaws[0].Type == "polygon" && t.Flaws[0].Y1 == 400 && t.Check() == null && t.Job("tfm").Flaws[0].type == 7,
+                "外部手写的工程（小写键、type: polygon）能打开、能算：" + t.Check());
+        }
+        finally { File.Delete(path); }
+
+        if (UndtEngine.Check() != null) { Console.WriteLine("SKIP 多边形实算：没有 dll"); return; }
+        var eng = new UndtEngine();
+        try
+        {
+            var b = WeldSetup.NewBlank("weld");
+            b.Speckle = 0;
+            b.Backwall = false;
+            UndtResult none = eng.Compute(b.Job("tfm"));
+            b.Flaws.Add(new WeldFlaw { Id = "#1 空腔", Type = "polygon", Vertices = p.Vertices, Y0 = b.Y - 20, Y1 = b.Y + 20 });
+            UndtResult with = eng.Compute(b.Job("tfm"));
+            Func<UndtResult, double> near = r => Enumerable.Range(0, r.NX * r.NZ).Where(i => { double x = (r.X0 + i % r.NX * r.DX) * 1e3, z = (r.Z0 + i / r.NX * r.DZ) * 1e3; return x >= 7.5 && x <= 14.5 && z >= 9.5 && z <= 16.5; })
+                .Select(i => (double)r.Image[i]).Where(v => !double.IsNaN(v)).DefaultIfEmpty(0).Max();
+            Check(none.Ok && with.Ok && with.FlawsInSection.SequenceEqual(new[] { "#1 空腔" }), "多边形实算：截面内：" + with.Error);
+            if (none.Ok && with.Ok)
+            {
+                // 没有缺陷、关了底面和散斑的 TFM 全是 0：比的是「空腔周围有没有东西、够不够强」。全图峰值不一定落在轮廓上
+                // （实测在 x 10、z 17.5，轮廓下沿 15 以下：推测是空腔和底面之间的角反射，全波型的 FMC 照算经底面的声路）
+                double gain = 20 * Math.Log10(near(with) / Math.Max(1e-30, near(none))), rel = 20 * Math.Log10(near(with) / with.PeakValue);
+                Console.WriteLine("多边形空腔 TFM：空腔周围比没有它时强 " + gain.ToString("F1") + " dB，比全图峰值低 " + (-rel).ToString("F1") + " dB（全图峰值 x " + (with.PeakX * 1e3).ToString("F2") + "、z " + (with.PeakZ * 1e3).ToString("F2") + " mm）");
+                Check(gain > 20 && rel > -6, "多边形空腔在 TFM 图上出现在它的位置（比没有它时强 20 dB 以上，和全图峰值差不到 6 dB）：" + gain.ToString("F1") + " / " + rel.ToString("F1") + " dB");
+            }
+        }
+        finally { eng.Dispose(); }
+    }
+
     // 空白工程（启动页、文件 ▾ → 新建）：和示例工程一样的工件、探头和其余参数，只是没有缺陷；参数合理，直接能算
     static void Blanks()
     {
@@ -470,6 +578,13 @@ static class UndtTests
             }
             UndtResult rr = eng.Compute(s.ReferenceJob("sscan"), true);
             Check(rr.Ok && rr.Fmc == null && rr.FmcPeak > 0, "参考孔不拷 FMC（只用它的峰值）：" + rr.Error);
+            // 窄扇扫（59.8° ~ 60.2°）+ 2 mm 网格：参考孔照样算得出；原来的 hx ± 3 网格（孔心不在网格上）复现「没有交集」
+            UndtRequest nq = new WeldSetup { A0 = 59.8, A1 = 60.2, AStep = 0.1, AutoGrid = false, GridStep = 2 }.ReferenceJob("sscan");
+            UndtResult nr = eng.Compute(nq, true);
+            Check(nr.Ok && nr.PeakValue > 0 && nr.FmcPeak > 0, "窄扇扫 + 粗步长的参考孔能算：" + nr.Error);
+            nq.Job.grid_x0 = nq.Flaws[0].x - 3e-3; nq.Job.grid_x1 = nq.Flaws[0].x + 3e-3; nq.Job.grid_z0 = nq.Flaws[0].z - 3e-3; nq.Job.grid_z1 = nq.Flaws[0].z + 3e-3;
+            UndtResult no = eng.Compute(nq, true);
+            Check(!no.Ok && no.Error.Contains("交集"), "原来的 ±3 mm 参考网格在这里没有像素（复现 bug）：" + (no.Ok ? "算成了" : no.Error));
             UndtResult bf = eng.Compute(s.Job("beam_field"));
             Check(bf.Ok && bf.Fmc == null, "声场没有 FMC：" + bf.Error);
             r = eng.Compute(s.Job("tfm"));
@@ -652,6 +767,19 @@ static class UndtTests
                 Console.WriteLine("后端：UNDT_BACKEND=cpu → " + cpu.Backend + "；UNDT_BACKEND=gpu → " + gpu.Backend);
                 Check(cpu.Backend.StartsWith("CPU ("), "UNDT_BACKEND=cpu 应是 CPU：" + cpu.Backend);
                 Check(g0.Ok, "UNDT_BACKEND=gpu 也应算成（没 GPU 时回退 CPU）：" + g0.Error);
+                // 顶栏 GPU ▾ 菜单：同一个引擎换后端（SetBackend 改环境变量、丢掉 ctx），下一帧按新后端重建；没 N 卡时 auto 和 gpu 一样回落 CPU
+                var sw = new UndtEngine();
+                try
+                {
+                    sw.SetBackend("cpu");
+                    UndtResult c1 = sw.Compute(s.Job("tfm"));
+                    Check(UndtEngine.CpuOnly && c1.Ok && sw.Backend == cpu.Backend, "SetBackend(cpu)：用 CPU 算成：" + sw.Backend);
+                    sw.SetBackend("auto");
+                    Check(sw.Backend == null && !UndtEngine.CpuOnly, "换了后端 Backend 先清空，等下一帧再定");
+                    UndtResult g1 = sw.Compute(s.Job("tfm"));
+                    Check(g1.Ok && sw.Backend == gpu.Backend && Near(c1.PeakValue, g1.PeakValue, 1e-4 * c1.PeakValue), "SetBackend(auto)：回到 " + gpu.Backend + "，实际 " + sw.Backend + "，峰值一致");
+                }
+                finally { sw.Dispose(); }
                 if (!gpu.Backend.StartsWith("CUDA: ")) { Console.WriteLine("SKIP GPU 对拍：" + gpu.Backend); return; }
                 foreach (int n in new[] { 16, 64 })
                     foreach (string mode in new[] { "sscan", "tfm", "multiview_tfm" })

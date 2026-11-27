@@ -65,7 +65,9 @@ namespace UndtSim
 
         public static int StripH { get { return Theme.Px(30); } }
 
-        public int Tab { get { return tab; } set { if (tab == value || !shown[value]) return; tab = value; ShowTab(); Invalidate(); } }
+        public int Tab { get { return tab; } set { if (tab == value || !shown[value]) return; tab = value; ShowTab(); Invalidate(); if (TabChanged != null) TabChanged(); } }
+        /// <summary>用户换了页（读数的幅值来源跟着换）。</summary>
+        public event Action TabChanged;
 
         /// <summary>这个标签现在有没有（测试用）。</summary>
         internal bool Shows(int t) { return shown[t]; }

@@ -1,6 +1,6 @@
 // 工作台的模型树和消息（外壳见 WeldForm.cs）：
 //   模型树的行：工件 / 探头 / 缺陷 (n) + 每条缺陷 / 环境 / 成像范围，各带灰色短摘要和状态点（✓ 最新、● 改过还没算、⚠ 参数不合理、○ 缺陷关闭）；
-//   选中节点 → 属性面板换页、三维和截面洋红标出对应几何；缺陷的新增（6 种）/ 复制 / 启用关闭 / 删除（右键、行尾 ＋、Delete 键、属性页按钮）。
+//   选中节点 → 属性面板换页、三维和截面洋红标出对应几何；缺陷的新增（7 种）/ 复制 / 启用关闭 / 删除（右键、行尾 ＋、Delete 键、属性页按钮）。
 //   消息抽屉：参数错误（红）、提示（橙）、说明（灰：临界角、实际采样率），点一条跳到对应节点。
 using System;
 using System.Collections.Generic;
@@ -118,6 +118,7 @@ namespace UndtSim
             if (engineError != null) add(MessageList.Failure, "仿真内核不可用：" + engineError, -1, -1);
             if (problem != null) add(MessageList.Failure, problem.Text, problem.Stage, problem.Flaw);
             if (computeError != null) add(MessageList.Failure, "仿真内核出错：" + computeError, -1, -1);
+            if (refError != null) add(MessageList.Warning, "参考孔标定失败：" + refError + "。固定增益改按这一帧最大值归一" + (setup.Noise ? "，电子噪声没加" : ""), -1, -1);
             if (noticeLevel >= MessageList.Warning && notice.Length > 0) add(noticeLevel, notice, -1, -1);
             string hint = problem == null ? setup.Hint() : null;
             if (hint != null) add(MessageList.Warning, hint, WeldSetup.StageProbe, -1);
