@@ -1,0 +1,432 @@
+// 工作台的结果区（外壳见 WeldForm.cs）：
+//   工具条：[S 扫 | TFM | 多视图 | 声场]、[包络 | 射频]（只 S 扫）、[单图 | 小图墙] + 融合 ⌄ + 全选（只多视图）…… [固定 | 归一]、动态范围 dB、导出、三维开关；放不下时右边起逐个收成「一格 + ⌄」。
+//   主视图截面成像（S 扫 / TFM / 多视图 / 声场叠在工件截面几何上），副视图三维（可折叠，分隔条可拖；双击任一视图放大 / 还原）。
+//   小图墙只是结果区内部换布局：截面那一格左右分成小图墙 | 融合大图（单击勾选进融合、双击单看，都在内存里合、不调内核），不动三维和窗口其它部分。
+//   底下状态条：左边「实时 · GPU · 28 ms · 最新」，右边峰值读数（灰字标签 + 蓝色关键值）。A 扫在底部抽屉里，和截面十字光标联动。
+using System;
+using System.Drawing;
+using System.Linq;
+using System.Windows.Forms;
+
+namespace UndtSim
+{
+    partial class WeldForm
+    {
+        internal readonly Scene3D scene = new Scene3D { Dock = DockStyle.Fill };
+        internal readonly WeldView view = new WeldView { Dock = DockStyle.Fill };
+        internal readonly Segmented modeSeg = new Segmented("S 扫", "TFM", "多视图", "声场") { Margin = Gap };
+        internal readonly RButton viewButton = new RButton { FillColor = Theme.Fill, TextColor = Theme.Text, Margin = Gap, AccessibleName = "多视图选择" };
+        readonly ToolStripMenuItem[] fusionItems = new ToolStripMenuItem[21], singleItems = new ToolStripMenuItem[21], presetItems = new ToolStripMenuItem[4];
+        ToolStripMenuItem fusionMode;
+        internal readonly Segmented layoutSeg = new Segmented("单图", "小图墙") { Margin = Gap };
+        internal readonly RButton allButton = new RButton { Text = "全选", FillColor = Theme.Fill, TextColor = Theme.Text, AutoSize = true, Margin = Gap };
+        internal readonly ViewGrid grid = new ViewGrid { Dock = DockStyle.Fill };
+        internal SoftSplit imgSplit, viewSplit;      // 小图墙 | 截面大图（单图时左边收起）；截面 | 三维
+        internal bool noFusion;                     // 小图墙上一个都没勾（「全不选」后再挑）：融合大图空着；配置里的 FusionMask 留着上一次的
+        internal readonly Segmented dispSeg = new Segmented("包络", "射频") { Margin = Gap };
+        internal readonly Segmented gainSeg = new Segmented("固定", "归一") { Margin = Gap };
+        internal readonly NumBox rangeBox = new NumBox(40) { Min = 6, Max = 120, Integer = true };
+        internal readonly StateBar stateBar = new StateBar { Dock = DockStyle.Bottom };
+        internal ToolRow resultBar, sceneBar;
+        internal IconBar lookBar, layerBar, view3dBar;
+        internal int maxed = -1;                    // 双击放大的那块：0 截面成像、1 三维；−1 没有
+        internal bool show3d = true;                // 三维副视图开着（工具条右边的开关；窄屏默认关）
+        int look = LookSection;                     // 默认剖切：钢板只留探头截面后面那半块，截面贴图在切面上看得见（不剖切时埋在钢板里）
+        static readonly string[] Modes = { "sscan", "tfm", "multiview_tfm", "beam_field" };
+        static readonly string[] Looks = { "着色 + 边线", "着色", "线框", "透明", "剖切（扫查面）" };
+        const int LookShadedEdges = 0, LookShaded = 1, LookWire = 2, LookXRay = 3, LookSection = 4;
+
+        static Padding Gap { get { return new Padding(0, 0, Theme.Px(6), 0); } }
+
+        internal string ModeKey { get { return Modes[modeSeg.Selected]; } }
+        bool RfOn { get { return modeSeg.Selected == 0 && dispSeg.Selected == 1; } }
+        bool FixedGain { get { return modeSeg.Selected < 3 && gainSeg.Selected == 0; } }
+        /// <summary>多视图小图墙开着。</summary>
+        internal bool GridOn { get { return modeSeg.Selected == 2 && layoutSeg.Selected == 1; } }
+        /// <summary>参与融合的视图（「全不选」后为 0）。</summary>
+        uint Fused { get { return noFusion ? 0 : setup.FusionViews; } }
+        /// <summary>大图上显示的视图：单看那一个，否则融合。</summary>
+        uint ShownViews { get { return setup.Single >= 0 ? setup.ActiveViews : Fused; } }
+
+        static IconBar ActionIcon(string tip, IconBar.IconPainter icon) { return new IconBar(IconBar.Kind.Action, new[] { tip }, new[] { icon }) { Margin = Padding.Empty }; }
+
+        Control ResultsPanel()
+        {
+            var p = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Panel };
+            // 工具条
+            var export = ActionIcon("导出截面图", Icons.Export);
+            export.Changed += i => ExportPng("截面成像.png", path => { using (var b = new Bitmap(view.Width, view.Height)) { view.DrawToBitmap(b, view.ClientRectangle); b.Save(path); } });
+            var rangeField = new Field(rangeBox) { Width = Theme.Px(44), Margin = new Padding(0, 0, Theme.Px(3), 0) };
+            toolTip.SetToolTip(rangeBox, "动态范围");
+            var dbLbl = new Label { Text = "dB", AutoSize = true, ForeColor = Theme.Muted, Margin = new Padding(0, Theme.Px(4), Theme.Px(8), 0) };
+            view3dBar = new IconBar(IconBar.Kind.Toggle, new[] { "三维视图（窄屏默认收起）" }, new IconBar.IconPainter[] { Icons.Iso }) { Margin = new Padding(Theme.Px(2), 0, 0, 0) };
+            view3dBar.Set(0, true);
+            view3dBar.Changed += i => { show3d = view3dBar.IsOn(0); maxed = -1; ShowPanes(); };
+            ContextMenuStrip viewMenu = ViewMenu();
+            viewButton.Click += (s, e) => viewMenu.Show(viewButton, new Point(0, viewButton.Height + Theme.Px(2)));
+            viewButton.ContextMenuStrip = viewMenu;
+            Disposed += (s, e) => viewMenu.Dispose();
+            resultBar = new ToolRow { Dock = DockStyle.Top, Height = Theme.Px(40) };
+            resultBar.LeftGroup.Controls.AddRange(new Control[] { modeSeg, dispSeg, layoutSeg, viewButton, allButton });
+            resultBar.RightGroup.Controls.AddRange(new Control[] { gainSeg, rangeField, dbLbl, export, view3dBar });
+
+            // 截面（小图墙 | 大图）| 三维
+            imgSplit = Split();
+            imgSplit.Panel1.Controls.Add(grid);
+            imgSplit.Panel2.Controls.Add(view);
+            imgSplit.Panel1Collapsed = true;
+            imgSplit.SizeChanged += (s, e) => OrientGrid();
+            viewSplit = Split();
+            viewSplit.Panel1.Controls.Add(imgSplit);
+            viewSplit.Panel2.Controls.Add(ScenePane());
+            var body = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Panel, Padding = new Padding(Theme.Px(6), Theme.Px(6), Theme.Px(8), Theme.Px(4)) };
+            body.Controls.Add(viewSplit);
+            stateBar.Height = Theme.Px(28);
+            p.Controls.Add(body);
+            p.Controls.Add(stateBar);
+            p.Controls.Add(resultBar);
+            return p;
+        }
+
+        // 三维副视图：视口 + 下面一行工具（显示方式、视角、图层、导出；放不下时收起）
+        Control ScenePane()
+        {
+            lookBar = new IconBar(IconBar.Kind.Radio, Looks, new IconBar.IconPainter[] { Icons.ShadedEdges, Icons.Shaded, Icons.Wire, Icons.XRay, Icons.Section }) { Margin = new Padding(0, 0, Theme.Px(8), 0) };
+            lookBar.Selected = look;
+            lookBar.Changed += i => { look = i; BuildScene(); };
+            var presets = new[] { Tuple.Create(-30.0, 16.0), Tuple.Create(0.0, 0.0), Tuple.Create(0.0, 89.0), Tuple.Create(90.0, 0.0) };
+            var viewBar = new IconBar(IconBar.Kind.Action, new[] { "等轴", "正视（看扫查截面）", "俯视", "侧视", "复位（对准探头）" }, new IconBar.IconPainter[] { Icons.Iso, Icons.Front, Icons.Top, Icons.Side, Icons.Fit }) { Margin = new Padding(0, 0, Theme.Px(8), 0) };
+            viewBar.Changed += i => { if (i < presets.Length) scene.View(presets[i].Item1, presets[i].Item2); else { FrameProbe(); scene.Home(); } };
+            var layerIds = new[] { new[] { Scene3D.Specimen, Scene3D.Edges }, new[] { Scene3D.Probe, Scene3D.Wedge }, new[] { Scene3D.Defect }, new[] { Scene3D.Result } };
+            layerBar = new IconBar(IconBar.Kind.Toggle, new[] { "钢板", "探头", "缺陷", "截面图像" }, new IconBar.IconPainter[] { Icons.Block, Icons.Probe, Icons.Defect, Icons.Slice }) { Margin = Padding.Empty };
+            for (int k = 0; k < 4; k++) layerBar.SetOn(k, true);
+            layerBar.Changed += k => { foreach (int id in layerIds[k]) scene.ShowLayer(id, layerBar.IsOn(k)); };
+            var shot = ActionIcon("导出三维图", Icons.Export);
+            shot.Changed += i => ExportPng("三维.png", path => { using (var b = scene.Snapshot()) b.Save(path); });
+            sceneBar = new ToolRow { Dock = DockStyle.Bottom, Height = Theme.Px(32), Rule = false };
+            sceneBar.LeftGroup.Controls.AddRange(new Control[] { lookBar, viewBar, layerBar });
+            sceneBar.RightGroup.Controls.Add(shot);
+            var pane = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Panel, Padding = new Padding(Theme.Px(2), 0, 0, 0) };
+            pane.Controls.Add(scene);
+            pane.Controls.Add(sceneBar);
+            scene.Leave += (s, e) => FieldLeave();
+            return pane;
+        }
+
+        void WireResults()
+        {
+            view.AngleClicked += a => { setup.Angle = a; SetBox(angleBox, a); Edit(WeldSetup.StageProbe); };
+            view.ProbeMoved += x => { setup.X = x; SetBox(xBox, x); Touch(WeldSetup.StageProbe); BuildProbe(); MarkStale(); Request(); };   // 拖着就发（实时、手动都算），内核只算最新一帧
+            view.ProbeReleased += () => { if (previewed) { MarkStale(); Request(); } };   // 拖动中是纯单波型预览：松手按用户设置补一帧
+            view.CursorMoved += () => { scene.Hold = view.Dragging; LinkAscan(); };
+            view.MouseUp += (s, e) => scene.Hold = false;
+            ascan.MouseUp += (s, e) => scene.Hold = false;
+            ascan.EmptyText = "A 扫";
+            ascan.CursorMoved += () =>
+            {
+                scene.Hold = ascan.Dragging;
+                UndtResult r = result;
+                if (r == null || r.RayT == null) return;
+                double z = r.DepthAtTime(ascan.CursorTime * 1e-6);   // A 扫时刻 → 所选声线上的深度 → 截面光标
+                view.CursorZ = z * 1e3;
+                view.CursorX = (r.RayExitX + z * r.RayTan) * 1e3;
+                view.Invalidate();
+                view.Update();
+                ShowInfo();
+            };
+            // 小图墙：单击勾选 / 取消参与融合（大图回到融合）；双击单看，先撤回双击第一下的勾选（同 TPAC MainForm）
+            grid.Toggled += k => SetFusion(Fused ^ (1u << result.ViewIds[k]));
+            grid.Picked += k => { SetFusion(Fused ^ (1u << result.ViewIds[k])); SelectViews(result.ViewIds[k]); };
+            allButton.Click += (s, e) => SetFusion(Fused == setup.LegalViews ? 0 : setup.LegalViews);
+            layoutSeg.Changed += i =>
+            {
+                SetLayout();
+                if (GridOn && (result == null || result.Views == null)) Recompute();   // 要分图（want_views）：FMC 命中缓存
+                else ApplyViews();
+            };
+            modeSeg.Changed += i => { ApplyMode(); Recompute(); };
+            dispSeg.Changed += i => Recompute();   // 射频要内核按 display = rf 出图
+            gainSeg.Changed += i => Redraw();
+            rangeBox.ValueChanged += (s, e) => Redraw();
+            // 双击放大 / 还原
+            view.DoubleClick += (s, e) => ToggleMax(0);
+            scene.DoubleClicked += () => ToggleMax(1);
+        }
+
+        ContextMenuStrip ViewMenu()
+        {
+            var menu = Ios.Menu();
+            menu.ShowCheckMargin = true;
+            fusionMode = new ToolStripMenuItem("多视图融合", null, (s, e) => SelectViews(-1));
+            menu.Items.Add(fusionMode);
+
+            ContextMenuStrip Submenu(string label)
+            {
+                var sub = Ios.Menu();
+                sub.ShowCheckMargin = true;
+                menu.Items.Add(new ToolStripMenuItem(label) { DropDown = sub });
+                return sub;
+            }
+            var fusion = Submenu("参与融合");
+            string[] presets = { "默认横波 (4)", "横波+端角转换 (6)", "默认纵波 (4)", "全部 21 视图" };
+            uint[] masks = { WeldSetup.DefaultT, WeldSetup.CornerT, WeldSetup.DefaultL, WeldSetup.AllViews };
+            for (int i = 0; i < masks.Length; i++)
+            {
+                uint mask = masks[i];
+                presetItems[i] = new ToolStripMenuItem(presets[i], null, (s, e) => SelectViews(-1, mask));
+                fusion.Items.Add(presetItems[i]);
+            }
+            fusion.Items.Add(new ToolStripSeparator());
+            for (int i = 0; i < WeldSetup.ViewNames.Length; i++)
+            {
+                uint bit = 1u << i;
+                fusionItems[i] = new ToolStripMenuItem(WeldSetup.ViewNames[i], null, (s, e) => SelectViews(-1, Fused ^ bit));
+                fusion.Items.Add(fusionItems[i]);
+            }
+            // 只拦勾选项触发的关闭；键盘 Esc、点菜单外、选单视图仍正常关闭。
+            ToolStripDropDownClosingEventHandler keepChecks = (s, e) =>
+            {
+                if (e.CloseReason == ToolStripDropDownCloseReason.ItemClicked && fusion.Visible &&
+                    fusionItems.Any(item => item.Selected)) e.Cancel = true;
+            };
+            fusion.Closing += keepChecks;
+            menu.Closing += keepChecks;
+
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add(new ToolStripMenuItem("单视图直看") { Enabled = false });
+            void Singles(string group, params int[] ids)
+            {
+                var sub = Submenu(group);
+                foreach (int id in ids)
+                {
+                    singleItems[id] = new ToolStripMenuItem(WeldSetup.ViewNames[id], null, (s, e) => SelectViews(id));
+                    sub.Items.Add(singleItems[id]);
+                }
+            }
+            Singles("直射", 0, 1, 6);
+            Singles("半跨与转换", 10, 9, 8, 2, 3, 4, 5, 7);
+            Singles("全跨", 20, 19, 17, 18, 16, 15, 14, 13, 12, 11);
+            return menu;
+        }
+
+        void SelectViews(int single, uint? mask = null)
+        {
+            if (mask == 0) return;
+            setup.SingleView = single;
+            if (mask.HasValue) { setup.FusionMask = mask.Value; noFusion = false; }
+            MarkModified();
+            ApplyViews();
+        }
+
+        /// <summary>参与融合的集合换成 mask（0 = 一个都不选，只在小图墙上），大图回到融合。</summary>
+        void SetFusion(uint mask)
+        {
+            noFusion = mask == 0;
+            if (mask != 0) setup.FusionMask = mask;
+            setup.SingleView = -1;
+            MarkModified();
+            ApplyViews();
+        }
+
+        /// <summary>勾选 / 单看变了：手里有这一帧的分图（小图墙）就在内存里逐像素取大立即换图（不调内核，实时、手动都一样）；没有就要重算。</summary>
+        void ApplyViews()
+        {
+            SyncViewMenu();
+            UndtResult r = result;
+            if (r != null && r.Views != null && !stale) { result = r.Fuse(ShownViews); Redraw(); return; }
+            Recompute();
+        }
+
+        void SyncViewMenu()
+        {
+            if (fusionMode == null) return;
+            bool multi = modeSeg.Selected == 2;
+            viewButton.Visible = layoutSeg.Visible = multi;
+            allButton.Visible = GridOn;
+            viewButton.Text = (noFusion && setup.Single < 0 ? "融合 (0)" : setup.ViewSummary) + " ⌄";
+            viewButton.Size = new Size(TextRenderer.MeasureText(viewButton.Text, viewButton.Font).Width + Theme.Px(16), Theme.CtlH);
+            allButton.Text = Fused == setup.LegalViews ? "全不选" : "全选";
+            fusionMode.Checked = setup.Single < 0;
+            uint mask = Fused, legal = setup.LegalViews;
+            for (int i = 0; i < fusionItems.Length; i++)
+            {
+                uint bit = 1u << i;
+                fusionItems[i].Checked = (mask & bit) != 0;
+                fusionItems[i].Enabled = mask != bit;
+                fusionItems[i].Visible = singleItems[i].Visible = (legal & bit) != 0;   // 接触式只有 L-L、L-LL、LL-LL
+                singleItems[i].Checked = setup.Single == i;
+            }
+            for (int i = 0; i < presetItems.Length; i++) presetItems[i].Visible = setup.HasWedge || i == 2;
+            bool mx = multi && !setup.AllModes && (ShownViews & ~(setup.WaveIn == "T" ? WeldSetup.DefaultT : WeldSetup.DefaultL)) != 0;
+            if (mx != mixed) { mixed = mx; UpdateState(); RefreshMessages(); }
+        }
+
+        // S 扫才有「包络 | 射频」；声场只按每帧归一（没有参考孔）；多视图才有「单图 | 小图墙」
+        void ApplyMode()
+        {
+            int m = modeSeg.Selected;
+            SetLayout();
+            dispSeg.Visible = m == 0;
+            gainSeg.Visible = m < 3;
+            ascan.EmptyText = m == 3 ? "声场没有 A 扫" : "A 扫";
+        }
+
+        /// <summary>小图墙开 / 关：只是截面那一格左右分栏（左小图、右大图），三维和窗口其它部分不动。关的时候「全不选」那种空融合退回原来的勾选。</summary>
+        void SetLayout()
+        {
+            bool on = GridOn;
+            if (!on) noFusion = false;
+            SyncViewMenu();
+            if (imgSplit == null || imgSplit.Panel1Collapsed == !on) return;
+            Ios.Relayout(this, () => { imgSplit.Panel1Collapsed = !on; OrientGrid(true); }, false);
+            ShowGrid();
+        }
+
+        /// <summary>小图墙开着时截面那一格怎么分：小图墙在左、大图在右，还是小图墙在上、大图在下 —— 按融合大图能画多大挑
+        /// （宽扁的焊缝截面上下分，高瘦的锻件左右分；三维开着、截面那一格又高又窄时也是上下分）。split：方向没变也把分隔条放回正中。</summary>
+        void OrientGrid(bool split = false)
+        {
+            if (!GridOn || imgSplit.Width < Theme.Px(200) || imgSplit.Height < Theme.Px(200)) return;
+            double[] a = setup.Area;
+            double sw = a[1] - a[0], sh = a[3] + 5 - setup.WedgeAt(0).Min(p => p[1]);   // 和 WeldView 画的范围一样：上面留出楔块
+            double side = Math.Min(imgSplit.Width / 2.0 / sw, imgSplit.Height / sh), stack = Math.Min(imgSplit.Width / sw, imgSplit.Height / 2.0 / sh);
+            Orientation o = stack > side ? Orientation.Horizontal : Orientation.Vertical;
+            if (o == imgSplit.Orientation && !split) return;
+            imgSplit.Orientation = o;
+            imgSplit.SplitterDistance = (o == Orientation.Vertical ? imgSplit.Width : imgSplit.Height) / 2;   // 分隔条能拖
+        }
+
+        internal void ToggleMax(int which) { maxed = maxed == which ? -1 : which; ShowPanes(); }
+
+        /// <summary>哪几块收起：放大的那块占满结果区，模型树、属性面板也收起（抽屉留着，A 扫照样联动）；没放大时三维按开关。</summary>
+        void ShowPanes()
+        {
+            bool side = maxed < 0, v2 = maxed != 1, v3 = maxed == 1 || maxed < 0 && show3d;
+            Ios.Relayout(this, () => { Collapse(cols, !side, false); Collapse(inner, !side, false); Collapse(viewSplit, !v2, !v3); PlaceViews(); }, false);
+            if (Visible) BeginInvoke((Action)scene.Fit);
+        }
+
+        /// <summary>两边各收不收起。两边不能同时收起：先展开要展开的那边，再收。</summary>
+        static void Collapse(SplitContainer sp, bool p1, bool p2)
+        {
+            if (!p1) sp.Panel1Collapsed = false;
+            if (!p2) sp.Panel2Collapsed = false;
+            if (p1) sp.Panel1Collapsed = true;
+            if (p2) sp.Panel2Collapsed = true;
+        }
+
+        bool placedViews;
+
+        // 截面 | 三维第一次两边都在时：截面占 58%
+        void PlaceViews()
+        {
+            if (placedViews || !laidOut || viewSplit.Panel1Collapsed || viewSplit.Panel2Collapsed || viewSplit.Width < Theme.Px(300)) return;
+            viewSplit.Panel1MinSize = viewSplit.Panel2MinSize = Theme.Px(120);
+            viewSplit.SplitterDistance = viewSplit.Width * 58 / 100;
+            placedViews = true;
+        }
+
+        // ---------------- 结果 → 画面、读数 ----------------
+
+        /// <summary>当前帧没有结果（失败）：撤下图像和全部读数，不留旧帧的测量值。</summary>
+        void ClearResult(string why)
+        {
+            result = null;
+            stale = view.Stale = ascan.Stale = false;
+            view.InSection = null;
+            view.EmptyText = why;
+            view.SetResult(null, false, double.NaN, rangeBox.Value);
+            ascan.SetTrace(null, 0, 1, false);
+            scene.SetLayer(Scene3D.Result, null);
+            ShowGrid();
+            stateBar.SetReadout(null, null, -1);
+            drawer.SetReadout(null, null, -1);
+            drawer.Title = "A 扫";
+            BuildFlaws();
+        }
+
+        double Reference(UndtResult r)
+        {
+            UndtResult v;
+            return r.Mode != "beam_field" && refs.TryGetValue(setup.ReferenceKey(r.Mode), out v) ? v.PeakValue : double.NaN;
+        }
+
+        /// <summary>结果或显示方式变了：截面图、A 扫、三维里的截面贴图、读数。</summary>
+        void Redraw()
+        {
+            UndtResult r = result;
+            if (r == null) return;
+            double reference = Reference(r);
+            view.RfMode = r.Kind == "rf";
+            view.SetResult(r, view.RfMode, FixedGain && r.Mode != "beam_field" ? reference : double.NaN, rangeBox.Value);
+            view.ValueAtCursor = CursorValue;
+            if (double.IsNaN(view.CursorX)) { view.CursorX = r.PeakX * 1e3; view.CursorZ = r.PeakZ * 1e3; }
+            if (r.AscanRf != null) ascan.SetTrace(r.AscanRf, r.AscanT0 * 1e6, r.AscanDt * 1e6, stale, r.AscanEnv);   // 采集窗起点自动（t0 > 0）：时间轴从 AscanT0 起
+            else ascan.SetTrace(null, 0, 1, false);
+            LinkAscan();
+            SetSection();
+            ShowGrid();
+            drawer.Invalidate();
+        }
+
+        /// <summary>小图墙：当前帧的分图（只画 z ≤ T 那几行，多视图 z > T 都是 NaN）、哪些参与融合、动态范围。没开或没有分图时清空。</summary>
+        void ShowGrid()
+        {
+            UndtResult r = result;
+            if (!GridOn || r == null || r.Views == null) { grid.SetData(null, 0, 0, null, null, 0); return; }
+            OrientGrid();   // 工件换了（截面宽扁 ↔ 高瘦）
+            int rows = 0;
+            while (rows < r.NZ && r.Z0 + rows * r.DZ <= r.T + 1e-12) rows++;
+            if (rows < 2) rows = r.NZ;
+            uint m = Fused;
+            grid.SetData(r.Views, r.NX, rows, r.ViewIds.Select(b => WeldSetup.ViewNames[b]).ToArray(), r.ViewIds.Select(b => (m & (1u << b)) != 0).ToArray(), rangeBox.Value);
+        }
+
+        /// <summary>光标处的读数：包络 dB（固定增益相对参考孔，归一相对这一帧最大值）；射频是相对参考孔的幅值。过期的图不给读数。</summary>
+        double CursorValue(double x, double z)
+        {
+            UndtResult r = result;
+            if (r == null || stale) return double.NaN;
+            double v = r.ValueAt(x / 1e3, z / 1e3), reference = FixedGain && r.Mode != "beam_field" ? Reference(r) : double.NaN;
+            if (double.IsNaN(v)) return double.NaN;
+            if (double.IsNaN(reference)) reference = r.MaxAbs;
+            return r.Kind == "rf" ? v / reference : 20 * Math.Log10(Math.Max(1e-30, Math.Abs(v)) / reference);
+        }
+
+        /// <summary>截面光标的深度 → 所选声线上那一深度的 A 扫时刻（内核给的声线表）。</summary>
+        void LinkAscan()
+        {
+            UndtResult r = result;
+            if (r != null && r.RayT != null && !double.IsNaN(view.CursorZ))
+            {
+                ascan.CursorTime = r.TimeAtDepth(view.CursorZ / 1e3) * 1e6;
+                ascan.Invalidate();
+                if (!drawer.Open) drawer.Invalidate(new Rectangle(0, 0, drawer.Width, Drawer.StripH));   // 收起时迷你条上的光标
+            }
+            ShowInfo();
+        }
+
+        double RealDepth(double z) { return z <= setup.T ? z : 2 * setup.T - z; }
+
+        // 读数：结果区状态条右边是峰值（灰字标签 + 蓝色关键值）；抽屉标签条右边是 A 扫光标的深度、时刻、幅值
+        void ShowInfo()
+        {
+            UndtResult r = result;
+            if (r == null) return;
+            double reference = Reference(r);
+            Func<double, string> mm = d => Theme.Num(d, "0.0");
+            if (r.Views != null && !(r.PeakValue > 0)) stateBar.SetReadout(new[] { "" }, new[] { "一个视图都没选（点小图勾选）" }, -1);
+            else if (r.Mode == "beam_field") stateBar.SetReadout(new[] { "峰值深度", "x" }, new[] { mm(RealDepth(r.PeakZ * 1e3)) + " mm", mm(r.PeakX * 1e3) + " mm" }, 0);
+            else if (!double.IsNaN(reference) && r.Kind != "rf")
+                stateBar.SetReadout(new[] { "峰值", "x", "z" }, new[] { Theme.Num(20 * Math.Log10(r.PeakValue / reference), "+0.0;-0.0") + " dB", mm(r.PeakX * 1e3), mm(r.PeakZ * 1e3) + " mm" }, 0);
+            else stateBar.SetReadout(new[] { "峰值 x", "z" }, new[] { mm(r.PeakX * 1e3), mm(r.PeakZ * 1e3) + " mm" }, -1);
+            if (r.AscanRf == null) { drawer.Title = "A 扫"; drawer.SetReadout(null, null, -1); return; }
+            drawer.Title = "A 扫 " + Theme.Num(r.Angle, "0.#") + "°";
+            double t = ascan.CursorTime;
+            if (double.IsNaN(t) || double.IsNaN(view.CursorZ)) { drawer.SetReadout(null, null, -1); return; }
+            double v = CursorValue(view.CursorX, view.CursorZ);
+            if (double.IsNaN(v)) drawer.SetReadout(new[] { "深度", "" }, new[] { mm(RealDepth(view.CursorZ)) + " mm", Theme.Num(t, "0.00") + " µs" }, 0);
+            else drawer.SetReadout(new[] { "深度", "", "幅值" }, new[] { mm(RealDepth(view.CursorZ)) + " mm", Theme.Num(t, "0.00") + " µs", r.Kind == "rf" ? Theme.Num(v, "0.00") : Theme.Num(v, "0.0") + " dB" }, 0);
+        }
+    }
+}

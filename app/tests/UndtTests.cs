@@ -36,6 +36,7 @@ static class UndtTests
         Pieces();
         Contact();
         Validation();
+        Edits();
         Config();
         Live();
         Live3();
@@ -323,6 +324,39 @@ static class UndtTests
         Check(new WeldSetup { Piece = "pipe" }.Validate().Contains("Piece") && new WeldSetup { WedgeShape = 4 }.Validate().Contains("WedgeShape") && new WeldSetup { WedgeMat = -1 }.Validate().Contains("WedgeMat"), "工件类型、楔块外形 / 材料超出范围");
         Check(new WeldSetup { D = double.NaN }.Validate().StartsWith("D ") && new WeldSetup { GridStep = double.PositiveInfinity }.Validate().StartsWith("GridStep "), "新加的数值字段也查 NaN / 无穷大");
         Check(new WeldSetup { WedgeFront = -1 }.Check() != null && new WeldSetup { Piece = "forging", T = 400, Y = 0, D = 10 }.Check().Contains("外径"), "端距不能为负、锻件外径 20 ~ 1200");
+    }
+
+    // 模型树要的：Diagnose 把问题指回该去改的节点（原因和 Check 一字不差）；缺陷的新增 / 复制 / 换类型：编号接着最大的、默认尺寸、沿焊缝范围、自动起的名字跟着类型改
+    static void Edits()
+    {
+        Func<WeldSetup, string> where = x => { Problem p = x.Diagnose(); return p == null ? "-" : p.Stage + "/" + p.Flaw; };
+        Check(where(new WeldSetup()) == "-", "默认没问题");
+        Check(where(new WeldSetup { Land = 30 }) == WeldSetup.StagePiece + "/-1" && where(new WeldSetup { ElemWidth = 1 }) == WeldSetup.StageProbe + "/-1"
+            && where(new WeldSetup { WedgeHeight = 2 }) == WeldSetup.StageProbe + "/-1" && where(new WeldSetup { A0 = 70, A1 = 40 }) == WeldSetup.StageProbe + "/-1"
+            && where(new WeldSetup { AutoGrid = false, GridStep = 0.01 }) == WeldSetup.StageArea + "/-1", "问题指回节点：钝边 → 工件；阵元宽度、阵元伸进钢板、扇扫角度 → 探头；网格步长 → 成像范围");
+        var len = new WeldSetup { Length = 0 };
+        Check(where(len) == WeldSetup.StageFlaws + "/3" && len.Check() == len.Diagnose().Text && len.Check().StartsWith("#4 气孔"), "点状缺陷要阵元长度 > 0：指回 #4 气孔，原因和 Check 一样：" + len.Check());
+        len.Flaws[3].On = false;
+        Check(where(len) == "-", "气孔关掉就没问题了");
+
+        var a = new WeldSetup();
+        WeldFlaw pore = a.AddFlaw(Array.IndexOf(WeldFlaw.Kinds, "pore"));
+        Check(pore.Id == "#5 气孔" && pore.Type == "pore" && pore.X == 0 && pore.Z == Math.Round(a.T / 2, 1) && pore.Size == 1 && pore.Y0 == a.Y && pore.InSection(a.Y) && a.Flaws.Last() == pore,
+            "新增气孔：#5，在探头截面上");
+        WeldFlaw crack = a.AddFlaw(Array.IndexOf(WeldFlaw.Kinds, "crack"));
+        Check(crack.Id == "#6 裂纹" && crack.Size == 3 && crack.Angle == 90 && crack.Y0 == a.Y - 20 && crack.Y1 == a.Y + 20, "新增裂纹：沿焊缝以探头 y 为中心 ±20 mm");
+        WeldFlaw copy = a.CopyFlaw(0);
+        Check(copy.Id == "#7 未熔合" && copy.Type == "crack" && copy.X == a.Flaws[0].X && copy.Angle == 120 && !ReferenceEquals(copy, a.Flaws[0]) && a.Flaws.Count == 7, "复制 #1：#7 未熔合，参数一样");
+        a.Retype(crack, Array.IndexOf(WeldFlaw.Kinds, "fbh"));
+        Check(crack.Type == "fbh" && crack.Id == "#6 平底孔" && crack.Y0 == a.Y && crack.Size == 3 && crack.Angle == 0, "裂纹 → 平底孔：名字跟着改，中心取原范围中点");
+        a.Retype(crack, Array.IndexOf(WeldFlaw.Kinds, "notch"));
+        Check(crack.Type == "notch" && crack.Id == "#6 开口刻槽" && crack.Y0 == a.Y - 20 && crack.Y1 == a.Y + 20 && crack.Size == 2, "平底孔 → 刻槽：沿焊缝中心 ±20 mm");
+        a.Retype(a.Flaws[0], Array.IndexOf(WeldFlaw.Kinds, "sdh"));
+        Check(a.Flaws[0].Id == "#1 未熔合" && a.Flaws[0].Type == "sdh" && a.Flaws[0].Size == 1 && a.Flaws[0].Y0 == 180 && a.Flaws[0].Y1 == 260, "用户起的名字不动；线状 → 线状沿焊缝范围不动");
+        Check(a.Check() == null, "改完仍合理：" + a.Check());
+        var f = WeldSetup.New("forging");
+        WeldFlaw sdh = f.AddFlaw(0);
+        Check(sdh.Y0 == -20 && sdh.Y1 == 20 && f.Check() == null, "锻件（探头在圆心 y = 0）新增横通孔：沿长度 −20 ~ 20：" + sdh.Y0 + " ~ " + sdh.Y1);
     }
 
     static void Config()

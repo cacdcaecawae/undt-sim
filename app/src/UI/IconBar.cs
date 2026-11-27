@@ -1,7 +1,8 @@
-// iOS 分段控件样式的图标按钮组：浅灰圆角底，选中 / 打开的那格是白色圆角块、图标蓝色，其余灰色；悬停显示名字。
-// 三种用法：Radio（单选，比如三维显示方式）、Toggle（各自开关，比如图层）、Action（点一下做一件事，比如视角、卡片标题栏的导出 / 打开文件夹）。
-// Segmented 是文字版的单选分段控件（设置区的三页）。
-// 两种都能收起（IFoldable）：卡片标题栏放不下时只剩一格 + ⌄，点开是菜单。
+// 选项控件（高 24、圆角 4，和输入框一套）：
+//   IconBar：分段样式的图标按钮组，浅灰底，选中 / 打开的那格白色块、图标蓝色；悬停显示名字。Radio（单选，三维显示方式）、Toggle（各自开关，图层）、Action（点一下做一件事，视角、导出）。
+//   Segmented：文字分段（2–3 项、经常切换的：成像模式、包络 / 射频、实时 / 手动、有无楔块）。
+//   Dropdown：下拉（低频或 4 项以上的：材料、楔块外形 / 材料、散斑档位、缺陷类型、工件类型），点开是圆角浮层菜单。
+//   ToolRow：一行工具（结果区、三维视口的工具条），放不下时把能收的（IFoldable）收成「一格 + ⌄」，点开是菜单。
 // 图标是 GDI+ 画的矢量图（Icons），跟着 DPI 缩放，不用图片文件。
 using System;
 using System.Drawing;
@@ -11,7 +12,7 @@ using System.Windows.Forms;
 
 namespace UndtSim
 {
-    /// <summary>卡片标题栏放不下时能收成「一格 + ⌄」、点开是菜单的控件（Card 来收）。</summary>
+    /// <summary>工具条放不下时能收成「一格 + ⌄」、点开是菜单的控件（ToolRow 来收）。</summary>
     interface IFoldable
     {
         bool CanFold { get; }
@@ -44,8 +45,8 @@ namespace UndtSim
             Size = new Size(icons.Length * Cell + 2 * Pad, Cell + 2 * Pad);
         }
 
-        static int Cell { get { return Theme.Px(28); } }
-        static int Pad { get { return Theme.Px(2); } }
+        static int Cell { get { return Theme.Px(24); } }
+        static int Pad { get { return 0; } }
         public int Count { get { return icons.Length; } }
 
         public bool CanFold { get { return icons.Length >= 3; } }   // 一两格收起来反而更宽
@@ -75,6 +76,8 @@ namespace UndtSim
 
         public bool IsOn(int i) { return on[i]; }
         public void SetOn(int i, bool v) { if (on[i] == v) return; on[i] = v; Invalidate(); Raise(i); }
+        /// <summary>同 SetOn，不发 Changed（代码同步界面用）。</summary>
+        public void Set(int i, bool v) { if (on[i] == v) return; on[i] = v; Invalidate(); }
 
         void Raise(int i) { var h = Changed; if (h != null && i >= 0) h(i); }
 
@@ -131,7 +134,7 @@ namespace UndtSim
         protected override void OnPaint(PaintEventArgs e)
         {
             var g = e.Graphics;
-            Theme.FillRound(g, this, ClientRectangle, Height / 2, Theme.Fill, Color.Empty);
+            Theme.FillRound(g, this, ClientRectangle, Theme.CtlRadius, kind == Kind.Action ? Parent != null ? Parent.BackColor : Theme.Panel : Theme.Fill, Color.Empty);   // 动作按钮不要灰底：一排图标像工具条，不像选项
             g.SmoothingMode = SmoothingMode.AntiAlias;
             for (int c = 0; c < (folded ? 1 : icons.Length); c++)
             {
@@ -141,19 +144,19 @@ namespace UndtSim
                 bool lit = on[i] || c == press;
                 if (on[i] || hot)
                 {
-                    var rr = new RectangleF(r.X + 0.5f, r.Y + 0.5f, r.Width - 1, r.Height - 1);
-                    using (var path = Theme.Round(rr, rr.Height / 2))
+                    var rr = new RectangleF(r.X + 2.5f, r.Y + 2.5f, r.Width - 5, r.Height - 5);
+                    using (var path = Theme.Round(rr, Theme.Px(3)))
                     {
                         if (on[i] && !(folded && hot))
                         {
-                            using (var sh = Theme.Round(new RectangleF(rr.X, rr.Y + 1, rr.Width, rr.Height), rr.Height / 2))   // 一点点投影
+                            using (var sh = Theme.Round(new RectangleF(rr.X, rr.Y + 1, rr.Width, rr.Height), Theme.Px(3)))   // 一点点投影
                             using (var b = new SolidBrush(Color.FromArgb(18, 0, 0, 0))) g.FillPath(b, sh);
                             using (var b = new SolidBrush(Color.White)) g.FillPath(b, path);
                         }
-                        else using (var b = new SolidBrush(ControlPaint.Dark(Theme.Fill, c == press ? 0.12f : 0.06f))) g.FillPath(b, path);
+                        else using (var b = new SolidBrush(Theme.Shade(Theme.Fill, c == press ? 0.1f : 0.05f))) g.FillPath(b, path);
                     }
                 }
-                float s = Theme.Px(16);
+                float s = Theme.Px(14);
                 Rectangle cr = CellRect(c);
                 var ir = new RectangleF(cr.X + (cr.Width - s) / 2, cr.Y + (cr.Height - s) / 2, s, s);
                 icons[i](g, ir, on[i] ? Theme.Accent : lit ? Theme.Text : Theme.Axis, on[i]);
@@ -165,8 +168,8 @@ namespace UndtSim
         protected override void Dispose(bool disposing) { if (disposing) tip.Dispose(); base.Dispose(disposing); }
     }
 
-    /// <summary>文字分段控件（设置区的「工件 / 探头 / 缺陷」）：和 IconBar 同款，选中那格白色圆角块 + 粗体字；
-    /// SetDot(i) 为真时那格字的右上角一个橙色小圆点（这页有和模板不一样的参数）。</summary>
+    /// <summary>文字分段控件（2–3 项、经常切换的选项）：和 IconBar 同款，选中那格白色块；
+    /// SetDot(i) 为真时那格字的右上角一个橙色小圆点。</summary>
     class Segmented : Control, IFoldable
     {
         readonly string[] items;
@@ -181,11 +184,17 @@ namespace UndtSim
             this.items = items;
             dots = new bool[items.Length];
             Cursor = Cursors.Hand;
-            Size = new Size(items.Length * CellW + 2 * Pad, Theme.Px(28) + 2 * Pad);
+            Size = new Size(items.Length * CellW + 2 * Pad, Theme.CtlH);
+            AccessibleRole = AccessibleRole.PageTabList;
+            AccessibleName = string.Join(" / ", items);
         }
 
-        int CellW { get { return Math.Max(Theme.Px(56), items.Max(s => TextRenderer.MeasureText(s, Theme.Bold).Width) + Theme.Px(24)); } }
+        int CellW { get { return Math.Max(Theme.Px(40), items.Max(s => TextRenderer.MeasureText(s, Theme.Body).Width) + Theme.Px(18)); } }
         static int Pad { get { return Theme.Px(2); } }
+
+        /// <summary>第 i 格的字（测试、读屏用）。</summary>
+        public string Item(int i) { return items[i]; }
+        public int Count { get { return items.Length; } }
 
         public bool CanFold { get { return true; } }
         public int FoldSaving { get { return (items.Length - 1) * CellW - Theme.Px(14); } }
@@ -213,8 +222,14 @@ namespace UndtSim
         /// <summary>选中第 i 格，不触发 Changed（代码同步界面用）。</summary>
         public void Set(int i) { if (selected != i) { selected = i; Invalidate(); } }
 
-        /// <summary>换第 i 格的字（声场模式下第三页「缺陷」换成「声场」）。</summary>
-        public void SetItem(int i, string text) { if (items[i] != text) { items[i] = text; Invalidate(); } }
+        /// <summary>换第 i 格的字（格宽跟着重算）。</summary>
+        public void SetItem(int i, string text)
+        {
+            if (items[i] == text) return;
+            items[i] = text;
+            Width = (folded ? CellW + Theme.Px(14) : items.Length * CellW) + 2 * Pad;
+            Invalidate();
+        }
 
         /// <summary>收起时点开的菜单（测试直接点里面的项）。</summary>
         internal ContextMenuStrip FoldMenu()
@@ -257,7 +272,7 @@ namespace UndtSim
         protected override void OnPaint(PaintEventArgs e)
         {
             var g = e.Graphics;
-            Theme.FillRound(g, this, ClientRectangle, Height / 2, Theme.Fill, Color.Empty);
+            Theme.FillRound(g, this, ClientRectangle, Theme.CtlRadius, Theme.Fill, Color.Empty);
             g.SmoothingMode = SmoothingMode.AntiAlias;
             int w = CellW;
             for (int c = 0; c < (folded ? 1 : items.Length); c++)
@@ -265,19 +280,19 @@ namespace UndtSim
                 int i = folded ? selected : c;   // 收起时只画选中的那格
                 var r = new RectangleF(Pad + c * w + 0.5f, Pad + 0.5f, w - 1, Height - 2 * Pad - 1);
                 if (i == selected || c == hover)
-                    using (var path = Theme.Round(r, r.Height / 2))
+                    using (var path = Theme.Round(r, Theme.Px(3)))
                     {
                         if (i == selected)
                         {
-                            using (var sh = Theme.Round(new RectangleF(r.X, r.Y + 1, r.Width, r.Height), r.Height / 2))
-                            using (var b = new SolidBrush(Color.FromArgb(18, 0, 0, 0))) g.FillPath(b, sh);
+                            using (var sh = Theme.Round(new RectangleF(r.X, r.Y + 1, r.Width, r.Height), Theme.Px(3)))
+                            using (var b = new SolidBrush(Color.FromArgb(22, 0, 0, 0))) g.FillPath(b, sh);
                             g.FillPath(Brushes.White, path);
                         }
-                        else using (var b = new SolidBrush(ControlPaint.Dark(Theme.Fill, 0.06f))) g.FillPath(b, path);
+                        else using (var b = new SolidBrush(Theme.Shade(Theme.Fill, 0.05f))) g.FillPath(b, path);
                     }
-                Font f = i == selected ? Theme.Bold : Theme.Body;
+                Font f = Theme.Body;
                 var cell = Rectangle.Round(r);
-                TextRenderer.DrawText(g, items[i], f, cell, i == selected ? Theme.Text : Theme.Label, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
+                TextRenderer.DrawText(g, items[i], f, cell, i == selected ? Theme.Text : Theme.Axis, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
                 if (dots[i])
                 {
                     float tw = TextRenderer.MeasureText(items[i], f, Size.Empty, TextFormatFlags.NoPadding).Width, d = Theme.Px(5);
@@ -289,7 +304,142 @@ namespace UndtSim
         }
     }
 
-    /// <summary>三维工具的矢量图标（在 r 里画，颜色 c）。立方体都按等轴测画：顶面、左面（正面）、右面（侧面）。</summary>
+    /// <summary>下拉（低频或 4 项以上的选项）：和输入框同款的灰底圆角块，右边 ⌄；点开是圆角浮层菜单，当前项打勾。
+    /// 键盘：↑ / ↓ 直接换上一个 / 下一个；回车、空格、F4、Alt+↓ 打开菜单。</summary>
+    class Dropdown : Control
+    {
+        readonly string[] items;
+        int selected;
+        bool hover;
+        ContextMenuStrip open;
+        public event Action<int> Changed;
+
+        public Dropdown(string[] items, int selected)
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
+            this.items = items;
+            this.selected = Math.Max(0, Math.Min(items.Length - 1, selected));
+            TabStop = true;
+            Cursor = Cursors.Hand;
+            Size = new Size(Math.Max(Theme.Px(88), items.Max(s => TextRenderer.MeasureText(s, Theme.Body).Width) + Theme.Px(30)), Theme.CtlH);
+            AccessibleRole = AccessibleRole.ComboBox;
+            base.Text = items[this.selected];
+        }
+
+        public int Count { get { return items.Length; } }
+        public string Item(int i) { return items[i]; }
+
+        /// <summary>选中第几项；代码里改也触发 Changed（同 Segmented.Selected）。</summary>
+        public int Selected
+        {
+            get { return selected; }
+            set { if (value == selected || value < 0 || value >= items.Length) return; selected = value; base.Text = items[value]; Invalidate(); var h = Changed; if (h != null) h(value); }
+        }
+
+        /// <summary>点开的菜单（测试直接点里面的项）。</summary>
+        internal ContextMenuStrip Menu()
+        {
+            var m = Ios.Menu();
+            m.ShowCheckMargin = true;
+            for (int k = 0; k < items.Length; k++)
+            {
+                int j = k;
+                var it = new ToolStripMenuItem(items[k]) { Checked = k == selected };
+                it.Click += (s, e) => Selected = j;
+                m.Items.Add(it);
+            }
+            m.MinimumSize = new Size(Width, 0);
+            return m;
+        }
+
+        void Open()
+        {
+            if (open != null) open.Dispose();
+            open = Menu();
+            open.Show(this, new Point(0, Height + Theme.Px(2)));
+        }
+
+        protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { hover = false; Invalidate(); base.OnMouseLeave(e); }
+        protected override void OnMouseDown(MouseEventArgs e) { base.OnMouseDown(e); if (e.Button == MouseButtons.Left) { Focus(); Open(); } }
+        protected override void OnGotFocus(EventArgs e) { Invalidate(); base.OnGotFocus(e); }
+        protected override void OnLostFocus(EventArgs e) { Invalidate(); base.OnLostFocus(e); }
+        protected override bool IsInputKey(Keys k) { return k == Keys.Up || k == Keys.Down || k == Keys.Enter || k == Keys.Space || base.IsInputKey(k); }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            if (e.KeyCode == Keys.F4 || e.KeyCode == Keys.Enter || e.KeyCode == Keys.Space || e.Alt && e.KeyCode == Keys.Down) { Open(); e.Handled = true; }
+            else if (e.KeyCode == Keys.Up) { Selected = Math.Max(0, selected - 1); e.Handled = true; }
+            else if (e.KeyCode == Keys.Down) { Selected = Math.Min(items.Length - 1, selected + 1); e.Handled = true; }
+            base.OnKeyDown(e);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            Theme.FillRound(g, this, ClientRectangle, Theme.CtlRadius, hover && Enabled ? Theme.Shade(Theme.Fill, 0.03f) : Theme.Fill, Focused ? Theme.Accent : Color.Empty);
+            int cw = Theme.Px(20);
+            TextRenderer.DrawText(g, items[selected], Font, new Rectangle(Theme.Px(8), 0, Width - Theme.Px(8) - cw, Height), Enabled ? Theme.Text : Theme.Muted,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            Theme.Chevron(g, Width - cw / 2f - Theme.Px(2), Height / 2f, Theme.Axis);
+        }
+
+        protected override void Dispose(bool disposing) { if (disposing && open != null) open.Dispose(); base.Dispose(disposing); }
+    }
+
+    /// <summary>一行工具（结果区、三维视口的工具条）：LeftGroup 一组靠左、RightGroup 一组靠右、竖直居中，底边一道细线（Rule）；
+    /// 放不下时从右组最右边起、再到左组，把能收的（IFoldable）依次收成「一格 + ⌄」。</summary>
+    class ToolRow : Panel
+    {
+        public readonly FlowLayoutPanel LeftGroup = Flow(), RightGroup = Flow();
+        public bool Rule = true;
+        bool placing;
+
+        public ToolRow()
+        {
+            SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            BackColor = Theme.Panel;
+            Controls.Add(LeftGroup);
+            Controls.Add(RightGroup);
+            EventHandler place = (s, e) => Place();
+            LeftGroup.SizeChanged += place;
+            RightGroup.SizeChanged += place;
+            VisibleChanged += place;   // 藏着的时候量不准（子控件 Visible 都是 false），显示出来再排一次
+        }
+
+        static FlowLayoutPanel Flow() { return new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = false, Margin = Padding.Empty, Padding = Padding.Empty }; }
+
+        protected override void OnBackColorChanged(EventArgs e) { LeftGroup.BackColor = RightGroup.BackColor = BackColor; base.OnBackColorChanged(e); }
+        protected override void OnLayout(LayoutEventArgs e) { base.OnLayout(e); Place(); }
+
+        internal void Place()
+        {
+            if (placing || Width < 10) return;
+            placing = true;
+            try
+            {
+                int pad = Theme.Px(8), room = Width - 2 * pad - Theme.Px(10);
+                var folds = RightGroup.Controls.Cast<Control>().Reverse().Concat(LeftGroup.Controls.Cast<Control>().Reverse()).Where(c => c.Visible).OfType<IFoldable>().Where(f => f.CanFold).ToList();
+                Func<int> need = () => LeftGroup.GetPreferredSize(Size.Empty).Width + RightGroup.GetPreferredSize(Size.Empty).Width;   // FlowLayoutPanel 只量 Visible 的子控件
+                int full = need() + folds.Where(f => f.Folded).Sum(f => f.FoldSaving);   // 全展开时要多宽
+                foreach (IFoldable f in folds) { bool fold = full > room; f.Folded = fold; if (fold) full -= f.FoldSaving; }
+                LeftGroup.Size = LeftGroup.GetPreferredSize(Size.Empty);
+                RightGroup.Size = RightGroup.GetPreferredSize(Size.Empty);
+                int h = Height - 1;
+                LeftGroup.Location = new Point(pad, (h - LeftGroup.Height) / 2);
+                RightGroup.Location = new Point(Math.Max(LeftGroup.Right + Theme.Px(10), Width - pad - RightGroup.Width), (h - RightGroup.Height) / 2);
+            }
+            finally { placing = false; }
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            if (Rule) using (var p = new Pen(Theme.Border)) e.Graphics.DrawLine(p, 0, Height - 1, Width, Height - 1);
+        }
+    }
+
+    /// <summary>三维工具、模型树阶段的矢量图标（在 r 里画，颜色 c）。立方体都按等轴测画：顶面、左面（正面）、右面（侧面）。</summary>
     static class Icons
     {
         // 等轴测立方体的 7 个可见顶点 + 背后那个：top 四点、底下三点
@@ -488,6 +638,43 @@ namespace UndtSim
                     float y = r.Y + r.Height * (0.24f + 0.26f * i);
                     g.DrawLine(p, r.X + r.Width * 0.12f, y, r.Right - r.Width * (i == 2 ? 0.4f : 0.12f), y);
                 }
+        }
+
+        // ---- 模型树的阶段 ----
+        /// <summary>环境：三道起伏的细波纹（晶粒散斑、噪声、底面回波这类条件）。</summary>
+        public static void Env(Graphics g, RectangleF r, Color c, bool on)
+        {
+            using (var p = P(c, 1.4f))
+                for (int k = 0; k < 3; k++)
+                {
+                    float y = r.Y + r.Height * (0.22f + 0.28f * k), a = r.Height * 0.07f;
+                    var pts = new PointF[7];
+                    for (int i = 0; i < pts.Length; i++) pts[i] = new PointF(r.X + r.Width * i / 6f, y + (i % 2 == 0 ? -a : a) * (k == 1 ? -1 : 1));
+                    g.DrawCurve(p, pts, 0.5f);
+                }
+        }
+
+        /// <summary>成像范围：带网格的方框。</summary>
+        public static void Area(Graphics g, RectangleF r, Color c, bool on)
+        {
+            var b = RectangleF.Inflate(r, -r.Width * 0.04f, -r.Height * 0.14f);
+            using (var p = P(c, 1.4f)) using (var path = Theme.Round(b, r.Width * 0.1f)) g.DrawPath(p, path);
+            using (var p = P(c, 1f))
+            {
+                for (int i = 1; i < 3; i++) g.DrawLine(p, b.X + b.Width * i / 3, b.Top, b.X + b.Width * i / 3, b.Bottom);
+                g.DrawLine(p, b.Left, b.Y + b.Height / 2, b.Right, b.Y + b.Height / 2);
+            }
+        }
+
+        /// <summary>加号（新增缺陷）。</summary>
+        public static void Plus(Graphics g, RectangleF r, Color c, bool on)
+        {
+            using (var p = P(c, 1.6f))
+            {
+                float cx = r.X + r.Width / 2, cy = r.Y + r.Height / 2, a = r.Width * 0.36f;
+                g.DrawLine(p, cx - a, cy, cx + a, cy);
+                g.DrawLine(p, cx, cy - a, cx, cy + a);
+            }
         }
 
         static PointF Mid(PointF a, PointF b) { return new PointF((a.X + b.X) / 2, (a.Y + b.Y) / 2); }

@@ -1,10 +1,9 @@
-// 界面主题：iOS 浅色配色、字体层级、DPI 缩放（Theme.Px），以及圆角按钮 / 输入行 / 标签 / 卡片等基础控件。
-// 界面配色（iOS 系统色）、字体、像素缩放，以及圆角卡片、彩色标签、圆角按钮 / 输入框、标题下拉
+// 界面主题：iOS 浅色配色、4 级字号、DPI 缩放（Theme.Px）、圆角规则，以及几个基础控件：圆角按钮、输入框外壳、开关、ⓘ 提示、结果区状态条。
+// 颜色和字体沿用 iOS，形状和密度向工程软件靠（docs\界面风格与演进路线.md 第 4 节）：控件高 24（窄屏的参数行 22）、圆角 4；
+// 面板里的图框、三维视口圆角 6；浮层（菜单、弹窗、图上的光标读数药丸）圆角 12。字号只有 4 级：标题 10 pt 粗体、正文 9 pt、辅助 8.5 pt 灰字、图上刻度 8 pt。
 using System;
-using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
-using System.Linq;
 using System.Windows.Forms;
 
 namespace UndtSim
@@ -16,7 +15,8 @@ namespace UndtSim
             Accent = Hex(0x007AFF), AccentDark = Hex(0x0062CC), Green = Hex(0x34C759), Red = Hex(0xFF3B30), Orange = Hex(0xFF9500),
             Purple = Hex(0xAF52DE), Idle = Hex(0xE5E5EA),
             WindowLine = Red, MeanLine = Red, Truth = Green, Running = Green, Band = Color.FromArgb(31, Accent), Error = Red;
-        public static readonly Color Mark = Hex(0xFF00CC);   // 三维里标正在改的参数：洋红，灰蓝试块、米色楔块、橙色声束 / 缺陷、红色聚焦点上都显眼
+        public static readonly Color Mark = Hex(0xFF00CC);   // 三维、截面里标正在改的东西：洋红，灰蓝试块、米色楔块、橙色声束 / 缺陷、红色聚焦点上都显眼
+        public static readonly Color Select = Tint(Accent);  // 选中行（模型树）的浅蓝底
 
         public static readonly Color High = Red, Low = Accent;   // 读数卡片里的最大/最小值，和云图色条两头一致（红高蓝低）
 
@@ -24,7 +24,8 @@ namespace UndtSim
         public static readonly Icon AppIcon = LoadIcon();
         static Icon LoadIcon() { using (var s = typeof(Theme).Assembly.GetManifestResourceStream("UndtSim.app.ico")) return s == null ? null : new Icon(s); }
 
-        public static Font Body, Bold, Title, Big, Unit, Small, Tick;
+        /// <summary>4 级字号：Head 窗口 / 面板标题 10 pt 粗体；Body 正文 9 pt（Bold 只给极少数强调）；Small 辅助灰字 8.5 pt（摘要、单位、小标题）；Tick 图上刻度、轴名、光标读数 8 pt。</summary>
+        public static Font Body, Bold, Head, Small, Tick;
         public static float K { get; private set; }   // 像素缩放 = 系统 DPI/96 × 字号倍数；界面里的像素常数都过 Px
 
         static Theme() { Init(1f); }
@@ -37,22 +38,27 @@ namespace UndtSim
             K = dpi / 96f * fontScale;
             Body = new Font("Microsoft YaHei UI", 9F * fontScale);
             Bold = new Font(Body, FontStyle.Bold);
-            Title = new Font("Microsoft YaHei UI", 15F * fontScale, FontStyle.Bold);
-            Big = new Font("Microsoft YaHei UI", 20F * fontScale, FontStyle.Bold);
-            Unit = new Font("Microsoft YaHei UI", 10F * fontScale);
-            Small = new Font("Microsoft YaHei UI", 8.5F * fontScale, FontStyle.Bold);
-            Tick = new Font("Microsoft YaHei UI", 8F * fontScale);   // 图上的刻度、轴名、光标读数
+            Head = new Font("Microsoft YaHei UI", 10F * fontScale, FontStyle.Bold);
+            Small = new Font("Microsoft YaHei UI", 8.5F * fontScale);
+            Tick = new Font("Microsoft YaHei UI", 8F * fontScale);
         }
 
         /// <summary>界面上显示的数：负号用「−」（U+2212，和数字一样宽，不像连字符那么短）。导出的文件、输入框里照旧是 ASCII「-」。</summary>
-        public static string Num(double v, string format) { return v.ToString(format).Replace('-', '\u2212'); }
+        public static string Num(double v, string format) { return v.ToString(format).Replace('-', '−'); }
 
         public static int Px(int v) { return (int)Math.Round(v * K); }
-        public static int Radius { get { return Px(12); } }
+
+        public static int CtlH { get { return Px(24); } }          // 按钮、输入框、分段、下拉的高
+        public static int CtlRadius { get { return Px(4); } }
+        public static int PanelRadius { get { return Px(6); } }    // 面板里的图框、三维视口
+        public static int FloatRadius { get { return Px(12); } }   // 浮层：菜单、弹窗、读数药丸
 
         static Color Hex(int rgb) { return Color.FromArgb(rgb >> 16, (rgb >> 8) & 255, rgb & 255); }
 
-        /// <summary>标签底色：同色 15% 透明度叠在白底上（不用半透明，DrawToBitmap 里也一样）。</summary>
+        /// <summary>加深一点（悬停、按下）：RGB 各乘 (1 − k)。别用 ControlPaint.Dark：它给的是「暗色」档，浅灰 EFEFF4 取 0.05 就成了 (134, 134, 172) 的灰紫。</summary>
+        public static Color Shade(Color c, float k) { return Color.FromArgb(c.A, (int)(c.R * (1 - k)), (int)(c.G * (1 - k)), (int)(c.B * (1 - k))); }
+
+        /// <summary>浅色底：同色 15% 透明度叠在白底上（不用半透明，DrawToBitmap 里也一样）。</summary>
         public static Color Tint(Color c) { return Color.FromArgb(255 - (255 - c.R) * 15 / 100, 255 - (255 - c.G) * 15 / 100, 255 - (255 - c.B) * 15 / 100); }
 
         public static GraphicsPath Round(RectangleF r, float rad)
@@ -97,81 +103,61 @@ namespace UndtSim
             }
         }
 
-        public struct Tag
-        {
-            public string Text; public Color Color;
-            public Tag(string text, Color color) { Text = text; Color = color; }
-        }
-
-        public static int TagHeight { get { return Small.Height + Px(6); } }
-
-        const TextFormatFlags TagMeasure = TextFormatFlags.NoPadding | TextFormatFlags.SingleLine;
-
-        /// <summary>标签文字的宽度 + 两边各 pad。</summary>
-        public static int TagWidth(string text, int pad) { return TextRenderer.MeasureText(text, Small, Size.Empty, TagMeasure).Width + 2 * pad; }
-
-        /// <summary>画一个彩色圆角标签（浅色底 + 同色字），返回宽度；maxRight 之外不画，放不下打省略号。
-        /// pad：字两边的空白（默认 8 px）；fill = false 只画字（标签挤不下时用）。</summary>
-        public static int DrawTag(Graphics g, Tag t, int x, int y, int maxRight, int pad = -1, bool fill = true)
-        {
-            const TextFormatFlags f = TagMeasure | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis;
-            int h = TagHeight;
-            if (pad < 0) pad = Px(8);
-            int w = Math.Min(TextRenderer.MeasureText(g, t.Text, Small, Size.Empty, TagMeasure).Width + 2 * pad, maxRight - x);
-            if (w <= 2 * pad) return 0;
-            if (fill)
-            {
-                g.SmoothingMode = SmoothingMode.AntiAlias;
-                using (var path = Round(new RectangleF(x, y, w, h), h / 2f))
-                using (var b = new SolidBrush(Tint(t.Color))) g.FillPath(b, path);
-                g.SmoothingMode = SmoothingMode.None;
-            }
-            TextRenderer.DrawText(g, t.Text, Small, new Rectangle(x + pad, y, w - 2 * pad, h), t.Color, f);
-            return w;
-        }
-
-        /// <summary>一排标签，从 x 画到 maxRight。放不下时依次：边距收紧 → 除关键读数（第 key 个）外去掉底色只留字
-        /// → 从右往左省掉非关键的（数字打省略号会看错，整个省掉；一个都不剩时才给最后那个打省略号）；关键读数保持完整，最后实在放不下才打省略号。</summary>
-        public static void DrawTags(Graphics g, IList<Tag> tags, int x, int y, int maxRight, int key = -1)
-        {
-            int n = tags.Count, room = maxRight - x;
-            if (n == 0 || room <= 0) return;
-            int[] tw = tags.Select(t => TextRenderer.MeasureText(g, t.Text, Small, Size.Empty, TagMeasure).Width).ToArray();
-            for (int level = 0; level < 3; level++)
-            {
-                int pad = Px(level == 0 ? 8 : 5), gap = Px(level == 0 ? 6 : level == 1 ? 4 : 10);
-                Func<int, bool> plain = i => level == 2 && i != key;
-                int[] w = Enumerable.Range(0, n).Select(i => tw[i] + (plain(i) ? 0 : 2 * pad)).ToArray();
-                int total = w.Sum() + gap * (n - 1);
-                if (total > room && level < 2) continue;
-                var keep = Enumerable.Repeat(true, n).ToArray();
-                int cut = -1;
-                for (int i = n - 1; i >= 0 && total > room; i--)
-                    if (i != key) { keep[i] = false; total -= w[i] + gap; cut = i; }
-                if (cut >= 0 && !keep.Contains(true)) { keep[cut] = true; w[cut] = room; }
-                for (int i = 0; i < n; i++)
-                {
-                    if (!keep[i]) continue;
-                    int used = DrawTag(g, tags[i], x, y, Math.Min(x + w[i], maxRight), plain(i) ? 0 : pad, !plain(i));
-                    if (used == 0) return;
-                    x += used + gap;
-                }
-                return;
-            }
-        }
-
-        /// <summary>小箭头 ⌄（字体里不一定有这个字，自己画），中心 (cx, cy)。</summary>
-        public static void Chevron(Graphics g, float cx, float cy, Color c)
+        /// <summary>小箭头 ⌄（字体里不一定有这个字，自己画），中心 (cx, cy)；up = ⌃。</summary>
+        public static void Chevron(Graphics g, float cx, float cy, Color c, bool up = false)
         {
             SmoothingMode old = g.SmoothingMode;
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            using (var p = new Pen(c, Math.Max(1.5f, K * 1.8f)) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
-                g.DrawLines(p, new[] { new PointF(cx - Px(4), cy - Px(2)), new PointF(cx, cy + Px(2)), new PointF(cx + Px(4), cy - Px(2)) });
+            float d = up ? -Px(2) : Px(2);
+            using (var p = new Pen(c, Math.Max(1.5f, K * 1.6f)) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+                g.DrawLines(p, new[] { new PointF(cx - Px(4), cy - d), new PointF(cx, cy + d), new PointF(cx + Px(4), cy - d) });
             g.SmoothingMode = old;
+        }
+
+        const TextFormatFlags One = TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix;
+
+        /// <summary>一排读数「灰字标签 值  灰字标签 值 …」（标签可空），第 key 个值蓝色、其余正文色；从 x 往右画到 maxRight 为止（放不下的整段不画，数字打省略号会看错）。
+        /// right = true：整排右对齐到 maxRight。返回实际宽度。结果区状态条、底部抽屉共用。</summary>
+        public static int DrawReadout(Graphics g, string[] labels, string[] values, int key, int x, int y, int h, int maxRight, bool right = false)
+        {
+            if (values == null || values.Length == 0) return 0;
+            int gap = Px(14), n = values.Length;
+            var lw = new int[n]; var vw = new int[n];
+            int total = 0, fit = 0;
+            for (int i = 0; i < n; i++)
+            {
+                Measure(labels[i], values[i], out lw[i], out vw[i]);
+                int w = total + (i > 0 ? gap : 0) + lw[i] + vw[i];
+                if (x + w > maxRight) break;
+                total = w; fit = i + 1;
+            }
+            int cx = right ? maxRight - total : x;
+            for (int i = 0; i < fit; i++)
+            {
+                if (i > 0) cx += gap;
+                if (lw[i] > 0) { TextRenderer.DrawText(g, labels[i], Body, new Rectangle(cx, y, lw[i], h), Muted, One); cx += lw[i]; }
+                TextRenderer.DrawText(g, values[i], Body, new Rectangle(cx, y, vw[i] + 1, h), i == key ? Accent : Text, One);
+                cx += vw[i];
+            }
+            return total;
+        }
+
+        /// <summary>一排读数全画出来要多宽（DrawReadout 同样的量法）。</summary>
+        public static int ReadoutWidth(string[] labels, string[] values)
+        {
+            int total = 0;
+            for (int i = 0; values != null && i < values.Length; i++) { int l, v; Measure(labels[i], values[i], out l, out v); total += (i > 0 ? Px(14) : 0) + l + v; }
+            return total;
+        }
+
+        static void Measure(string label, string value, out int lw, out int vw)
+        {
+            lw = string.IsNullOrEmpty(label) ? 0 : TextRenderer.MeasureText(label, Body, Size.Empty, One).Width + Px(4);
+            vw = TextRenderer.MeasureText(value, Body, Size.Empty, One).Width;
         }
     }
 
-    /// <summary>圆角按钮：fill/fore 由调用方定（主操作蓝底白字，次要灰底黑字）；Icon 是字前面的小图标（和字同色，一起居中）。</summary>
+    /// <summary>圆角按钮（高 24、圆角 4）：fill/fore 由调用方定（主操作蓝底白字，次要灰底黑字）；Icon 是字前面的小图标（和字同色，一起居中）。</summary>
     class RButton : Button
     {
         public Color FillColor = Theme.Accent, TextColor = Color.White;
@@ -179,20 +165,22 @@ namespace UndtSim
         IconBar.IconPainter icon;
 
         public IconBar.IconPainter Icon { get { return icon; } set { icon = value; Invalidate(); } }
-        static int IconSize { get { return Theme.Px(11); } }
+        static int IconSize { get { return Theme.Px(10); } }
         static int IconGap { get { return Theme.Px(6); } }
 
         public RButton()
         {
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
-            Font = Theme.Bold;
+            Font = Theme.Body;
+            Height = Theme.CtlH;
+            AutoSizeMode = AutoSizeMode.GrowAndShrink;   // AutoSize 时按字宽，不留系统按钮默认的 75 px
             Cursor = Cursors.Hand;
         }
 
         public override Size GetPreferredSize(Size proposedSize)
         {
             Size s = TextRenderer.MeasureText(Text, Font);
-            return new Size(s.Width + Theme.Px(28) + (icon != null ? IconSize + IconGap : 0), s.Height + Theme.Px(12));
+            return new Size(s.Width + Theme.Px(16) + (icon != null ? IconSize + IconGap : 0), Theme.CtlH);
         }
 
         protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); base.OnMouseEnter(e); }
@@ -200,8 +188,8 @@ namespace UndtSim
 
         protected override void OnPaint(PaintEventArgs e)
         {
-            Color fill = !Enabled ? Theme.Idle : hover ? ControlPaint.Dark(FillColor, 0.05f) : FillColor;
-            Theme.FillRound(e.Graphics, this, ClientRectangle, Theme.Px(10), fill, Color.Empty);
+            Color fill = !Enabled ? Theme.Idle : hover ? Theme.Shade(FillColor, 0.06f) : FillColor;
+            Theme.FillRound(e.Graphics, this, ClientRectangle, Theme.CtlRadius, fill, Color.Empty);
             Color fore = Enabled ? TextColor : Theme.Muted;
             if (icon == null)
             {
@@ -218,7 +206,7 @@ namespace UndtSim
         }
     }
 
-    /// <summary>圆角输入框外壳：灰底圆角，里面放无边框的 TextBox；正在输入（有焦点）时描蓝边。
+    /// <summary>圆角输入框外壳（高 24、圆角 4）：灰底，里面放无边框的 TextBox；正在输入（有焦点）时描蓝边。
     /// Pending（和模板不一样）时数字变橙色；Plain（算出来的值，只读）不画灰底，只是一行灰字。</summary>
     class Field : Panel
     {
@@ -232,6 +220,7 @@ namespace UndtSim
             this.plain = plain;
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
             BackColor = plain ? Theme.Panel : Theme.Fill;
+            Height = Theme.CtlH;
             box.BorderStyle = BorderStyle.None;
             box.Font = Theme.Body;   // 外壳高度按界面字体算（不按系统默认字体）
             box.BackColor = BackColor;
@@ -241,6 +230,7 @@ namespace UndtSim
             box.TextChanged += (s, e) => Invalidate();
             box.GotFocus += (s, e) => Invalidate();
             box.LostFocus += (s, e) => Invalidate();
+            box.EnabledChanged += (s, e) => { box.BackColor = BackColor; box.ForeColor = box.Enabled ? (plain ? Theme.Muted : Theme.Text) : Theme.Muted; };
             Resize += (s, e) => Layout2();
             box.Resize += (s, e) => Layout2();
             Click += (s, e) => box.Focus();
@@ -256,165 +246,151 @@ namespace UndtSim
 
         void Layout2()
         {
-            int px = Theme.Px(8);
+            int px = Theme.Px(7);
             Box.SetBounds(px, (Height - Box.Height) / 2, Math.Max(10, Width - 2 * px), Box.Height);
         }
 
-        public override Size GetPreferredSize(Size proposedSize) { return new Size(Width, Box.Height + Theme.Px(10)); }
+        public override Size GetPreferredSize(Size proposedSize) { return new Size(Width, Theme.CtlH); }
 
         protected override void OnPaint(PaintEventArgs e)
         {
-            Theme.FillRound(e.Graphics, this, ClientRectangle, Theme.Px(8), BackColor, !plain && (Box.Focused || Typing) ? Theme.Accent : Color.Empty);
+            Theme.FillRound(e.Graphics, this, ClientRectangle, Theme.CtlRadius, BackColor, !plain && (Box.Focused || Typing) ? Theme.Accent : Color.Empty);
         }
     }
 
-    /// <summary>彩色标签当 Label 用（顶栏消息、帧率、插值步长）：Text 照常读写，Color 定颜色；宽度不够时打省略号。</summary>
-    class TagLabel : Label
+    /// <summary>开关（缺陷启用、底面回波、混响、电子噪声、自动适配…）：蓝色圆角底 = 开，灰 = 关；点一下或空格切换。</summary>
+    class OnOff : Control
     {
-        Color color = Theme.Accent;
+        bool on;
+        public event Action Changed;
 
-        public TagLabel()
+        public OnOff()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
+            Size = new Size(Theme.Px(30), Theme.Px(17));
+            Cursor = Cursors.Hand;
+            TabStop = true;
+            AccessibleRole = AccessibleRole.CheckButton;
+        }
+
+        public bool On { get { return on; } set { on = value; Invalidate(); } }
+
+        /// <summary>切换并发 Changed（点、空格；测试也走这里）。</summary>
+        internal void Flip() { on = !on; Invalidate(); if (Changed != null) Changed(); }
+
+        protected override void OnClick(EventArgs e) { base.OnClick(e); Focus(); Flip(); }
+        protected override bool IsInputKey(Keys k) { return k == Keys.Space || base.IsInputKey(k); }
+        protected override void OnKeyDown(KeyEventArgs e) { if (e.KeyCode == Keys.Space) { Flip(); e.Handled = true; } base.OnKeyDown(e); }
+        protected override void OnGotFocus(EventArgs e) { Invalidate(); base.OnGotFocus(e); }
+        protected override void OnLostFocus(EventArgs e) { Invalidate(); base.OnLostFocus(e); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            using (var b = new SolidBrush(Parent != null ? Parent.BackColor : Theme.Panel)) g.FillRectangle(b, ClientRectangle);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            var r = new RectangleF(0.5f, 0.5f, Width - 1, Height - 1);
+            using (var p = Theme.Round(r, r.Height / 2)) using (var b = new SolidBrush(on ? Theme.Accent : Theme.Line)) g.FillPath(b, p);
+            if (Focused) using (var p = Theme.Round(r, r.Height / 2)) using (var pen = new Pen(Theme.AccentDark, Math.Max(1f, Theme.K))) g.DrawPath(pen, p);
+            float d = r.Height - Theme.Px(4), x = on ? r.Right - d - Theme.Px(2) : r.Left + Theme.Px(2);
+            g.FillEllipse(Brushes.White, x, r.Top + Theme.Px(2), d, d);
+        }
+    }
+
+    /// <summary>参数名后面的 ⓘ：悬停显示说明（临界角、实际采样率这类不该占参数行的灰字）。说明现取（参数变了跟着变）。</summary>
+    class Tip : Control
+    {
+        readonly ToolTip tip = new ToolTip { InitialDelay = 150, AutoPopDelay = 30000 };
+        internal readonly Func<string> Explain;
+
+        public Tip(Func<string> explain)
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
+            Explain = explain;
+            Size = new Size(Theme.Px(14), Theme.Px(14));
+            AccessibleRole = AccessibleRole.HelpBalloon;
+        }
+
+        protected override void OnMouseEnter(EventArgs e) { string t = Explain(); AccessibleDescription = t; tip.SetToolTip(this, t); base.OnMouseEnter(e); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            using (var b = new SolidBrush(Parent != null ? Parent.BackColor : Theme.Panel)) g.FillRectangle(b, ClientRectangle);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var p = new Pen(Theme.Muted, Math.Max(1f, Theme.K))) g.DrawEllipse(p, 0.5f, 0.5f, Width - 2, Height - 2);
+            float cx = (Width - 1) / 2f;
+            using (var b = new SolidBrush(Theme.Muted))
+            {
+                float d = Math.Max(1.6f, Theme.K * 1.6f);
+                g.FillEllipse(b, cx - d / 2, Height * 0.22f, d, d);
+                g.FillRectangle(b, cx - d / 2, Height * 0.40f, d, Height * 0.34f);
+            }
+        }
+
+        protected override void Dispose(bool disposing) { if (disposing) tip.Dispose(); base.Dispose(disposing); }
+    }
+
+    /// <summary>结果区底下的状态条：左边状态（「实时 · GPU · 28 ms · 最新」，各段自己的颜色）和一条提示（橙 / 红 / 绿字），右边读数（灰字标签 + 值，关键值蓝色）。</summary>
+    class StateBar : Control
+    {
+        string[] segs = new string[0], labels = new string[0], values = new string[0];
+        Color[] colors = new Color[0];
+        string note = "";
+        Color noteColor = Theme.Muted;
+        int key = -1;
+        const TextFormatFlags Measure = TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix;   // 量宽度不能带 EndEllipsis：按 0 宽省略，量出来只剩「…」
+        const TextFormatFlags One = Measure | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis;
+
+        public StateBar()
         {
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
-            AutoSize = false;
+            BackColor = Theme.Panel;
         }
 
-        public Color Color { get { return color; } set { if (color != value) { color = value; Invalidate(); } } }
+        /// <summary>状态（测试、读屏用）：各段用「 · 」连起来。</summary>
+        public string State { get { return string.Join(" · ", segs); } }
+        public string Note { get { return note; } }
+        public Color NoteColor { get { return noteColor; } }
+        /// <summary>读数（测试用）：「峰值 +14.8 dB · x 4.5 · z 11.8 mm」。</summary>
+        public string Readout { get { var p = new string[values.Length]; for (int i = 0; i < p.Length; i++) p[i] = (labels[i].Length > 0 ? labels[i] + " " : "") + values[i]; return string.Join(" · ", p); } }
 
-        public override Size GetPreferredSize(Size proposedSize)
+        /// <summary>状态各段和颜色（成对：文字、颜色、文字、颜色…）。</summary>
+        public void SetState(params object[] pairs)
         {
-            Size s = TextRenderer.MeasureText(Text, Theme.Small, Size.Empty, TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
-            return new Size(Text.Length == 0 ? 0 : s.Width + Theme.Px(16) + 1, Theme.TagHeight);
+            var s = new string[pairs.Length / 2]; var c = new Color[s.Length];
+            for (int i = 0; i < s.Length; i++) { s[i] = (string)pairs[2 * i]; c[i] = (Color)pairs[2 * i + 1]; }
+            if (State == string.Join(" · ", s) && c.Length == colors.Length && System.Linq.Enumerable.SequenceEqual(c, colors)) return;
+            segs = s; colors = c;
+            AccessibleName = State;
+            Invalidate();
         }
 
-        protected override void OnTextChanged(EventArgs e)
+        public void SetNote(string text, Color color) { if (text == note && color == noteColor) return; note = text ?? ""; noteColor = color; Invalidate(); }
+
+        public void SetReadout(string[] l, string[] v, int keyIndex)
         {
-            base.OnTextChanged(e);
-            if (Dock == DockStyle.None) Size = GetPreferredSize(Size.Empty);
+            labels = l ?? new string[0]; values = v ?? new string[0]; key = keyIndex;
             Invalidate();
         }
 
         protected override void OnPaint(PaintEventArgs e)
         {
-            using (var b = new SolidBrush(Parent != null ? Parent.BackColor : Theme.Back)) e.Graphics.FillRectangle(b, ClientRectangle);
-            if (Text.Length > 0) Theme.DrawTag(e.Graphics, new Theme.Tag(Text, color), 0, (Height - Theme.TagHeight) / 2, Width);
-        }
-    }
-
-    /// <summary>内容卡片：白底圆角；标题栏 = 粗体标题 + 彩色标签（Info 按「 · 」分段，每段一个标签），右上角可放一个小控件。
-    /// 内容停靠在 Padding 里，和标题栏不重叠（DrawToBitmap 画重叠控件的次序是反的）。</summary>
-    class Card : Panel
-    {
-        public static int HeaderH { get { return Math.Max(Theme.Bold.Height, Theme.TagHeight) + Theme.Px(16); } }
-        const TextFormatFlags TitleFlags = TextFormatFlags.NoPadding | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine;
-        string title;
-        readonly Control headerRight;
-        bool placing;
-        int keyW;   // 关键读数标签的宽度：右上角的控件先给它让地方
-
-        /// <summary>标题（声场模式下 B 扫 / A 扫两块改叫声场 / 剖面）。</summary>
-        public string Title { get { return title; } set { if (value != title) { title = value; Place(); Invalidate(new Rectangle(0, 0, Width, HeaderH)); } } }
-        string info = "";
-
-        public Card(string title, Control headerRight = null)
-        {
-            this.title = title;
-            this.headerRight = headerRight;
-            BackColor = Theme.Panel;
-            Dock = DockStyle.Fill;
-            Margin = new Padding(Theme.Px(4));
-            int p = Theme.Px(10);
-            Padding = new Padding(p, HeaderH, p, p);
-            DoubleBuffered = true;
-            ResizeRedraw = true;
-            if (headerRight == null) return;
-            var flow = headerRight as FlowLayoutPanel;
-            if (flow != null) flow.AutoSizeMode = AutoSizeMode.GrowAndShrink;   // 里面的控件收起后跟着变窄
-            Controls.Add(headerRight);
-            EventHandler place = (s, e) => Place();
-            Resize += place;
-            VisibleChanged += place;            // 藏着的时候量不准（子控件 Visible 都是 false），显示出来再排一次
-            headerRight.SizeChanged += place;   // 右上角的控件会变宽变窄（声场模式藏起 A 扫 | 回波动态）
-        }
-
-        int TitleRight { get { return Theme.Px(14) + TextRenderer.MeasureText(title, Theme.Bold, Size.Empty, TitleFlags).Width + Theme.Px(10); } }
-
-        /// <summary>右上角的控件靠右放，放不下（要给标题和关键读数留地方）就从右往左把能收起的（三格以上的图标组、分段控件）收成「一格 + ⌄」，点开是菜单。
-        /// ponytail: 都收起还放不下时紧跟在标题后面、多出来的被卡片右边裁掉（标题不会被盖住）；真有这么窄的用法再加一个总的「更多」菜单。</summary>
-        void Place()
-        {
-            if (headerRight == null || placing) return;
-            placing = true;
-            try
-            {
-                int p = Theme.Px(10), left = TitleRight, room = Width - p - left - (keyW > 0 ? keyW + Theme.Px(8) : 0);
-                var flow = headerRight as FlowLayoutPanel;
-                List<IFoldable> folds = (flow != null ? flow.Controls.Cast<Control>() : new[] { headerRight }).OfType<IFoldable>().Where(f => f.CanFold).Reverse().ToList();
-                Func<int> need = () => flow != null ? flow.GetPreferredSize(Size.Empty).Width : headerRight.Width;   // FlowLayoutPanel 只量 Visible 的子控件
-                int full = need() + folds.Where(f => f.Folded).Sum(f => f.FoldSaving);   // 全展开时要多宽
-                foreach (IFoldable f in folds) { bool fold = full > room; f.Folded = fold; if (fold) full -= f.FoldSaving; }
-                // 收起 / 展开、里面的控件显示 / 隐藏以后，FlowLayoutPanel 自己的大小要等下一轮排版才跟上（这时 placing 挡着不再排），
-                // 就会按新宽度靠右放、却还是旧宽度，最右边那格被裁掉（B 扫标题栏切时间 / 深度、结果过期藏起切换时出现过）
-                if (flow != null) flow.Size = flow.GetPreferredSize(Size.Empty);
-                headerRight.Location = new Point(Math.Max(left, Width - need() - p), (HeaderH - headerRight.Height) / 2 + 1);
-            }
-            finally { placing = false; }
-            Invalidate(new Rectangle(0, 0, Width, HeaderH));
-        }
-
-        // 自动大小（左栏表单卡片）：内容的首选大小 + Padding（标题栏）。Panel 自己算不对停靠在上面的子控件的宽度
-        public override Size GetPreferredSize(Size proposedSize)
-        {
-            int w = 0, h = 0;
-            foreach (Control c in Controls)
-            {
-                if (c == headerRight) continue;
-                Size s = c.GetPreferredSize(Size.Empty);
-                w = Math.Max(w, s.Width + c.Margin.Horizontal);
-                h += s.Height + c.Margin.Vertical;
-            }
-            return new Size(w + Padding.Horizontal, h + Padding.Vertical);
-        }
-
-        /// <summary>标题后面的动态信息，按「 · 」分成几个彩色标签。</summary>
-        public string Info
-        {
-            get { return info; }
-            set
-            {
-                if (value == info) return;
-                info = value;
-                string[] parts = Parts();
-                int k = KeyOf(parts), w = k < 0 ? 0 : Theme.TagWidth(parts[k], Theme.Px(5));
-                if (w != keyW) { keyW = w; Place(); }
-                Invalidate(new Rectangle(0, 0, Width, HeaderH));
-            }
-        }
-
-        public Color InfoColor = Theme.Accent;
-
-        /// <summary>InfoColor 是蓝色时，只有含 InfoKey 的那段（关键读数）是蓝的，其余灰色；先设它再设 Info。null：都灰。</summary>
-        public string InfoKey;
-
-        string[] Parts() { return info.Split(new[] { " · " }, StringSplitOptions.RemoveEmptyEntries); }
-        int KeyOf(string[] parts) { return InfoColor != Theme.Accent || string.IsNullOrEmpty(InfoKey) ? -1 : Array.FindIndex(parts, s => s.Contains(InfoKey)); }
-
-        protected override void OnPaintBackground(PaintEventArgs e) { }
-
-        protected override void OnPaint(PaintEventArgs e)
-        {
             Graphics g = e.Graphics;
-            Theme.FillRound(g, this, ClientRectangle, Theme.Radius, Theme.Panel, Color.Empty);
-            int h = HeaderH, x = Theme.Px(14);
-            int tw = TextRenderer.MeasureText(g, title, Theme.Bold, Size.Empty, TitleFlags).Width;
-            TextRenderer.DrawText(g, title, Theme.Bold, new Rectangle(x, 1, tw, h), Theme.Text, TitleFlags);
-            int ix = x + tw + Theme.Px(10), right = headerRight != null ? headerRight.Left - Theme.Px(8) : Width - x;
-            string[] parts = Parts();
-            int key = KeyOf(parts);
-            bool accent = InfoColor == Theme.Accent;
-            var tags = parts.Select((s, i) => new Theme.Tag(s, !accent || i == key ? InfoColor : Theme.Axis)).ToList();
-            Theme.DrawTags(g, tags, ix, (h - Theme.TagHeight) / 2 + 1, right, key);
+            g.Clear(BackColor);
+            using (var p = new Pen(Theme.Border)) g.DrawLine(p, 0, 0, Width, 0);
+            int pad = Theme.Px(10), h = Height;
+            int rw = Theme.DrawReadout(g, labels, values, key, Width / 2, 0, h, Width - pad, true);   // 读数最多占右半边
+            int right = Width - pad - (rw > 0 ? rw + Theme.Px(16) : 0), x = pad;
+            for (int i = 0; i < segs.Length && x < right; i++)
+            {
+                string t = (i > 0 ? " · " : "") + segs[i];
+                int w = Math.Min(right - x, TextRenderer.MeasureText(g, t, Theme.Body, Size.Empty, Measure).Width + 1);
+                TextRenderer.DrawText(g, t, Theme.Body, new Rectangle(x, 0, w, h), colors[i], One);
+                x += w;
+            }
+            if (note.Length > 0 && x + Theme.Px(30) < right)
+                TextRenderer.DrawText(g, "  " + note, Theme.Body, new Rectangle(x, 0, right - x, h), noteColor, One);
         }
     }
-
 }

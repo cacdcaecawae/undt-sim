@@ -1,6 +1,6 @@
-// iOS 风格的弹窗和菜单：无边框圆角窗口（Win11 由系统圆角 + 阴影，Win10 自己描边）、自绘标题和圆形关闭按钮、
+// iOS 风格的浮层：无边框圆角窗口（Win11 由系统圆角 + 阴影，Win10 自己描边）、自绘标题和圆形关闭按钮、
 // 确认框（Ios.Confirm）、圆角菜单（Ios.Menu）。代替系统的 MessageBox、带边框的对话框和 ContextMenuStrip 默认样式。
-// 末尾是设置页可折叠的小标题（GroupHeader）。
+// 还有工作台的分隔条（SoftSplit：平时一道 1 px 细线，悬停出把手）和属性面板的细线小标题（GroupHeader）。
 using System;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -105,12 +105,12 @@ namespace UndtSim
             SendMessage(f.Handle, 0xA1, (IntPtr)2, IntPtr.Zero);   // WM_NCLBUTTONDOWN, HTCAPTION
         }
 
-        /// <summary>圆角菜单：白底、选中项浅灰圆角块、没有图标栏。</summary>
+        /// <summary>圆角菜单（浮层，系统大圆角 + 阴影）：白底、选中项浅灰圆角块、没有图标栏；勾选项画蓝色对勾，快捷键灰字。</summary>
         public static ContextMenuStrip Menu()
         {
             var m = new ContextMenuStrip { Font = Theme.Body, Renderer = new MenuRenderer(), ShowImageMargin = false, Padding = new Padding(0, Theme.Px(4), 0, Theme.Px(4)) };
             m.ItemAdded += (s, e) => { if (!(e.Item is ToolStripSeparator)) e.Item.Padding = new Padding(Theme.Px(6), Theme.Px(4), Theme.Px(10), Theme.Px(4)); };
-            m.HandleCreated += (s, e) => RoundWindow(m.Handle, true);
+            m.HandleCreated += (s, e) => RoundWindow(m.Handle);
             return m;
         }
 
@@ -148,8 +148,21 @@ namespace UndtSim
 
             protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
             {
-                e.TextColor = e.Item.Enabled ? Theme.Text : Theme.Muted;
+                var mi = e.Item as ToolStripMenuItem;
+                bool shortcut = mi != null && !string.IsNullOrEmpty(mi.ShortcutKeyDisplayString) && e.Text == mi.ShortcutKeyDisplayString;
+                e.TextColor = e.Item.Enabled && !shortcut ? Theme.Text : Theme.Muted;
                 base.OnRenderItemText(e);
+            }
+
+            // 勾选项：只画一个蓝色对勾，不画系统那个带框的高亮块
+            protected override void OnRenderItemCheck(ToolStripItemImageRenderEventArgs e)
+            {
+                Rectangle r = e.ImageRectangle;
+                float cx = r.X + r.Width / 2f, cy = r.Y + r.Height / 2f, a = Theme.Px(4);
+                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                using (var p = new Pen(Theme.Accent, Math.Max(1.5f, Theme.K * 1.7f)) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+                    e.Graphics.DrawLines(p, new[] { new PointF(cx - a, cy), new PointF(cx - a / 3, cy + a * 0.7f), new PointF(cx + a, cy - a * 0.7f) });
+                e.Graphics.SmoothingMode = SmoothingMode.None;
             }
 
             protected override void OnRenderArrow(ToolStripArrowRenderEventArgs e) { e.ArrowColor = Theme.Muted; base.OnRenderArrow(e); }
@@ -161,7 +174,7 @@ namespace UndtSim
     class Sheet : Form
     {
         protected readonly int W;
-        protected readonly Label Heading = new Label { AutoSize = true, Font = Theme.Title, ForeColor = Theme.Text, Margin = Padding.Empty };
+        protected readonly Label Heading = new Label { AutoSize = true, Font = Theme.Head, ForeColor = Theme.Text, Margin = Padding.Empty };
         protected readonly FlowLayoutPanel HeadLeft = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = Padding.Empty };
         protected readonly FlowLayoutPanel Buttons = new FlowLayoutPanel { FlowDirection = FlowDirection.RightToLeft, WrapContents = false, AutoSize = true, Margin = new Padding(0, Theme.Px(20), 0, 0) };
         protected readonly CircleButton CloseBox = new CircleButton();
@@ -236,11 +249,14 @@ namespace UndtSim
         }
     }
 
-    /// <summary>分隔条：自己处理拖动（面板跟着鼠标走，不画系统那条粗斜纹预览）；平时只是卡片之间的空隙，悬停时中间一个细圆角把手，拖动时变蓝。</summary>
+    /// <summary>分隔条：自己处理拖动（面板跟着鼠标走，不画系统那条粗斜纹预览）；平时是两块面板之间一道 1 px 细线（两边各涂成自己面板的底色），
+    /// 悬停时中间一个细圆角把手，拖动时变蓝。Fixed：不能拖（窄屏的图标条）；DragMin：拖动时左 / 上面板最窄多少（默认 Panel1MinSize）。</summary>
     class SoftSplit : SplitContainer
     {
         bool hover, drag;
         int grab;
+        public bool Fixed;
+        public int DragMin = -1;
 
         public SoftSplit()
         {
@@ -250,10 +266,11 @@ namespace UndtSim
         }
 
         bool Vertical { get { return Orientation == Orientation.Vertical; } }
+        bool CanDrag { get { return !Fixed && !Panel1Collapsed && !Panel2Collapsed; } }
 
         protected override void OnMouseDown(MouseEventArgs e)
         {
-            if (e.Button == MouseButtons.Left && SplitterRectangle.Contains(e.Location))
+            if (e.Button == MouseButtons.Left && CanDrag && SplitterRectangle.Contains(e.Location))
             {
                 grab = (Vertical ? e.X : e.Y) - SplitterDistance;
                 Capture = true;
@@ -270,11 +287,11 @@ namespace UndtSim
             if (drag)
             {
                 int max = (Vertical ? Width : Height) - Panel2MinSize - SplitterWidth;
-                int d = Math.Max(Panel1MinSize, Math.Min(max, (Vertical ? e.X : e.Y) - grab));
+                int d = Math.Max(Math.Max(Panel1MinSize, DragMin), Math.Min(max, (Vertical ? e.X : e.Y) - grab));
                 if (d != SplitterDistance) Ios.Relayout(FindForm(), () => SplitterDistance = d);
                 return;
             }
-            bool h = SplitterRectangle.Contains(e.Location);
+            bool h = CanDrag && SplitterRectangle.Contains(e.Location);
             if (h != hover) { hover = h; Invalidate(); }
             Cursor = h ? (Vertical ? Cursors.VSplit : Cursors.HSplit) : Cursors.Default;
             base.OnMouseMove(e);
@@ -307,8 +324,14 @@ namespace UndtSim
         protected override void OnPaint(PaintEventArgs e)
         {
             using (var b = new SolidBrush(BackColor)) e.Graphics.FillRectangle(b, ClientRectangle);
-            if (!hover && !drag) return;
             Rectangle s = SplitterRectangle;
+            if (Panel1Collapsed || Panel2Collapsed) return;
+            // 两半各涂成那边面板的底色，中间一道细线：看上去就是两块面板贴着、1 px 分开
+            int half = Vertical ? s.Width / 2 : s.Height / 2;
+            using (var b = new SolidBrush(Panel1.BackColor)) e.Graphics.FillRectangle(b, Vertical ? new Rectangle(s.X, s.Y, half, s.Height) : new Rectangle(s.X, s.Y, s.Width, half));
+            using (var b = new SolidBrush(Panel2.BackColor)) e.Graphics.FillRectangle(b, Vertical ? new Rectangle(s.X + half + 1, s.Y, s.Width - half - 1, s.Height) : new Rectangle(s.X, s.Y + half + 1, s.Width, s.Height - half - 1));
+            using (var p = new Pen(Theme.Border)) { if (Vertical) e.Graphics.DrawLine(p, s.X + half, s.Y, s.X + half, s.Bottom); else e.Graphics.DrawLine(p, s.X, s.Y + half, s.Right, s.Y + half); }
+            if (!hover && !drag) return;
             float len = Theme.Px(40), th = Theme.Px(4);
             var r = Vertical ? new RectangleF(s.X + (s.Width - th) / 2f, s.Y + (s.Height - len) / 2f, th, len) : new RectangleF(s.X + (s.Width - len) / 2f, s.Y + (s.Height - th) / 2f, len, th);
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
@@ -336,7 +359,7 @@ namespace UndtSim
             var g = e.Graphics;
             using (var b = new SolidBrush(Parent != null ? Parent.BackColor : Theme.Panel)) g.FillRectangle(b, ClientRectangle);
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            using (var b = new SolidBrush(hover ? ControlPaint.Dark(Theme.Fill, 0.05f) : Theme.Fill)) g.FillEllipse(b, 0, 0, Width - 1, Height - 1);
+            using (var b = new SolidBrush(hover ? Theme.Shade(Theme.Fill, 0.05f) : Theme.Fill)) g.FillEllipse(b, 0, 0, Width - 1, Height - 1);
             float c = Width / 2f, r = Width * 0.17f;
             using (var p = new Pen(Theme.Axis, Math.Max(1.5f, Theme.K * 1.6f)) { StartCap = LineCap.Round, EndCap = LineCap.Round })
             {
@@ -363,86 +386,33 @@ namespace UndtSim
         }
     }
 
-    /// <summary>日志弹窗：浅灰圆角块里放工作台的日志框（弹窗开着时仿真照样往里追加）；关掉时把日志框拿回来，不跟着弹窗销毁。</summary>
-    class LogSheet : Sheet
-    {
-        public LogSheet(TextBox log) : base("仿真日志", Theme.Px(600))
-        {
-            var box = new Panel { Size = new Size(W, Theme.Px(360)), BackColor = Theme.Fill, Padding = new Padding(Theme.Px(12)) };
-            box.Paint += (s, e) => Theme.FillRound(e.Graphics, box, box.ClientRectangle, Theme.Px(12), Theme.Fill, Color.Empty);
-            log.Dock = DockStyle.Fill;
-            log.BorderStyle = BorderStyle.None;
-            log.BackColor = Theme.Fill;
-            box.Controls.Add(log);
-            Add(box, Theme.Px(12));
-            FormClosed += (s, e) => box.Controls.Remove(log);
-            Shown += (s, e) => { log.SelectionStart = log.TextLength; log.ScrollToCaret(); };
-        }
-    }
-
-    /// <summary>设置页的小标题：粗体标题；能折叠的右边一个箭头，点一下（或聚焦后回车 / 空格）展开、折起，
-    /// 折起时箭头左边一行摘要（灰字；组里有和模板不一样的值时橙色），放不下打省略号。</summary>
+    /// <summary>属性面板的细线小标题（「── 几何 ──────」）：8.5 pt 灰字，右边一道 1 px 细线到头；Gap = 上面留的组间距。</summary>
     class GroupHeader : Control
     {
         readonly string title;
-        bool foldable, open = true, changed, rule;
-        string summary = "";
-        public event Action Toggled;
-        /// <summary>上面一道细线和上一组隔开（每页第一组不画）：展开的组下面几行和下一组的标题一样靠左，不画线分不清是哪组的。
-        /// 组间距（8）画在标题里、线在它正中：两个折起的组之间，标题离上下两道线一样远。</summary>
-        public bool Rule { get { return rule; } set { rule = value; Height = Theme.Bold.Height + Theme.Px(value ? 20 : 12); Invalidate(); } }
+        readonly int gap;
 
-        public GroupHeader(string title)
+        public GroupHeader(string title, int gap)
         {
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
             this.title = title;
+            this.gap = gap;
+            Text = title;
             AccessibleName = title;
-            Height = Theme.Bold.Height + Theme.Px(12);
+            AccessibleRole = AccessibleRole.Grouping;
+            Height = gap + Theme.Px(20);
         }
-
-        /// <summary>只有一行的组（类型、水层…）不折叠：折起来也省不了地方。</summary>
-        public bool Foldable
-        {
-            get { return foldable; }
-            set { foldable = value; TabStop = value; SetStyle(ControlStyles.Selectable, value); Cursor = value ? Cursors.Hand : Cursors.Default; AccessibleRole = value ? AccessibleRole.OutlineButton : AccessibleRole.StaticText; Invalidate(); }
-        }
-
-        public bool Open { get { return open; } set { if (open != value) { open = value; Invalidate(); } } }
-        public string Summary { get { return summary; } }
-        public bool Changed { get { return changed; } }
-        public void SetSummary(string s, bool changed) { if (s != summary || changed != this.changed) { summary = s; this.changed = changed; Invalidate(); } }
-
-        public void Toggle() { if (!foldable) return; Open = !open; var h = Toggled; if (h != null) h(); }
-
-        // 按下时先把焦点拿过来：正在改的输入框先生效（离开时提交），再折起，免得折起时藏掉有焦点的框又触发一遍参数联动
-        protected override void OnMouseDown(MouseEventArgs e) { if (foldable) Focus(); base.OnMouseDown(e); }
-        protected override void OnMouseUp(MouseEventArgs e) { if (e.Button == MouseButtons.Left && ClientRectangle.Contains(e.Location)) Toggle(); base.OnMouseUp(e); }
-        protected override bool IsInputKey(Keys k) { return k == Keys.Enter || k == Keys.Space || base.IsInputKey(k); }
-        protected override void OnKeyDown(KeyEventArgs e) { if (e.KeyCode == Keys.Enter || e.KeyCode == Keys.Space) { Toggle(); e.Handled = true; } base.OnKeyDown(e); }
-        protected override void OnGotFocus(EventArgs e) { Invalidate(); base.OnGotFocus(e); }
-        protected override void OnLostFocus(EventArgs e) { Invalidate(); base.OnLostFocus(e); }
 
         protected override void OnPaint(PaintEventArgs e)
         {
             var g = e.Graphics;
             using (var b = new SolidBrush(Parent != null ? Parent.BackColor : Theme.Panel)) g.FillRectangle(b, ClientRectangle);
-            int top = rule ? Theme.Px(8) : 0, h = Height - top;   // 标题、箭头、摘要都在线下面那段里居中
-            if (rule) using (var p = new Pen(Theme.Border)) g.DrawLine(p, 0, top / 2, Width, top / 2);
             const TextFormatFlags f = TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix;
-            const TextFormatFlags tf = TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix;   // 标题带默认的左右留白，和下面各行的名字（Label）左边对齐
-            int tw = TextRenderer.MeasureText(g, title, Theme.Bold, Size.Empty, tf).Width;
-            TextRenderer.DrawText(g, title, Theme.Bold, new Rectangle(0, top, tw, h), Focused ? Theme.Accent : Theme.Text, tf);
-            if (!foldable) return;
-            // 箭头：折起朝右、展开朝下
-            float s = Theme.Px(4), cx = Width - Theme.Px(8), cy = top + h / 2f;
-            var pts = open ? new[] { new PointF(cx - s, cy - s / 2), new PointF(cx, cy + s / 2), new PointF(cx + s, cy - s / 2) }
-                           : new[] { new PointF(cx - s / 2, cy - s), new PointF(cx + s / 2, cy), new PointF(cx - s / 2, cy + s) };
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            using (var p = new Pen(Theme.Muted, Math.Max(1.5f, Theme.K * 1.5f)) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round }) g.DrawLines(p, pts);
-            g.SmoothingMode = SmoothingMode.None;
-            if (open || summary.Length == 0) return;
-            int sx = tw + Theme.Px(10), right = Width - Theme.Px(20);
-            if (right > sx) TextRenderer.DrawText(g, summary, Theme.Body, new Rectangle(sx, top, right - sx, h), changed ? Theme.Orange : Theme.Muted, f | TextFormatFlags.Right | TextFormatFlags.EndEllipsis);
+            var r = new Rectangle(0, gap, Width, Height - gap);
+            int tw = TextRenderer.MeasureText(g, title, Theme.Small, Size.Empty, f).Width;
+            TextRenderer.DrawText(g, title, Theme.Small, r, Theme.Muted, f);
+            int y = r.Y + r.Height / 2, x = tw + Theme.Px(8);
+            if (x < Width) using (var p = new Pen(Theme.Border)) g.DrawLine(p, x, y, Width, y);
         }
     }
 }

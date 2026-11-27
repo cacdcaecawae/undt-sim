@@ -18,6 +18,7 @@ namespace UndtSim
         UndtResult res;
         Bitmap bmp;
         public int HotFlaw = -1;                                  // 正在改的缺陷：洋红粗线
+        public bool HotSurface, HotGroove, HotWedge, HotRay, HotArea;   // 正在改的工件外形 / 坡口 / 探头楔块 / 聚焦声线 / 成像范围：洋红（模型树选中的节点、有焦点的输入框）
         public double CursorX = double.NaN, CursorZ = double.NaN; // 十字光标（mm，展开坐标）
         public string EmptyText = "";
         public bool Stale;                                        // 参数 / 位置已经变了、新一帧还没回来：图像画成半透明的灰
@@ -109,7 +110,7 @@ namespace UndtSim
         }
 
         /// <summary>第 k 个缺陷在不在当前截面里：有当前帧时以内核的 in_section 为准。</summary>
-        internal bool InSectionAt(int k) { return InSection != null ? Array.IndexOf(InSection, k) >= 0 : Setup.Flaws[k].InSection(Setup.Y); }
+        internal bool InSectionAt(int k) { return InSection != null ? Array.IndexOf(InSection, k) >= 0 : k < Setup.Flaws.Count && Setup.Flaws[k].InSection(Setup.Y); }
 
         /// <summary>按真实比例：世界坐标 (mm) → 控件像素的缩放 k 和原点。</summary>
         void Map(out float k, out float ox, out float oy)
@@ -138,7 +139,7 @@ namespace UndtSim
             float pl = (float)Math.Max(x0, span[0]), pr = (float)Math.Min(x1, span[1]);   // 工件在这个截面上（成像范围里）的左右边
             RectangleF plot = ScreenRect(World), part = ScreenRect(RectangleF.FromLTRB(pl, 0, pr, (float)Math.Min(zb, 2 * T)));
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            using (var path = Theme.Round(plot, Theme.Px(10)))
+            using (var path = Theme.Round(plot, Theme.PanelRadius))
             {
                 using (var br = new SolidBrush(Dark)) g.FillPath(br, path);
                 g.SetClip(path);
@@ -157,23 +158,25 @@ namespace UndtSim
                     g.DrawImage(bmp, new[] { dst.Location, new PointF(dst.Right, dst.Top), new PointF(dst.Left, dst.Bottom) }, new RectangleF(0, 0, bmp.Width, bmp.Height), GraphicsUnit.Pixel, ia);
                 }
                 g.PixelOffsetMode = PixelOffsetMode.Default;
-                using (var path = Theme.Round(plot, Theme.Px(10))) g.SetClip(path);
+                using (var path = Theme.Round(plot, Theme.PanelRadius)) g.SetClip(path);
             }
-            // 几何：上表面、底面实线，2T 虚线（成像范围到了才画）；工件侧边（平板、锻件弦端）；坡口直射区实线、二次波区镜像虚线
+            // 几何：上表面、底面实线，2T 虚线（成像范围到了才画）；工件侧边（平板、锻件弦端）；坡口直射区实线、二次波区镜像虚线。正在改的洋红加粗
             bool mirror = zb > T + 1e-9;
             using (var solid = new Pen(Geo, 1.2f * Theme.K)) using (var dash = new Pen(Color.FromArgb(150, Geo), 1f * Theme.K) { DashStyle = DashStyle.Dash })
+            using (var mark = new Pen(Theme.Mark, 2.2f * Theme.K))
             {
-                foreach (double z in new[] { 0, T }) if (z <= zb) g.DrawLine(solid, S(pl, z), S(pr, z));
+                Pen surf = HotSurface ? mark : solid, groove = HotGroove || HotSurface ? mark : solid;
+                foreach (double z in new[] { 0, T }) if (z <= zb) g.DrawLine(surf, S(pl, z), S(pr, z));
                 if (zb >= 2 * T - 1e-9) g.DrawLine(dash, S(pl, 2 * T), S(pr, 2 * T));
                 foreach (double xs in span.Where(v => v > x0 && v < x1))
                 {
-                    g.DrawLine(solid, S(xs, 0), S(xs, Math.Min(T, zb)));
+                    g.DrawLine(surf, S(xs, 0), S(xs, Math.Min(T, zb)));
                     if (mirror) g.DrawLine(dash, S(xs, T), S(xs, Math.Min(2 * T, zb)));
                 }
                 if (s.IsWeld)
                 {
                     double[][] gr = s.Groove();
-                    g.DrawLines(solid, gr.Select(p => S(p[0], p[1])).ToArray());
+                    g.DrawLines(groove, gr.Select(p => S(p[0], p[1])).ToArray());
                     if (mirror) g.DrawLines(dash, gr.Select(p => S(p[0], 2 * T - p[1])).ToArray());
                 }
             }
@@ -199,11 +202,12 @@ namespace UndtSim
             double x = ProbeX, xe = s.ExitX(s.Angle, x), tn = Math.Tan(s.Angle * Math.PI / 180), zc = s.ElementsAt(x).Average(p => p[1]);
             PointF[] wedge = s.WedgeAt(x).Select(p => S(p[0], p[1])).ToArray();
             using (var br = new SolidBrush(Color.FromArgb(225, WedgeFill))) g.FillPolygon(br, wedge);
-            using (var pen = new Pen(WedgeLine, 1.2f * Theme.K)) g.DrawPolygon(pen, wedge);
+            using (var pen = HotWedge ? new Pen(Theme.Mark, 2.2f * Theme.K) : new Pen(WedgeLine, 1.2f * Theme.K)) g.DrawPolygon(pen, wedge);
             float r = Math.Max(1.5f, 1.2f * Theme.K);
             using (var br = new SolidBrush(Dark)) foreach (double[] el in s.ElementsAt(x)) { PointF c = S(el[0], el[1]); g.FillEllipse(br, c.X - r, c.Y - r, 2 * r, 2 * r); }
-            using (var pen = new Pen(Color.FromArgb(230, Color.White), 1.2f * Theme.K) { DashStyle = DashStyle.Dot })
+            using (var pen = HotRay ? new Pen(Theme.Mark, 1.8f * Theme.K) : new Pen(Color.FromArgb(230, Color.White), 1.2f * Theme.K) { DashStyle = DashStyle.Dot })
                 g.DrawLines(pen, new[] { S(x, zc), S(xe, 0), S(xe + zb * tn, zb) });
+            if (HotArea) using (var pen = new Pen(Theme.Mark, 2.2f * Theme.K)) using (var path = Theme.Round(RectangleF.Inflate(plot, -1, -1), Theme.PanelRadius)) g.DrawPath(pen, path);
             // 十字光标 + 读数药丸
             if (!double.IsNaN(CursorX))
             {

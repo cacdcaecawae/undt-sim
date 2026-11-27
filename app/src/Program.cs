@@ -1,6 +1,5 @@
-// 程序入口：起始画面（新建平板试块 / 对接焊缝 / 圆柱锻件，或打开工程）→ 仿真工作台。命令行给了工程文件就直接打开它。
+// 程序入口：直接打开仿真工作台（默认对接焊缝模板；新建 / 打开都在顶栏「文件 ▾」里）。命令行给了工程文件（.undt / 旧 .utweld）就打开它，打不开照常开模板、写原因。
 using System;
-using System.IO;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
@@ -18,10 +17,7 @@ namespace UndtSim
             SetProcessDPIAware();
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
-            var start = new StartForm();
-            if (args.Length > 0 && File.Exists(args[0])) start.Open(args[0]);   // 读不了就照常显示起始画面，红字写原因
-            if (start.Setup == null) Application.Run(start);
-            if (start.Setup != null) Application.Run(new WeldForm(start.Setup, start.File));
+            Application.Run(WeldForm.Launch(args.Length > 0 ? args[0] : null));
         }
     }
 }

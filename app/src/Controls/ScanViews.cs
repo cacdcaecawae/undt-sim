@@ -167,6 +167,38 @@ namespace UndtSim
             Invalidate();
         }
 
+        /// <summary>A 扫缩略（底部抽屉收起时那一行里）：整条波形每列取最大最小、光标竖线；没有波形画一道灰线。</summary>
+        internal void DrawMini(Graphics g, Rectangle r)
+        {
+            float mid = r.Top + r.Height / 2f;
+            if (trace == null || r.Width < 8 || T1 <= T0)
+            {
+                using (var pen = new Pen(Theme.Border)) g.DrawLine(pen, r.Left, mid, r.Right, mid);
+                return;
+            }
+            float half = (positive ? r.Height : r.Height / 2f) * 0.9f, base0 = positive ? r.Bottom : mid;
+            var his = new PointF[r.Width];
+            var los = new PointF[r.Width];
+            for (int c = 0; c < r.Width; c++)
+            {
+                int i0 = (int)((double)c / r.Width * trace.Length), i1 = Math.Max(i0 + 1, (int)((double)(c + 1) / r.Width * trace.Length));
+                float lo = 0, hi = 0;
+                for (int i = i0; i < Math.Min(trace.Length, i1); i++) { lo = Math.Min(lo, trace[i]); hi = Math.Max(hi, trace[i]); }
+                his[c] = new PointF(r.Left + c, base0 - (float)(hi / peak) * half);
+                los[c] = new PointF(r.Left + c, base0 - (float)(lo / peak) * half);
+            }
+            using (var pen = new Pen(Stale ? Theme.Line : Theme.Axis, Math.Max(1f, Theme.K)))
+            {
+                g.DrawLines(pen, his);
+                if (!positive) g.DrawLines(pen, los);
+            }
+            if (!double.IsNaN(CursorTime) && CursorTime >= T0 && CursorTime <= T1)
+            {
+                float cx = r.Left + (float)((CursorTime - T0) / (T1 - T0) * r.Width);
+                using (var pen = new Pen(Theme.Accent)) g.DrawLine(pen, cx, r.Top, cx, r.Bottom);
+            }
+        }
+
         protected override void OnPaint(PaintEventArgs e)
         {
             Graphics g = e.Graphics;

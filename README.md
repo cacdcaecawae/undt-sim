@@ -21,7 +21,9 @@
    start.bat        :: 缺什么先构建，再打开软件
    ```
 
-3. 打开后是起始画面：点「平板试块 / 对接焊缝 / 圆柱锻件」新建，或「打开工程…」（`.undt`，兼容旧版 `.utweld`）。工作台顶栏「新建 / 打开 / 保存」，`Ctrl+S` 保存、`Ctrl+Shift+S` 另存为、`Ctrl+O` 打开。
+3. 打开后直接是仿真工作台（默认对接焊缝模板）：左边模型树（工件 → 探头 → 缺陷 → 环境 → 成像范围），中间属性面板，右边结果区（截面成像 + 三维），底部抽屉（A 扫 / 消息 / 日志）。
+   新建（平板试块 / 对接焊缝 / 圆柱锻件）、打开（`.undt`，兼容旧版 `.utweld`）、保存都在顶栏「文件 ▾」：`Ctrl+O` 打开、`Ctrl+S` 保存、`Ctrl+Shift+S` 另存为；`UndtSim.exe 工程.undt` 直接打开。
+   默认实时计算；顶栏切到「手动」后改参数只标过期，`F5` 计算（一帧太慢时会自动转手动）。
 
 开发运行不需要任何许可证。有 NVIDIA 显卡时自动用 GPU（日志里写「焊缝仿真内核：CUDA: …」）；环境变量 `UNDT_BACKEND=cpu` 强制 CPU。
 
@@ -30,7 +32,7 @@
 ## 测试
 
 ```bat
-test.bat         :: C#：UndtTests（ABI、工程文件、几何、实调引擎、GPU/CPU 对比）+ UiSmokeTest（起始画面、工作台、截图 bin\ui_*.png）
+test.bat         :: C#：UndtTests（ABI、工程文件、几何、实调引擎、GPU/CPU 对比）+ UiSmokeTest（直进工作台、模型树、实时 / 手动、抽屉、窄屏，截图 bin\ui_*.png）
 test.bat py      :: 再加 Python 默认测试（约 15 s，不含对拍）
 test.bat all     :: 再加 Python 全量（含对 bin\undt.dll 的 CPU / GPU / Python 三方对拍）
 ```
@@ -55,4 +57,4 @@ build.bat py -m "" -q      :: 全量，含对拍
 - `AGENTS.md`：开发规范（物理铁律、五步算法自审、构建测试约定、跨语言契约）
 - `engine\SPEC.md`：Python 与 C++ 必须逐条一致的规则；`engine\undt_api.h`：C ABI
 - `docs\架构与算法说明.md`、`docs\引擎接口协议.md`、`docs\CIVA对比验证.md`、`docs\调研报告.md`
-- `docs\界面风格与演进路线.md`：界面风格判断与后续里程碑提案（待拍板）
+- `docs\界面风格与演进路线.md`：界面风格判断与后续里程碑（已拍板，M1 界面骨架已实施）

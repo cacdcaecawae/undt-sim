@@ -88,6 +88,14 @@ namespace UndtSim
         public WeldFlaw Copy() { return (WeldFlaw)MemberwiseClone(); }
     }
 
+    /// <summary>一条参数问题：该去改的节点（WeldSetup.Stage*）、缺陷下标（不是缺陷为 −1）、原因。</summary>
+    sealed class Problem
+    {
+        public readonly int Stage, Flaw;
+        public readonly string Text;
+        public Problem(int stage, int flaw, string text) { Stage = stage; Flaw = flaw; Text = text; }
+    }
+
     class WeldSetup
     {
         // 工件
@@ -352,38 +360,92 @@ namespace UndtSim
             return null;
         }
 
+        // 模型树的五个阶段（CIVA 的工艺顺序）；Problem.Stage 用它指回该去改的节点
+        internal const int StagePiece = 0, StageProbe = 1, StageFlaws = 2, StageEnv = 3, StageArea = 4;
+
         /// <summary>参数不合理的原因（null = 没问题）：标红、不发给内核。</summary>
-        public string Check()
+        public string Check() { Problem p = Diagnose(); return p == null ? null : p.Text; }
+
+        /// <summary>同 Check，另外指出该去改哪个节点（模型树标 ⚠，消息抽屉点一下跳过去）。跨阶段的判据记在最常去改的那个节点上。</summary>
+        internal Problem Diagnose()
         {
+            const int P = StagePiece, B = StageProbe, A = StageArea;
             string v = Validate();
-            if (v != null) return v;
-            if (!(T > 0 && Freq > 0 && Band > 0 && Pitch > 0 && ElemWidth > 0 && AStep > 0 && (!HasWedge || WedgeHeight > 0))) return "板厚、频率、带宽、阵元间距和宽度、角度步长、楔块高度都要大于 0";
-            if (T > (IsWeld ? 100 : 600)) return (IsForging ? "高度" : "板厚") + "不能超过 " + (IsWeld ? 100 : 600) + " mm";
-            if (IsWeld && Land >= T) return "钝边要小于板厚";
-            if (IsForging && !(D >= 20 && D <= 1200)) return "外径要在 20 ~ 1200 mm 之间";
-            if (Piece == "plate" && !(BlockW >= 20 && BlockW <= 1000 && BlockL >= 20 && BlockL <= 2000)) return "试块宽要在 20 ~ 1000 mm、长在 20 ~ 2000 mm 之间";
-            if (HasWedge ? !(A0 >= 0 && A1 <= 89) : !(A0 >= -89 && A1 <= 89)) return HasWedge ? "扇扫角度要在 0° ~ 89° 之间" : "扇扫角度要在 −89° ~ 89° 之间";
-            if (!(A0 < A1)) return "扇扫起始角要小于终止角";
-            if (AStep > A1 - A0) return "扇扫角度步长太大";
-            if (HasWedge && WC / CW * Math.Sin(A1 * Math.PI / 180) >= 1) return "终止角太大：楔块里超过临界角";   // 只拦楔块内超临界；楔角过第一临界角时偏转 / 柱面波仍能激发折射纵波
-            if (!(WedgeFront >= 0 && WedgeBack >= 0)) return "楔块前端距、后端距不能小于 0";
-            if (!(Y >= YMin && Y <= YMax)) return "探头 y 要在工件上（" + YMin + " ~ " + YMax + " mm）";
-            if (MinX > MaxX) return IsWeld ? "探头放不下：楔块比焊趾到钢板边还宽" : "探头放不下：比工件这个截面还宽";
-            if (Elements * Pitch > 120) return "阵列太长";
-            if (ElemWidth > Pitch) return "阵元宽度不能大于间距";
+            if (v != null) return new Problem(B, -1, v);   // 界面上只会是「阵元伸进钢板」：数值框挡了 NaN 和越界，读文件时 Validate 不过已经拒收
+            if (!(T > 0 && Freq > 0 && Band > 0 && Pitch > 0 && ElemWidth > 0 && AStep > 0 && (!HasWedge || WedgeHeight > 0))) return new Problem(B, -1, "板厚、频率、带宽、阵元间距和宽度、角度步长、楔块高度都要大于 0");
+            if (T > (IsWeld ? 100 : 600)) return new Problem(P, -1, (IsForging ? "高度" : "板厚") + "不能超过 " + (IsWeld ? 100 : 600) + " mm");
+            if (IsWeld && Land >= T) return new Problem(P, -1, "钝边要小于板厚");
+            if (IsForging && !(D >= 20 && D <= 1200)) return new Problem(P, -1, "外径要在 20 ~ 1200 mm 之间");
+            if (Piece == "plate" && !(BlockW >= 20 && BlockW <= 1000 && BlockL >= 20 && BlockL <= 2000)) return new Problem(P, -1, "试块宽要在 20 ~ 1000 mm、长在 20 ~ 2000 mm 之间");
+            if (HasWedge ? !(A0 >= 0 && A1 <= 89) : !(A0 >= -89 && A1 <= 89)) return new Problem(B, -1, HasWedge ? "扇扫角度要在 0° ~ 89° 之间" : "扇扫角度要在 −89° ~ 89° 之间");
+            if (!(A0 < A1)) return new Problem(B, -1, "扇扫起始角要小于终止角");
+            if (AStep > A1 - A0) return new Problem(B, -1, "扇扫角度步长太大");
+            if (HasWedge && WC / CW * Math.Sin(A1 * Math.PI / 180) >= 1) return new Problem(B, -1, "终止角太大：楔块里超过临界角");   // 只拦楔块内超临界；楔角过第一临界角时偏转 / 柱面波仍能激发折射纵波
+            if (!(WedgeFront >= 0 && WedgeBack >= 0)) return new Problem(B, -1, "楔块前端距、后端距不能小于 0");
+            if (!(Y >= YMin && Y <= YMax)) return new Problem(B, -1, "探头 y 要在工件上（" + YMin + " ~ " + YMax + " mm）");
+            if (MinX > MaxX) return new Problem(B, -1, IsWeld ? "探头放不下：楔块比焊趾到钢板边还宽" : "探头放不下：比工件这个截面还宽");
+            if (Elements * Pitch > 120) return new Problem(B, -1, "阵列太长");
+            if (ElemWidth > Pitch) return new Problem(B, -1, "阵元宽度不能大于间距");
             double[] g = Area;
-            if (!(g[0] < g[1] && g[2] >= 0 && g[2] < g[3] && g[3] <= 2 * T + 1e-9)) return "成像范围：x 起点要小于终点，z 在 0 ~ 2T 之间、起点小于终点";
-            if (!(g[4] >= 0.05 && g[4] <= 5)) return "成像网格步长要在 0.05 ~ 5 mm 之间";
-            if (((g[1] - g[0]) / g[4] + 1) * ((g[3] - g[2]) / g[4] + 1) > 4e6) return "成像网格太密（超过 400 万像素）：加大步长或缩小范围";
-            foreach (WeldFlaw f in Flaws.Where(k => k.On))
+            if (!(g[0] < g[1] && g[2] >= 0 && g[2] < g[3] && g[3] <= 2 * T + 1e-9)) return new Problem(A, -1, "成像范围：x 起点要小于终点，z 在 0 ~ 2T 之间、起点小于终点");
+            if (!(g[4] >= 0.05 && g[4] <= 5)) return new Problem(A, -1, "成像网格步长要在 0.05 ~ 5 mm 之间");
+            if (((g[1] - g[0]) / g[4] + 1) * ((g[3] - g[2]) / g[4] + 1) > 4e6) return new Problem(A, -1, "成像网格太密（超过 400 万像素）：加大步长或缩小范围");
+            for (int k = 0; k < Flaws.Count; k++)
             {
+                WeldFlaw f = Flaws[k];
+                if (!f.On) continue;
                 string e;
-                if (f.Type == "polyline" && f.Polyline(out e) == null) return f.Id + "：" + e;
-                if (!f.Point && f.Y1 < f.Y0) return f.Id + "：沿焊缝范围起点大于终点";
-                if (f.Type == "notch" && f.Size >= T) return f.Id + "：刻槽深度要小于板厚";
-                if (f.Point && !(Length > 0)) return f.Id + "：" + f.KindName + "是点状缺陷，探头阵元长度要大于 0";
+                if (f.Type == "polyline" && f.Polyline(out e) == null) return new Problem(StageFlaws, k, f.Id + "：" + e);
+                if (!f.Point && f.Y1 < f.Y0) return new Problem(StageFlaws, k, f.Id + "：沿焊缝范围起点大于终点");
+                if (f.Type == "notch" && f.Size >= T) return new Problem(StageFlaws, k, f.Id + "：刻槽深度要小于板厚");
+                if (f.Point && !(Length > 0)) return new Problem(StageFlaws, k, f.Id + "：" + f.KindName + "是点状缺陷，探头阵元长度要大于 0");
             }
             return null;
+        }
+
+        // ---------------- 缺陷表的编辑（模型树：新增 / 复制；属性面板：换类型） ----------------
+
+        /// <summary>下一个缺陷编号：现有「#n …」里最大的 n + 1。</summary>
+        int NextFlawNumber() { return Flaws.Select(x => { int v; return int.TryParse(x.Id.TrimStart('#').Split(' ')[0], out v) ? v : 0; }).DefaultIfEmpty(0).Max() + 1; }
+
+        /// <summary>新增一个缺陷（kind = WeldFlaw.Kinds 下标），加在最后：x = 0、半板厚，沿焊缝以探头 y 为中心 ±20 mm（点状缺陷中心就在探头 y，正好在截面里）。</summary>
+        internal WeldFlaw AddFlaw(int kind)
+        {
+            var f = new WeldFlaw { Id = "#" + NextFlawNumber() + " " + WeldFlaw.KindNames[kind], X = 0, Z = Math.Round(T / 2, 1), Width = 0.5, Bottom = true, Vertices = "-1,8; 0,10; 0.5,12" };
+            Shape(f, kind, Y, false);
+            Flaws.Add(f);
+            return f;
+        }
+
+        /// <summary>复制第 k 个缺陷（参数一样，编号接着最大的），加在最后。</summary>
+        internal WeldFlaw CopyFlaw(int k)
+        {
+            WeldFlaw f = Flaws[k].Copy();
+            int sp = f.Id.IndexOf(' ');
+            f.Id = "#" + NextFlawNumber() + (f.Id.StartsWith("#") && sp > 0 ? f.Id.Substring(sp) : " " + f.Id);
+            Flaws.Add(f);
+            return f;
+        }
+
+        /// <summary>换缺陷类型（属性面板「类型」下拉）：编号、位置不变，尺寸、角度换成这种缺陷的默认；点状 ↔ 线状时沿焊缝范围换算（点状取原范围中点，线状取中心 ±20 mm）。
+        /// 名字是自动起的（「#5 横通孔」）跟着改，用户起的（「#1 未熔合」）不动。</summary>
+        internal void Retype(WeldFlaw f, int kind)
+        {
+            if (f.Type == WeldFlaw.Kinds[kind]) return;
+            string old = f.KindName;
+            Shape(f, kind, f.Point ? f.Y0 : (f.Y0 + f.Y1) / 2, !f.Point);
+            if (f.Id.EndsWith(" " + old)) f.Id = f.Id.Substring(0, f.Id.Length - old.Length) + WeldFlaw.KindNames[kind];
+        }
+
+        // 类型和这种缺陷的默认尺寸、角度；沿焊缝范围按中心 y 定（keepRange：原来就是线状，范围不动）
+        void Shape(WeldFlaw f, int kind, double y, bool keepRange)
+        {
+            string type = WeldFlaw.Kinds[kind];
+            f.Type = type;
+            f.Size = type == "crack" || type == "fbh" ? 3 : type == "notch" ? 2 : 1;
+            f.Angle = type == "fbh" ? 0 : 90;
+            if (f.Point) { f.Y0 = y; f.Y1 = Math.Min(YMax, y + 20); }   // 点状只用 Y0（中心）
+            else if (!keepRange) { f.Y0 = Math.Max(YMin, y - 20); f.Y1 = Math.Min(YMax, y + 20); }
         }
 
         /// <summary>不拦仿真的提示（橙字）：扇扫终止角那条主声线的入射点出了楔块底面前端（楔块不跟着拉长）。null = 没有。</summary>

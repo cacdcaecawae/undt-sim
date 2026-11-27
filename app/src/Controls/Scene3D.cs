@@ -71,11 +71,11 @@ namespace UndtSim
             grid.Children.Add(still);
             grid.Children.Add(axes);   // 在超采样画面上面，静止、转动时都看得到
             RenderOptions.SetBitmapScalingMode(still, BitmapScalingMode.HighQuality);   // 缩小时按面积平均，这一步就是抗锯齿
-            // 视口是卡片里的一块浅灰圆角区域（WPF 自己裁圆角，边缘抗锯齿）；外面一圈是卡片的白色
-            var host = new WC.Border { Background = new SolidColorBrush(back), CornerRadius = new W.CornerRadius(10), Child = grid };   // 有背景才收得到鼠标
+            // 视口是结果区面板里的一块浅灰圆角区域（面板圆角 6，WPF 自己裁圆角，边缘抗锯齿）；外面一圈是面板的白色
+            var host = new WC.Border { Background = new SolidColorBrush(back), CornerRadius = new W.CornerRadius(6), Child = grid };   // 有背景才收得到鼠标
             var card = Theme.Panel;
             root = new WC.Border { Background = new SolidColorBrush(Color.FromRgb(card.R, card.G, card.B)), Child = host };
-            host.SizeChanged += (s, e) => { grid.Clip = new RectangleGeometry(new W.Rect(0, 0, host.ActualWidth, host.ActualHeight), 10, 10); Dirty(); };
+            host.SizeChanged += (s, e) => { grid.Clip = new RectangleGeometry(new W.Rect(0, 0, host.ActualWidth, host.ActualHeight), 6, 6); Dirty(); };
             idle.Tick += (s, e) => { idle.Stop(); if (!rotating && !panning) RenderStill(); else Dirty(); };
             host.MouseDown += (s, e) =>
             {
@@ -119,7 +119,7 @@ namespace UndtSim
             {
                 var r = vhost.ClientRectangle;
                 if (r.Width < 2 || r.Height < 2) return;
-                using (var path = Theme.Round(r, Theme.Px(10))) { var old = vhost.Region; vhost.Region = new System.Drawing.Region(path); if (old != null) old.Dispose(); }
+                using (var path = Theme.Round(r, Theme.PanelRadius)) { var old = vhost.Region; vhost.Region = new System.Drawing.Region(path); if (old != null) old.Dispose(); }
                 if (vtk != null) vtk.Resize(r.Width, r.Height);
             };
             System.Drawing.Point lastPt = System.Drawing.Point.Empty;
