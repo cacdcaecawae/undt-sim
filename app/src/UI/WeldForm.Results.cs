@@ -25,7 +25,9 @@ namespace UndtSim
         internal bool noFusion;                     // 小图墙上一个都没勾（「全不选」后再挑）：融合大图空着；配置里的 FusionMask 留着上一次的
         internal readonly Segmented dispSeg = new Segmented("包络", "射频") { Margin = Gap };
         internal readonly Segmented gainSeg = new Segmented("固定", "归一") { Margin = Gap };
-        internal readonly NumBox rangeBox = new NumBox(40) { Min = 6, Max = 120, Integer = true };
+        internal readonly NumBox rangeBox = new NumBox(40) { Min = 6, Max = 120, Integer = true, WheelStep = 2 };
+        internal double topDb = 6;                  // 色窗上沿（dB）：固定增益默认 +6（相对参考孔）、归一默认 0；下沿 = topDb − 动态范围。主图、三维贴图、剖线、色标共用
+        bool topFixed = true;                       // topDb 是按固定增益定的（固定 ↔ 归一一换就复位）
         internal readonly StateBar stateBar = new StateBar { Dock = DockStyle.Bottom };
         internal ToolRow resultBar, sceneBar;
         internal IconBar lookBar, layerBar, view3dBar;
@@ -147,7 +149,10 @@ namespace UndtSim
             modeSeg.Changed += i => { ApplyMode(); Recompute(); };
             dispSeg.Changed += i => Recompute();   // 射频要内核按 display = rf 出图
             gainSeg.Changed += i => Redraw();
-            rangeBox.ValueChanged += (s, e) => Redraw();
+            rangeBox.ValueChanged += (s, e) => Redraw();   // 上沿不动，下沿跟着变
+            // 色标：拖柄 / 平移 / 滚轮给新的色窗，双击复位（固定 +6 / 40 dB，归一 0 / 40 dB）；只在界面这边重画，不调内核
+            view.ColorWindow += (top, low) => { topDb = top; rangeBox.Value = Math.Round(top - low); Redraw(); };
+            view.ColorReset += () => { topDb = topFixed ? 6 : 0; rangeBox.Value = 40; Redraw(); };
             // 双击放大 / 还原
             view.DoubleClick += (s, e) => ToggleMax(0);
             scene.DoubleClicked += () => ToggleMax(1);
@@ -338,7 +343,7 @@ namespace UndtSim
             stale = view.Stale = ascan.Stale = false;
             view.InSection = null;
             view.EmptyText = why;
-            view.SetResult(null, false, double.NaN, rangeBox.Value);
+            view.SetResult(null, false, double.NaN, topDb, rangeBox.Value);
             ascan.SetTrace(null, 0, 1, false);
             drawer.SetFmc(null, false);
             ShowProfiles();
@@ -356,14 +361,18 @@ namespace UndtSim
             return r.Mode != "beam_field" && refs.TryGetValue(setup.ReferenceKey(r.Mode), out v) ? v.PeakValue : double.NaN;
         }
 
-        /// <summary>结果或显示方式变了：截面图、A 扫、三维里的截面贴图、读数。</summary>
+        /// <summary>色窗的 0 dB：固定增益是参考孔峰值；归一（声场、参考孔还没算好）给 NaN，各处按这一帧最大值。主图、三维贴图、剖线共用。</summary>
+        double GainRef(UndtResult r) { double v = FixedGain && r.Mode != "beam_field" ? Reference(r) : double.NaN; return v > 0 ? v : double.NaN; }
+
+        /// <summary>结果或显示方式变了：截面图（和色标）、A 扫、三维里的截面贴图、读数。固定 ↔ 归一换了（增益切换、换到声场）色窗上沿复位到 +6 / 0 dB。</summary>
         void Redraw()
         {
             UndtResult r = result;
             if (r == null) return;
-            double reference = Reference(r);
+            double refValue = GainRef(r);
+            if (!double.IsNaN(refValue) != topFixed) { topFixed = !topFixed; topDb = topFixed ? 6 : 0; }
             view.RfMode = r.Kind == "rf";
-            view.SetResult(r, view.RfMode, FixedGain && r.Mode != "beam_field" ? reference : double.NaN, rangeBox.Value);
+            view.SetResult(r, view.RfMode, refValue, topDb, rangeBox.Value);
             view.ValueAtCursor = CursorValue;
             if (double.IsNaN(view.CursorX)) { view.CursorX = r.PeakX * 1e3; view.CursorZ = r.PeakZ * 1e3; }
             if (r.AscanRf != null) ascan.SetTrace(r.AscanRf, r.AscanT0 * 1e6, r.AscanDt * 1e6, stale, r.AscanEnv);   // 采集窗起点自动（t0 > 0）：时间轴从 AscanT0 起
@@ -454,9 +463,7 @@ namespace UndtSim
             if (r == null || !inRow) h.Set("", "", null, 0, 1, 1, 0, 40, double.NaN, false);
             if (r == null || !inCol) c.Set("", "", null, 0, 1, 1, 0, 40, double.NaN, false);
             if (r == null || !inRow && !inCol) return;
-            double refValue = FixedGain && r.Mode != "beam_field" ? Reference(r) : double.NaN;
-            bool fixedGain = refValue > 0;   // 和 WeldView.Render 一样：参考孔还没算好就按这一帧最大值归一
-            double reference = fixedGain ? refValue : r.MaxAbs, top = fixedGain ? 6 : 0;
+            double refValue = GainRef(r), reference = double.IsNaN(refValue) ? r.MaxAbs : refValue, top = topDb;   // 和主图、色标同一个色窗
             Func<double, string> mm = d => Theme.Num(d, "0.0") + " mm";
             if (inRow)
             {

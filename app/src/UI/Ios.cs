@@ -379,18 +379,19 @@ namespace UndtSim
         }
     }
 
-    /// <summary>确认框。</summary>
+    /// <summary>确认框：确认（OK）、「取消」（Cancel）；other 不为 null 时中间再加一个（No，如未保存提示的「不保存」）。</summary>
     class Alert : Sheet
     {
         internal readonly RButton Ok;
 
-        public Alert(string title, string message, string ok, bool destructive) : base(title, Theme.Px(340))
+        public Alert(string title, string message, string ok, bool destructive, string other = null) : base(title, Theme.Px(340))
         {
             var msg = new Label { Text = message, AutoSize = true, MaximumSize = new Size(W, 0), ForeColor = Theme.Label };
             Add(msg, Theme.Px(10));
             Ok = new RButton { Text = ok, FillColor = destructive ? Theme.Red : Theme.Accent, DialogResult = DialogResult.OK };
             var cancel = new RButton { Text = "取消", FillColor = Theme.Fill, TextColor = Theme.Text, DialogResult = DialogResult.Cancel };
-            AddButtons(Ok, cancel);
+            if (other == null) AddButtons(Ok, cancel);
+            else AddButtons(Ok, new RButton { Text = other, FillColor = Theme.Fill, TextColor = Theme.Text, DialogResult = DialogResult.No }, cancel);
             AcceptButton = Ok;
             CancelButton = cancel;
         }

@@ -12,6 +12,8 @@ namespace UndtSim
         double val;
         internal double Min = double.MinValue, Max = double.MaxValue;
         internal bool Integer;
+        /// <summary>&gt; 0：悬停滚轮、有焦点时 ↑ / ↓ 按这个步长改、马上生效（只给发 tx / 收 rx / 动态范围这种高频框；属性页的不开：滚属性面板时不误改板厚、角度）。</summary>
+        internal double WheelStep;
         internal event EventHandler ValueChanged;
 
         internal NumBox(double v)
@@ -42,11 +44,37 @@ namespace UndtSim
             if (changed && ValueChanged != null) ValueChanged(this, EventArgs.Empty);
         }
 
+        // 按 WheelStep 走一步（夹在 Min ~ Max；打了字没提交的先提交）
+        void Step(int dir)
+        {
+            Commit();
+            double v = Math.Max(Min, Math.Min(Max, val + dir * WheelStep));
+            if (Integer) v = Math.Round(v);
+            if (v == val) return;
+            Value = v;
+            if (ValueChanged != null) ValueChanged(this, EventArgs.Empty);
+        }
+
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            if (WheelStep <= 0 || e.Delta == 0) { base.OnMouseWheel(e); return; }
+            Step(Math.Sign(e.Delta));
+            var h = e as HandledMouseEventArgs;
+            if (h != null) h.Handled = true;   // 不往外传：外面的面板不跟着滚
+        }
+
+        protected override bool IsInputKey(Keys k) { return WheelStep > 0 && (k == Keys.Up || k == Keys.Down) || base.IsInputKey(k); }
+
         protected override void OnKeyDown(KeyEventArgs e)
         {
             if (e.KeyCode == Keys.Enter) { Commit(); e.SuppressKeyPress = true; }
+            else if (WheelStep > 0 && (e.KeyCode == Keys.Up || e.KeyCode == Keys.Down)) { Step(e.KeyCode == Keys.Up ? 1 : -1); e.Handled = e.SuppressKeyPress = true; return; }
             base.OnKeyDown(e);
         }
+
+        /// <summary>测试用：悬停滚一格（delta = ±120）、按一个键，走和鼠标键盘一样的路。</summary>
+        internal void WheelForTest(int delta) { OnMouseWheel(new HandledMouseEventArgs(MouseButtons.None, 0, 1, 1, delta)); }
+        internal void KeyForTest(Keys k) { OnKeyDown(new KeyEventArgs(k)); }
 
         protected override void OnLeave(EventArgs e)
         {

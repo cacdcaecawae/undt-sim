@@ -22,7 +22,7 @@ namespace UndtSim
         internal readonly AScanView Ascan = new AScanView { Dock = DockStyle.Fill };
         internal readonly ProfileView RowProfile = new ProfileView { Dock = DockStyle.Fill }, ColProfile = new ProfileView { Dock = DockStyle.Fill };
         internal readonly AScanView Fmc = new AScanView { Dock = DockStyle.Fill, EmptyText = "这一帧没有原始 FMC" };
-        internal readonly NumBox TxBox = new NumBox(1) { Min = 1, Max = 1, Integer = true, AccessibleName = "发 tx" }, RxBox = new NumBox(1) { Min = 1, Max = 1, Integer = true, AccessibleName = "收 rx" };
+        internal readonly NumBox TxBox = new NumBox(1) { Min = 1, Max = 1, Integer = true, WheelStep = 1, AccessibleName = "发 tx" }, RxBox = new NumBox(1) { Min = 1, Max = 1, Integer = true, WheelStep = 1, AccessibleName = "收 rx" };
         internal readonly OnOff SameSwitch = new OnOff { AccessibleName = "rx = tx" };
         internal readonly MessageList Messages = new MessageList { Dock = DockStyle.Fill };
         internal readonly TextBox Log = new TextBox { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, Font = new Font("Consolas", 8.5f), WordWrap = false, BorderStyle = BorderStyle.None, Dock = DockStyle.Fill, BackColor = Theme.Panel };

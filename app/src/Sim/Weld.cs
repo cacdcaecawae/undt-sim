@@ -556,11 +556,19 @@ namespace UndtSim
         // 工程文件：.undt（JSON，就是 WeldSetup）；旧版桌面端存的 .utweld 是同一格式，直接能读
         public const string Ext = ".undt", LegacyExt = ".utweld";
 
-        /// <summary>新建某种工件（plate / weld / forging）的默认工程。</summary>
+        /// <summary>某种工件（plate / weld / forging）的示例工程：默认参数 + 演示缺陷（焊缝 4 个典型缺陷、平板横通孔、锻件平底孔和气孔）。</summary>
         public static WeldSetup New(string piece)
         {
             var s = new WeldSetup();
             s.ApplyPiece(piece);
+            return s;
+        }
+
+        /// <summary>空白工程：同 New 的工件、探头和其余默认参数，没有缺陷（用户自己在模型树上 ＋）。</summary>
+        public static WeldSetup NewBlank(string piece)
+        {
+            WeldSetup s = New(piece);
+            s.Flaws.Clear();
             return s;
         }
 

@@ -282,6 +282,8 @@ namespace UndtSim
         }
 
         public string Title { get { return title; } }
+        /// <summary>纵轴上沿（dB，和主图色窗一致；测试用）。</summary>
+        internal double DbTop { get { return top; } }
 
         /// <summary>换数据（raw = null 清空）：横轴 start + i·step（mm），reference = 0 dB 的幅值，纵轴 [top − range, top] dB，marker = 光标在横轴上的位置（mm）。</summary>
         public void Set(string title, string axis, float[] raw, double start, double step, double reference, double top, double range, double marker, bool stale)
@@ -318,7 +320,7 @@ namespace UndtSim
                 {
                     float y = Y(d);
                     g.DrawLine(grid, p.Left, y, p.Right, y);
-                    string s = Theme.Num(d, "0");
+                    string s = Theme.Num(d, "+0;-0;0");   // 和截面图的色标一样写正号
                     Size sz = TextRenderer.MeasureText(s, Theme.Tick);
                     int ty = Math.Min((int)y - sz.Height / 2, p.Bottom - sz.Height + Theme.Px(2));   // 贴底那格往上收，不压横轴第一个刻度
                     TextRenderer.DrawText(g, s, Theme.Tick, new Point(p.Left - sz.Width - Theme.Px(2), ty), Theme.Axis);

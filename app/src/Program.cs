@@ -1,4 +1,4 @@
-// 程序入口：直接打开仿真工作台（默认对接焊缝模板；新建 / 打开都在顶栏「文件 ▾」里）。命令行给了工程文件（.undt / 旧 .utweld）就打开它，打不开照常开模板、写原因。
+// 程序入口：打开仿真工作台窗口，先到窗口里的启动页（新建空白 / 打开和最近 / 示例）。命令行给了工程文件（.undt / 旧 .utweld）就直接打开它进工作台，打不开停在启动页、写原因。
 using System;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;

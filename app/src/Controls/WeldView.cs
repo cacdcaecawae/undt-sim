@@ -1,6 +1,7 @@
 // 截面成像：深色截面（上表面、底面、底面以下展开的二次波镜像区、工件侧边、坡口实线 / 镜像虚线、截面内缺陷、楔块或接触式探头和阵元、所选角度的主声线）上
 // 叠 undt.dll 算的成像矩阵（S 扫 / TFM / 多视图 / 声场；NaN = 没数据，透明），按真实尺寸比例画、双线性插值；参数变了、新帧还没回来时画成灰的（过期）。
 // 画面包住成像范围和探头：局部成像时探头在范围外也看得见、拖得动，范围比画面里的工件窄时细虚线框出来。
+// 右边一条竖色标（导出图片也带着）：dB 刻度、色窗上下两个拖柄（拖柄 / 平移 / 滚轮 / 双击复位，工作台重画，不调内核），射频是只读的 −1 ~ +1 色带。
 // 操作：单击工件里一点 = 选过那点的折射角（重算；只在 S 扫、声场，和主声线一起）；按住楔块左右拖 = 挪探头（每动一下都发给内核，内核只算最新一帧）；
 //       拖十字光标看读数（只在界面这边动，不重算，和下面的 A 扫时间光标联动）。光标靠拖线，不是点哪跳哪。
 using System;
@@ -46,13 +47,23 @@ namespace UndtSim
 
         // ---------------- 画什么：结果 → 位图 ----------------
 
-        /// <summary>换结果或显示方式：rf = 双极性射频；refValue = 固定增益的 0 dB（NaN = 按这一帧的最大值归一）；rangeDb = 动态范围。
-        /// 包络：dB 映射到 [上限 − 范围, 上限]（固定增益上限 +6 dB，归一 0 dB），低于下限画最底下的颜色，NaN 透明。</summary>
-        public void SetResult(UndtResult r, bool rf, double refValue, double rangeDb)
+        /// <summary>换结果或显示方式：rf = 双极性射频；refValue = 固定增益的 0 dB（NaN = 按这一帧的最大值归一）；色窗 [topDb − rangeDb, topDb]（工作台给，色标拖柄改的就是它）。
+        /// 包络：dB 映射到色窗，高于上沿画最高色（饱和），低于下沿画最底下的颜色，NaN 透明。色标总量程按这一帧的峰值定（拖着色标时不变）。</summary>
+        public void SetResult(UndtResult r, bool rf, double refValue, double topDb, double rangeDb)
         {
             res = r;
+            TopDb = topDb; RangeDb = rangeDb; rfBar = rf;
+            if (r != null && !rf && barDrag == 0)
+            {
+                bool fixedGain = !double.IsNaN(refValue) && refValue > 0;
+                double peakDb = fixedGain && r.PeakValue > 0 ? 20 * Math.Log10(r.PeakValue / refValue) : 0;
+                barHi = fixedGain ? Math.Max(24, Math.Ceiling((peakDb + 6) / 10) * 10) : 0;
+                barLo = fixedGain ? -60 : -80;
+                barHi = Math.Max(barHi, Math.Ceiling(topDb));
+                barLo = Math.Min(barLo, Math.Floor(topDb - rangeDb));
+            }
             Bitmap old = bmp;
-            bmp = r == null ? null : Render(r, rf, refValue, rangeDb);
+            bmp = r == null ? null : Render(r, rf, refValue, topDb, rangeDb);
             if (old != null) old.Dispose();
             Invalidate();
         }
@@ -81,10 +92,10 @@ namespace UndtSim
             return Math.Max(0, Math.Min(1, (db - (top - rangeDb)) / rangeDb));
         }
 
-        static Bitmap Render(UndtResult r, bool rf, double refValue, double rangeDb)
+        static Bitmap Render(UndtResult r, bool rf, double refValue, double top, double rangeDb)
         {
             bool fixedGain = !double.IsNaN(refValue) && refValue > 0;
-            double reference = fixedGain ? refValue : Math.Max(1e-30, rf ? r.MaxAbs / 2 : r.MaxAbs), top = fixedGain ? 6 : 0;
+            double reference = fixedGain ? refValue : Math.Max(1e-30, rf ? r.MaxAbs / 2 : r.MaxAbs);
             var px = new int[r.NX * r.NZ];
             for (int i = 0; i < px.Length; i++)
             {
@@ -120,7 +131,7 @@ namespace UndtSim
         void Map(out float k, out float ox, out float oy)
         {
             RectangleF w = World;
-            var p = Rectangle.FromLTRB(Theme.Px(Left0), Theme.Px(Top0), Width - Theme.Px(Right0), Height - Theme.Px(Bottom0));
+            var p = Rectangle.FromLTRB(Theme.Px(Left0), Theme.Px(Top0), Width - Theme.Px(Right0 + BarSpace), Height - Theme.Px(Bottom0));   // 右边一直留着色标的位置：第一帧回来时画面不跳
             k = Math.Max(1e-3f, Math.Min(p.Width / w.Width, p.Height / w.Height));
             ox = p.Left + (p.Width - w.Width * k) / 2 - w.Left * k;
             oy = p.Top + (p.Height - w.Height * k) / 2 - w.Top * k;
@@ -240,6 +251,7 @@ namespace UndtSim
                 TextRenderer.DrawText(g, EmptyText, Theme.Body, Rectangle.Round(plot), Color.FromArgb(200, Geo), TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
             g.SmoothingMode = SmoothingMode.None;
             Axes(g, plot);
+            if (bmp != null) ColorBar(g, plot);
         }
 
         /// <summary>光标读数：「x 3.8 · z 12.6 mm」，有图像时加上那一点的 dB（相对当前 0 dB）。</summary>
@@ -302,6 +314,121 @@ namespace UndtSim
             }
         }
 
+        // ---------------- 色标（截面图右边的竖条） ----------------
+        // 包络 / 声场：色窗 [TopDb − RangeDb, TopDb] 画满色表，上沿以上是饱和区（最高色）、下沿以下是截断区（最低色），两个横向拖柄；
+        // 拖上柄 / 下柄改上沿 / 下沿，拖中间平移整个色窗（拧增益），悬停滚轮 ±2 dB 平移，双击复位 —— 都只发事件、工作台重画，不调内核。
+        // 射频：−1 ~ +1 的蓝-黑-橙色带，只读。总量程：固定增益 [−60, max(+24, 峰值 + 6 往上取整到 10)]，归一 [−80, 0]，色窗出界就扩到包住它。
+
+        public double TopDb = 6, RangeDb = 40;
+        double barLo = -60, barHi = 24;
+        bool rfBar;
+        int barDrag;                                              // 正在拖：1 上柄、2 下柄、3 中间
+        double grabDb, grabTop, grabLow;
+        Point lastDown;
+        Bitmap barBmp;
+        string barKey;
+        const int BarSpace = 52;                                  // 色标占的宽（Px 之前）：离图 10、条 11、刻度字
+        /// <summary>拖柄 / 平移 / 滚轮后新的色窗（上沿, 下沿），1 dB 取整。</summary>
+        public event Action<double, double> ColorWindow;
+        /// <summary>双击色标：复位默认色窗。</summary>
+        public event Action ColorReset;
+
+        Rectangle BarRect(RectangleF plot) { return new Rectangle((int)plot.Right + Theme.Px(10), (int)plot.Top, Theme.Px(11), Math.Max(2, (int)plot.Height)); }
+        float BarY(Rectangle b, double db) { return b.Top + (float)((barHi - db) / (barHi - barLo) * b.Height); }
+        double BarDb(Rectangle b, int y) { return barHi - (y - b.Top) / (double)b.Height * (barHi - barLo); }
+        Rectangle Bar { get { return BarRect(ScreenRect(World)); } }
+
+        void ColorBar(Graphics g, RectangleF plot)
+        {
+            Rectangle b = BarRect(plot);
+            string key = b.Height + "|" + rfBar + "|" + TopDb + "|" + RangeDb + "|" + barLo + "|" + barHi;
+            if (key != barKey || barBmp == null)   // 色带按行算一次存着：拖十字光标时只贴图
+            {
+                if (barBmp != null) barBmp.Dispose();
+                barBmp = new Bitmap(1, b.Height, PixelFormat.Format32bppArgb);
+                for (int y = 0; y < b.Height; y++)
+                    barBmp.SetPixel(0, y, rfBar ? Rf(1 - 2.0 * (y + 0.5) / b.Height) : Scene3D.Palette(Math.Max(0, Math.Min(1, (BarDb(b, b.Top + y) - (TopDb - RangeDb)) / RangeDb))));
+                barKey = key;
+            }
+            g.InterpolationMode = InterpolationMode.NearestNeighbor;
+            g.PixelOffsetMode = PixelOffsetMode.Half;
+            g.DrawImage(barBmp, b, new Rectangle(0, 0, 1, b.Height), GraphicsUnit.Pixel);
+            g.PixelOffsetMode = PixelOffsetMode.Default;
+            using (var pen = new Pen(Theme.Line)) g.DrawRectangle(pen, b.X, b.Y, b.Width - 1, b.Height - 1);
+            const TextFormatFlags f = TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix;
+            int th = TextRenderer.MeasureText("0", Theme.Tick, Size.Empty, f).Height, lx = b.Right + Theme.Px(5);
+            float bottom = b.Bottom - th + Theme.Px(1);   // 刻度字不伸进横轴刻度那一行（下面写「dB」）
+            Action<string, float, Color> label = (s, y, c) => TextRenderer.DrawText(g, s, Theme.Tick, new Point(lx, (int)Math.Round(Math.Max(0, Math.Min(Height - th, y)))), c, f);
+            if (rfBar)
+            {
+                foreach (int v in new[] { 1, 0, -1 }) label(Theme.Num(v, "+0;-0;0"), Math.Min(bottom, b.Top + (1 - v) / 2f * b.Height - th / 2f), Theme.Axis);
+                return;
+            }
+            // 两个柄的读数先占位（挨得太近时下柄的往下让、贴底了上柄的往上让），普通刻度碰到它们就不写
+            float yt = BarY(b, TopDb), yl = BarY(b, TopDb - RangeDb);
+            float ll = Math.Min(bottom, Math.Max(yl - th / 2f, yt + th / 2f)), lt = Math.Min(yt - th / 2f, ll - th);
+            double perDb = b.Height / (barHi - barLo);
+            int step = new[] { 10, 20, 30, 50 }.FirstOrDefault(s => s * perDb >= th + Theme.Px(3));
+            if (step == 0) step = 100;
+            using (var pen = new Pen(Theme.Line))
+                for (double d = Math.Ceiling(barLo / step) * step; d <= barHi + 1e-9; d += step)
+                {
+                    float y = BarY(b, d), ty = Math.Min(bottom, y - th / 2f);
+                    g.DrawLine(pen, b.Right, y, b.Right + Theme.Px(3), y);
+                    if (Math.Abs(ty - lt) >= th && Math.Abs(ty - ll) >= th) label(Theme.Num(d, "+0;-0;0"), ty, Theme.Axis);
+                }
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            foreach (float y in new[] { yt, yl })   // 拖柄：比色条宽出两边的白色圆角小块，深色描边
+                using (var path = Theme.Round(new RectangleF(b.Left - Theme.Px(3), y - Theme.Px(3), b.Width + Theme.Px(6), Theme.Px(6)), Theme.Px(2)))
+                using (var pen = new Pen(barDrag > 0 ? Theme.Accent : Theme.Text, Math.Max(1f, Theme.K)))
+                {
+                    g.FillPath(Brushes.White, path);
+                    g.DrawPath(pen, path);
+                }
+            g.SmoothingMode = SmoothingMode.None;
+            label(Theme.Num(TopDb, "+0;-0;0"), lt, Theme.Text);
+            label(Theme.Num(TopDb - RangeDb, "+0;-0;0"), ll, Theme.Text);
+            label("dB", plot.Bottom + Theme.Px(3), Theme.Muted);   // 和横轴刻度一行，在「x (mm)」右边隔开一截
+        }
+
+        /// <summary>点在色标上的哪儿：0 不在（射频只读也算不在）、1 上柄、2 下柄、3 中间。热区包括右边的刻度字。</summary>
+        int BarHit(Point p)
+        {
+            if (bmp == null || rfBar) return 0;
+            Rectangle b = Bar;
+            if (p.X < b.Left - Theme.Px(4) || p.Y < b.Top - Theme.Px(6) || p.Y > b.Bottom + Theme.Px(6)) return 0;
+            float dt = Math.Abs(p.Y - BarY(b, TopDb)), dl = Math.Abs(p.Y - BarY(b, TopDb - RangeDb));
+            int grab = Theme.Px(5);
+            return Math.Min(dt, dl) > grab ? 3 : dt <= dl ? 1 : 2;
+        }
+
+        void BarMove(int y)
+        {
+            double d = BarDb(Bar, y) - grabDb, top = grabTop, low = grabLow;
+            Func<double, double, double, double> clamp = (v, lo, hi) => Math.Max(lo, Math.Min(hi, v));
+            if (barDrag == 1) top = clamp(Math.Round(grabTop + d), low + 6, Math.Min(barHi, low + 120));
+            else if (barDrag == 2) low = clamp(Math.Round(grabLow + d), Math.Max(barLo, top - 120), top - 6);
+            else { double s = clamp(Math.Round(d), barLo - grabLow, barHi - grabTop); top += s; low += s; }
+            if ((top != TopDb || low != TopDb - RangeDb) && ColorWindow != null) ColorWindow(top, low);
+        }
+
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            base.OnMouseWheel(e);
+            if (BarHit(e.Location) == 0 || e.Delta == 0) return;
+            double low = TopDb - RangeDb, s = Math.Max(barLo - low, Math.Min(barHi - TopDb, Math.Sign(e.Delta) * 2.0));
+            if (s != 0 && ColorWindow != null) ColorWindow(TopDb + s, low + s);
+            var h = e as HandledMouseEventArgs;
+            if (h != null) h.Handled = true;
+        }
+
+        // 双击色标复位色窗；双击别处照旧放大 / 还原截面图
+        protected override void OnDoubleClick(EventArgs e)
+        {
+            if (BarHit(lastDown) > 0) { if (ColorReset != null) ColorReset(); return; }
+            base.OnDoubleClick(e);
+        }
+
         // ---------------- 鼠标 ----------------
 
         static bool Inside(double[][] poly, double x, double z)
@@ -325,7 +452,10 @@ namespace UndtSim
         protected override void OnMouseDown(MouseEventArgs e)
         {
             base.OnMouseDown(e);
+            lastDown = e.Location;
             if (e.Button != MouseButtons.Left) return;
+            int bh = BarHit(e.Location);
+            if (bh > 0) { barDrag = bh; grabDb = BarDb(Bar, e.Y); grabTop = TopDb; grabLow = TopDb - RangeDb; Invalidate(); return; }   // 色标在截面图外面，先判
             PointF w = W(e.Location);
             HitCursor(e.Location, out dragCX, out dragCZ);
             if (dragCX || dragCZ) return;
@@ -336,6 +466,9 @@ namespace UndtSim
         protected override void OnMouseMove(MouseEventArgs e)
         {
             base.OnMouseMove(e);
+            if (barDrag > 0) { BarMove(e.Y); return; }
+            int bh = BarHit(e.Location);
+            if (bh > 0 && !Dragging) { Cursor = bh == 3 ? Cursors.Hand : Cursors.SizeNS; return; }
             PointF w = W(e.Location);
             if (!double.IsNaN(dragX))
             {
@@ -360,6 +493,7 @@ namespace UndtSim
         protected override void OnMouseUp(MouseEventArgs e)
         {
             base.OnMouseUp(e);
+            if (barDrag > 0) { barDrag = 0; Invalidate(); return; }
             if (!double.IsNaN(dragX)) { dragX = double.NaN; hold = null; Invalidate(); if (ProbeReleased != null) ProbeReleased(); return; }
             if (dragCX || dragCZ) { dragCX = dragCZ = false; return; }
             if (down.X < 0) return;
@@ -370,18 +504,24 @@ namespace UndtSim
         }
 
         /// <summary>测试用：从 a 拖到 b（世界坐标 mm），走和鼠标一样的路。</summary>
-        internal void DragForTest(PointF a, PointF b, int steps)
+        internal void DragForTest(PointF a, PointF b, int steps) { MouseForTest(Point.Round(S(a.X, a.Y)), Point.Round(S(b.X, b.Y)), steps); }
+
+        /// <summary>测试用：按住从 a 拖到 b（控件像素）。</summary>
+        internal void MouseForTest(Point a, Point b, int steps)
         {
-            Func<PointF, Point> px = q => Point.Round(S(q.X, q.Y));
-            OnMouseDown(new MouseEventArgs(MouseButtons.Left, 1, px(a).X, px(a).Y, 0));
-            for (int i = 1; i <= steps; i++)
-            {
-                var q = new PointF(a.X + (b.X - a.X) * i / steps, a.Y + (b.Y - a.Y) * i / steps);
-                OnMouseMove(new MouseEventArgs(MouseButtons.Left, 0, px(q).X, px(q).Y, 0));
-            }
-            OnMouseUp(new MouseEventArgs(MouseButtons.Left, 1, px(b).X, px(b).Y, 0));
+            OnMouseDown(new MouseEventArgs(MouseButtons.Left, 1, a.X, a.Y, 0));
+            for (int i = 1; i <= steps; i++) OnMouseMove(new MouseEventArgs(MouseButtons.Left, 0, a.X + (b.X - a.X) * i / steps, a.Y + (b.Y - a.Y) * i / steps, 0));
+            OnMouseUp(new MouseEventArgs(MouseButtons.Left, 1, b.X, b.Y, 0));
         }
 
-        protected override void Dispose(bool disposing) { if (disposing && bmp != null) bmp.Dispose(); base.Dispose(disposing); }
+        /// <summary>测试用：色标上 db 那一点（色条中线）；在那儿滚一格（±120）、双击。</summary>
+        internal Point BarPoint(double db) { Rectangle b = Bar; return new Point(b.Left + b.Width / 2, (int)Math.Round(BarY(b, db))); }
+        internal void WheelForTest(Point p, int delta) { OnMouseWheel(new HandledMouseEventArgs(MouseButtons.None, 0, p.X, p.Y, delta)); }
+        internal void DoubleClickForTest(Point p) { lastDown = p; OnDoubleClick(EventArgs.Empty); }
+        /// <summary>测试用：色标的总量程 (下, 上) dB、色标和「x (mm)」轴名的位置（核对不重叠）。</summary>
+        internal double[] BarScale { get { return new[] { barLo, barHi }; } }
+        internal Rectangle BarBounds { get { return Bar; } }
+
+        protected override void Dispose(bool disposing) { if (disposing) { if (bmp != null) bmp.Dispose(); if (barBmp != null) barBmp.Dispose(); } base.Dispose(disposing); }
     }
 }

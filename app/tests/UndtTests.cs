@@ -38,6 +38,7 @@ static class UndtTests
         Validation();
         Edits();
         Config();
+        Blanks();
         FmcTraces();
         Live();
         Live3();
@@ -413,6 +414,18 @@ static class UndtTests
             }
         }
         finally { File.Delete(path); }
+    }
+
+    // 空白工程（启动页、文件 ▾ → 新建）：和示例工程一样的工件、探头和其余参数，只是没有缺陷；参数合理，直接能算
+    static void Blanks()
+    {
+        foreach (string k in WeldSetup.PieceKeys)
+        {
+            WeldSetup b = WeldSetup.NewBlank(k), e = WeldSetup.New(k);
+            Check(e.Flaws.Count > 0, "示例工程 " + k + " 带演示缺陷");
+            e.Flaws.Clear();
+            Check(b.Flaws.Count == 0 && b.Piece == k && b.Check() == null && UndtJson.Write(b) == UndtJson.Write(e), "空白工程 " + k + "：同示例，只是没有缺陷：" + b.Check());
+        }
     }
 
     // 原始 FMC 按（发, 收, 时刻）行优先取一道（同 Python simulate_fmc 的形状 (N_tx, N_rx, n_t)）；越界、没有 FMC 给 null；多视图在内存里重合时 FMC 共用一份不拷

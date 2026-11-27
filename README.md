@@ -32,7 +32,7 @@
 ## 测试
 
 ```bat
-test.bat         :: C#：UndtTests（ABI、工程文件、几何、实调引擎、GPU/CPU 对比）+ UiSmokeTest（直进工作台、模型树、实时 / 手动、抽屉、窄屏，截图 bin\ui_*.png）
+test.bat         :: C#：UndtTests（ABI、工程文件、几何、实调引擎、GPU/CPU 对比）+ UiSmokeTest（启动页、模型树、实时 / 手动、色标、抽屉、未保存提示、窄屏，截图 bin\ui_*.png）
 test.bat py      :: 再加 Python 默认测试（约 15 s，不含对拍）
 test.bat all     :: 再加 Python 全量（含对 bin\undt.dll 的 CPU / GPU / Python 三方对拍）
 ```

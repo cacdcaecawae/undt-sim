@@ -211,9 +211,8 @@ namespace UndtSim
         {
             UndtResult r = result;
             if (r == null) { scene.SetLayer(Scene3D.Result, null); return; }
-            double T = r.T * 1e3, reference = FixedGain && r.Mode != "beam_field" ? Reference(r) : double.NaN;
-            bool fixedGain = !double.IsNaN(reference);
-            double refv = fixedGain ? reference : Math.Max(1e-30, r.MaxAbs), top = fixedGain ? 6 : 0, range = rangeBox.Value;
+            double T = r.T * 1e3, reference = GainRef(r);
+            double refv = !double.IsNaN(reference) ? reference : Math.Max(1e-30, r.MaxAbs), top = topDb, range = rangeBox.Value;   // 和主图、色标、剖线同一个色窗
             int rows = 0;
             while (rows < r.NZ && (r.Z0 + rows * r.DZ) * 1e3 <= T + 1e-9) rows++;
             if (rows < 2) { scene.SetLayer(Scene3D.Result, null); return; }

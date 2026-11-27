@@ -1,4 +1,4 @@
-// 仿真工作台（外壳）：顶栏 | 模型树 | 属性面板 | 结果区，最下面一整行底部抽屉（A 扫 / 剖线 / 原始 FMC / 消息 / 日志）。模型树、属性面板都能手动收起。双击 UndtSim.exe 直接进这里（Program.cs），默认对接焊缝模板。
+// 仿真工作台（外壳）：顶栏 | 模型树 | 属性面板 | 结果区，最下面一整行底部抽屉（A 扫 / 剖线 / 原始 FMC / 消息 / 日志）。模型树、属性面板都能手动收起。双击 UndtSim.exe（Program.cs）先到同一窗口里的启动页（StartView），新建 / 打开 / 示例以后进工作台。
 // 按区域拆在几个文件里，是同一个类：几块共用一套参数、帧序号和结果，拆成几个类只会多出互相传话的接口。
 //   WeldForm.cs          外壳：布局、顶栏（文件 ▾、实时 / 手动、▶ 计算、后端）、窄屏、键盘、工程文件、帧序号闭环
 //   WeldForm.Tree.cs     模型树的行（摘要、状态点）、缺陷新增 / 复制 / 启用关闭 / 删除；消息抽屉（参数诊断，点一条跳到节点）
@@ -59,6 +59,11 @@ namespace UndtSim
         int treeW, propsW;                                   // 常规布局下模型树、属性面板的宽（窄屏切回来恢复）
         internal bool treeFolded, propsFolded;               // 用户手动收起的模型树（图标条）/ 属性面板：宽窄屏自动切换时不弹回
         readonly Timer keyTimer = new Timer { Interval = 250 };   // 方向键：停下 0.25 s 再重算（几何马上跟着变）
+        internal readonly StartView startView = new StartView { Dock = DockStyle.Fill, Visible = false };
+        internal bool onStart;                               // 正在启动页（工作台藏着，不发内核）
+        Control topBar;
+        /// <summary>未保存提示（测试换成不弹窗的，返回 Yes / No / Cancel）；null = 圆角对话框。显式初值：只有测试赋值，不写 CS0649。</summary>
+        internal Func<string, DialogResult> SavePrompt = null;
 
         public WeldForm(WeldSetup initial = null, string path = null)
         {
@@ -77,7 +82,7 @@ namespace UndtSim
             ResizeBegin += (s, e) => Ios.Smooth(this, true);
             ResizeEnd += (s, e) => Ios.Smooth(this, false);
 
-            Control bar = Toolbar();
+            topBar = Toolbar();
             cols = Split();
             cols.FixedPanel = FixedPanel.Panel1;   // 拉大窗口时模型树、属性面板宽度不变，多出来的给结果区
             cols.Panel1.BackColor = Theme.Back;
@@ -89,15 +94,70 @@ namespace UndtSim
             cols.Panel2.Controls.Add(inner);
             Controls.Add(cols);      // 停靠按加入的倒序排：顶栏、抽屉先占满整宽，三栏填剩下的
             Controls.Add(drawer);
-            Controls.Add(bar);
+            Controls.Add(topBar);
+            Controls.Add(startView); // 启动页时上面三块都藏起来，它占满整个窗口
 
             WireTree();
             WireResults();
             drawer.Messages.Picked += m => { if (m.Stage >= 0) tree.Select(m.Stage, m.Flaw); };
+            startView.Picked += (kind, arg) => BeginInvoke((Action)(() =>   // 下一轮消息再换：不在启动页自己的鼠标事件里把它藏起来
+            {
+                if (kind == StartView.NewKind) NewProject(arg);
+                else if (kind == StartView.ExampleKind) NewProject(arg, true);
+                else if (kind == StartView.OpenKind) OpenProject();
+                else OpenPath(arg);
+            }));
             keyTimer.Tick += (s, e) => { keyTimer.Stop(); Changed(); };
             FormClosed += (s, e) => { keyTimer.Stop(); engine.Dispose(); };
             Resize += (s, e) => CheckNarrow();
             Shown += (s, e) =>
+            {
+                AppendLog("三维渲染：" + scene.Backend);
+                if (launchError != null) AppendLog(launchError);
+                if (onStart) ShowStart(launchError, launchError != null); else EnterWorkbench();
+            };
+            FrameProbe();
+            view.Setup = setup;
+            ApplyMode();
+            RefreshTree();
+            SelectDefault();
+            BuildScene();
+            UpdateState();
+        }
+
+        /// <summary>双击 UndtSim.exe（窗口最大化，还原是 1440×860 居中）：先到启动页（新建空白 / 打开 / 最近 / 示例，还不发内核）；
+        /// 命令行给了工程文件（.undt / 旧 .utweld）直接打开进工作台，打不开就停在启动页、底下写原因。</summary>
+        internal static WeldForm Launch(string path)
+        {
+            WeldSetup s = null;
+            string why = string.IsNullOrEmpty(path) ? null : WeldSetup.TryLoad(path, out s);
+            var f = new WeldForm(why == null ? s : null, why == null ? path : null) { WindowState = FormWindowState.Maximized };
+            if (why != null) f.launchError = "打不开 " + Path.GetFileName(path) + "：" + why;
+            f.onStart = s == null;
+            if (f.onStart) f.Text = "UNDT Sim";
+            else Remember(path, true);
+            return f;
+        }
+
+        /// <summary>到启动页（启动、「文件 ▾ → 返回启动页」）：藏起工作台，最近工程重读一遍；note：底下一行提示（warn = 橙字）。</summary>
+        internal void ShowStart(string note = null, bool warn = false)
+        {
+            onStart = true;
+            startView.Set(RecentFiles(), note, warn);
+            Ios.Relayout(this, () => { topBar.Visible = cols.Visible = drawer.Visible = false; startView.Visible = true; });
+            Text = "UNDT Sim";
+            startView.Focus();
+        }
+
+        /// <summary>「文件 ▾ → 返回启动页」：先问未保存的修改。</summary>
+        internal void BackToStart() { if (ConfirmSave()) ShowStart(); }
+
+        /// <summary>启动页 → 工作台：第一次进来按真实尺寸排分栏（启动页上工作台藏着，尺寸不对）、起内核发第一帧。</summary>
+        void EnterWorkbench()
+        {
+            onStart = false;
+            Ios.Relayout(this, () => { startView.Visible = false; topBar.Visible = cols.Visible = drawer.Visible = true; });
+            if (!laidOut)
             {
                 treeW = Theme.Px(200);
                 propsW = Theme.Px(280);
@@ -110,28 +170,11 @@ namespace UndtSim
                 laidOut = true;
                 ApplyNarrow(IsNarrow);
                 PlaceViews();
-                scene.Home();
-                AppendLog("三维渲染：" + scene.Backend);
-                if (launchError != null) { AppendLog(launchError); SetNotice(launchError, Theme.Red, MessageList.Failure); }
-                Start();
-            };
+            }
+            SyncTitle();
             FrameProbe();
-            view.Setup = setup;
-            ApplyMode();
-            RefreshTree();
-            SelectDefault();
-            BuildScene();
-            UpdateState();
-        }
-
-        /// <summary>双击 UndtSim.exe 直接进工作台（窗口最大化，还原是 1440×860 居中）：默认对接焊缝模板；命令行给了工程文件（.undt / 旧 .utweld）就打开它，打不开照常开模板，状态条、消息、日志写原因。</summary>
-        internal static WeldForm Launch(string path)
-        {
-            WeldSetup s = null;
-            string why = string.IsNullOrEmpty(path) ? null : WeldSetup.TryLoad(path, out s);
-            var f = new WeldForm(why == null ? s : null, why == null ? path : null) { WindowState = FormWindowState.Maximized };
-            if (why != null) f.launchError = "打不开 " + Path.GetFileName(path) + "：" + why;
-            return f;
+            scene.Home();
+            if (!started) Start();
         }
 
         // ---------------- 布局 ----------------
@@ -174,7 +217,7 @@ namespace UndtSim
             return bar;
         }
 
-        // 文件 ▾：新建 ▸ 三种工件、打开、保存、另存为、导出截图、恢复默认
+        // 文件 ▾：新建 ▸ 三种工件（空白，没有缺陷）、示例工程 ▸、打开、保存、另存为、导出截图、恢复默认、返回启动页
         ContextMenuStrip FileMenu()
         {
             var m = Ios.Menu();
@@ -184,8 +227,15 @@ namespace UndtSim
                 string key = WeldSetup.PieceKeys[i];
                 create.Items.Add(new ToolStripMenuItem(WeldSetup.PieceNames[i], null, (s, e) => NewProject(key)));
             }
-            Disposed += (s, e) => create.Dispose();
+            var examples = Ios.Menu();
+            for (int i = 0; i < StartView.ExampleNames.Length; i++)
+            {
+                string key = StartView.ExamplePieces[i];
+                examples.Items.Add(new ToolStripMenuItem(StartView.ExampleNames[i], null, (s, e) => NewProject(key, true)));
+            }
+            Disposed += (s, e) => { create.Dispose(); examples.Dispose(); };
             m.Items.Add(new ToolStripMenuItem("新建") { DropDown = create });
+            m.Items.Add(new ToolStripMenuItem("示例工程") { DropDown = examples });
             m.Items.Add(new ToolStripMenuItem("打开…", null, (s, e) => OpenProject()) { ShortcutKeyDisplayString = "Ctrl+O" });
             m.Items.Add(new ToolStripSeparator());
             m.Items.Add(new ToolStripMenuItem("保存", null, (s, e) => SaveProject(false)) { ShortcutKeyDisplayString = "Ctrl+S" });
@@ -193,6 +243,8 @@ namespace UndtSim
             m.Items.Add(new ToolStripSeparator());
             m.Items.Add(new ToolStripMenuItem("导出截图…", null, (s, e) => ExportPng(ProjectName() + ".png", path => Scene3D.SaveWindow(this, path))));
             m.Items.Add(new ToolStripMenuItem("恢复默认参数", null, (s, e) => RestoreDefaults()));
+            m.Items.Add(new ToolStripSeparator());
+            m.Items.Add(new ToolStripMenuItem("返回启动页", null, (s, e) => BackToStart()));
             return m;
         }
 
@@ -444,7 +496,7 @@ namespace UndtSim
             UpdateState();
         }
 
-        /// <summary>状态条、▶ 计算、后端标签跟着状态走：「实时 · GPU · 28 ms · 最新」/「手动 · 已过期（按 F5 计算）」/「预览（纯单波型）」；
+        /// <summary>状态条、▶ 计算、后端标签跟着状态走：「实时 · GPU · 28 ms · 最新」/「手动 · 已过期（按 F5 计算）」/「预览（仅主波）」；
         /// 内核不能用、参数不合理、内核出错红字。</summary>
         void UpdateState()
         {
@@ -458,7 +510,7 @@ namespace UndtSim
             else if (computeError != null && r == null) stateBar.SetState(mode, m, "仿真内核出错（详见日志）", Theme.Red);
             else if (stale && (engine.Busy || !manual)) stateBar.SetState(mode, m, kind ?? "…", m, "计算中…", m);
             else if (stale) stateBar.SetState(mode, m, "已过期（按 F5 计算）", Theme.Orange);
-            else if (r != null) stateBar.SetState(mode, m, kind ?? "…", m, Theme.Num(r.RoundMs, "0") + " ms", m, shownPreview ? "预览（纯单波型）" : "最新", shownPreview ? Theme.Orange : Theme.Green);
+            else if (r != null) stateBar.SetState(mode, m, kind ?? "…", m, Theme.Num(r.RoundMs, "0") + " ms", m, shownPreview ? "预览（仅主波）" : "最新", shownPreview ? Theme.Orange : Theme.Green);
             stateBar.SetNote(notice.Length > 0 ? notice : mixed ? MixedHint : "", notice.Length > 0 ? noticeColor : Theme.Orange);
             bool can = started && engineError == null && problem == null, primary = can && stale && !engine.Busy;
             calcButton.Enabled = can;
@@ -499,6 +551,11 @@ namespace UndtSim
         /// F5 计算；Ctrl+S 保存、Ctrl+Shift+S 另存为、Ctrl+O 打开。</summary>
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
         {
+            if (onStart)   // 启动页：方向键、回车给启动页挑选，只认 Ctrl+O（藏着的工程不保存、不计算、不挪探头）
+            {
+                if (keyData == (Keys.Control | Keys.O)) { OpenProject(); return true; }
+                return base.ProcessCmdKey(ref msg, keyData);
+            }
             Control leaf = FocusedLeaf();
             bool vertical = keyData == Keys.Up || keyData == Keys.Down;
             if ((vertical || keyData == Keys.Left || keyData == Keys.Right) && !(leaf is TextBoxBase) && !(leaf is Dropdown) && !(vertical && leaf is ModelTree)) { Nudge(keyData); return true; }
@@ -553,17 +610,21 @@ namespace UndtSim
             scene.Home();
         }
 
-        internal void NewProject(string piece)
+        /// <summary>新建（文件 ▾ → 新建、启动页的卡片）：空白工程 —— 工件、探头默认，没有缺陷；example：带演示缺陷的示例工程。先问未保存的修改。</summary>
+        internal void NewProject(string piece, bool example = false)
         {
+            if (!ConfirmSave()) return;
             file = null;
-            LoadSetup(WeldSetup.New(piece));
+            LoadSetup(example ? WeldSetup.New(piece) : WeldSetup.NewBlank(piece));
             modified = false;
             SyncTitle();
-            SetNotice("新建" + setup.PieceName, Theme.Muted);
+            SetNotice((example ? "示例：" : "新建") + setup.PieceName, Theme.Muted);
+            if (onStart) EnterWorkbench();
         }
 
         void RestoreDefaults()
         {
+            if (!ConfirmSave()) return;
             LoadSetup(WeldSetup.New(setup.Piece));   // 回到当前工件类型的默认，不换工件、不换文件名
             modified = false;
             MarkModified();
@@ -572,16 +633,33 @@ namespace UndtSim
 
         void OpenProject()
         {
+            if (!ConfirmSave()) return;
             using (var d = new OpenFileDialog { Filter = OpenFilter, Title = "打开工程" })
-            {
-                if (d.ShowDialog(this) != DialogResult.OK) return;
-                string why = OpenFile(d.FileName);
-                if (why != null) AppendLog("打不开 " + d.FileName + "：" + why);
-                SetNotice(why ?? "已打开 " + Path.GetFileName(d.FileName), why == null ? Theme.Green : Theme.Red, why == null ? MessageList.Info : MessageList.Failure);
-            }
+                if (d.ShowDialog(this) == DialogResult.OK) OpenPath(d.FileName);
         }
 
-        /// <summary>读工程（.undt，或旧 .utweld）：成功返回 null；读不了返回原因，当前工程不动。</summary>
+        /// <summary>打开一个工程（文件 ▾ → 打开、启动页的最近工程）：成功进工作台；文件不在了温和提示、从最近列表去掉；读不了写原因（启动页底下 / 状态条）。</summary>
+        void OpenPath(string path)
+        {
+            string name = Path.GetFileName(path), why = File.Exists(path) ? OpenFile(path) : null;
+            if (!File.Exists(path))
+            {
+                Remember(path, false);
+                string t = "找不到 " + name + "（可能被移走或删掉了），已从最近工程里去掉";
+                if (onStart) ShowStart(t, true); else SetNotice(t, Theme.Orange, MessageList.Warning);
+                return;
+            }
+            if (why != null)
+            {
+                AppendLog("打不开 " + path + "：" + why);
+                if (onStart) ShowStart("打不开 " + name + "：" + why, true); else SetNotice("打不开 " + name + "：" + why, Theme.Red, MessageList.Failure);
+                return;
+            }
+            if (onStart) EnterWorkbench();
+            SetNotice("已打开 " + name, Theme.Green);
+        }
+
+        /// <summary>读工程（.undt，或旧 .utweld）：成功返回 null（记进最近工程）；读不了返回原因，当前工程不动。</summary>
         internal string OpenFile(string path)
         {
             WeldSetup s;
@@ -591,22 +669,73 @@ namespace UndtSim
             LoadSetup(s);
             modified = false;
             SyncTitle();
+            Remember(path, true);
             return null;
         }
 
-        /// <summary>保存：有 .undt 文件名就直接写，否则（新建、旧 .utweld、另存为）问文件名。</summary>
-        internal void SaveProject(bool saveAs)
+        /// <summary>保存：有 .undt 文件名就直接写，否则（新建、旧 .utweld、另存为）问文件名。真存下了返回 true；取消存、写不进去返回 false（要丢工程的地方据此停下）。</summary>
+        internal bool SaveProject(bool saveAs)
         {
             string path = file;
             if (saveAs || path == null || !path.EndsWith(WeldSetup.Ext, StringComparison.OrdinalIgnoreCase))
                 using (var d = new SaveFileDialog { Filter = "UNDT 工程 (*" + WeldSetup.Ext + ")|*" + WeldSetup.Ext, FileName = ProjectName() + WeldSetup.Ext, Title = "保存工程" })
                 {
-                    if (d.ShowDialog(this) != DialogResult.OK) return;
+                    if (d.ShowDialog(this) != DialogResult.OK) return false;
                     path = d.FileName;
                 }
-            try { setup.Save(path); file = path; modified = false; SyncTitle(); SetNotice("已保存 " + Path.GetFileName(path), Theme.Green); }
+            try { setup.Save(path); file = path; modified = false; SyncTitle(); Remember(path, true); SetNotice("已保存 " + Path.GetFileName(path), Theme.Green); return true; }
             catch (IOException ex) { SetNotice("保存失败：" + ex.Message, Theme.Red, MessageList.Failure); }
             catch (UnauthorizedAccessException ex) { SetNotice("保存失败：" + ex.Message, Theme.Red, MessageList.Failure); }
+            return false;
+        }
+
+        /// <summary>要丢掉当前工程之前（关窗、新建、打开、返回启动页、恢复默认）：有没存的修改就问「保存 / 不保存 / 取消」。
+        /// 保存（真存下了才继续：取消存、写不进去都留在原工程）、不保存 → true；取消 → false。在启动页、没改过直接 true。</summary>
+        internal bool ConfirmSave()
+        {
+            if (onStart || !modified) return true;
+            string q = "当前工程「" + ProjectName() + "」有未保存的修改，是否保存？";
+            DialogResult a = SavePrompt != null ? SavePrompt(q) : AskSave(q);
+            if (a == DialogResult.Yes) return SaveProject(false);
+            return a == DialogResult.No;
+        }
+
+        // 圆角确认框（Ios.Alert，不用系统 MessageBox）：保存 / 不保存 / 取消；Esc、× 都算取消
+        DialogResult AskSave(string q)
+        {
+            using (var a = new Alert("保存修改", q, "保存", false, "不保存"))
+            {
+                DialogResult d = a.ShowDialog(this);
+                return d == DialogResult.OK ? DialogResult.Yes : d == DialogResult.No ? DialogResult.No : DialogResult.Cancel;
+            }
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            if (!ConfirmSave()) e.Cancel = true;
+            base.OnFormClosing(e);
+        }
+
+        /// <summary>最近打开 / 保存过的工程（最多 6 个，新的在前）存在 %LocalAppData%\UndtSim\recent.txt，不写仓库目录；测试换成临时文件。</summary>
+        internal static string RecentPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "UndtSim", "recent.txt");
+
+        internal static List<string> RecentFiles()
+        {
+            try { return File.Exists(RecentPath) ? File.ReadAllLines(RecentPath).Select(l => l.Trim()).Where(l => l.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).Take(6).ToList() : new List<string>(); }
+            catch (IOException) { return new List<string>(); }
+            catch (UnauthorizedAccessException) { return new List<string>(); }
+        }
+
+        /// <summary>记进最近工程（放最前）/ 从里面去掉。记不下来不影响打开、保存。</summary>
+        internal static void Remember(string path, bool add)
+        {
+            string full = Path.GetFullPath(path);
+            List<string> list = RecentFiles();
+            list.RemoveAll(p => string.Equals(p, full, StringComparison.OrdinalIgnoreCase));
+            if (add) list.Insert(0, full);
+            try { Directory.CreateDirectory(Path.GetDirectoryName(RecentPath)); File.WriteAllLines(RecentPath, list.Take(6)); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
         }
 
         void ExportPng(string name, Action<string> save)
