@@ -1,0 +1,238 @@
+// 结果的二维显示（样式照仿真内核自带的界面）：
+//   BScanView：横轴序列号、纵轴时间（朝下），jet 色表（深蓝 → 蓝 → 青 → 黄 → 红），图像四角圆，白色十字光标 + 深色药丸读数
+//   AScanView：光标所在序列的 A 扫，横轴时间、纵轴幅值；竖线光标跟着 B 扫的时间
+// 光标照内核界面的操作：拖线，不是点哪跳哪。鼠标移到横线上变 ↕（只改时间），竖线上变 ↔（只改序列），交点上变 ✥（两个一起改）
+using System;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+
+namespace UndtSim
+{
+    static class Jet
+    {
+        /// <summary>v ∈ [0, 1] → 深蓝 (0,0,130) → 蓝 → 青 → 黄 → 红 → 暗红。</summary>
+        public static Color At(double v)
+        {
+            v = Math.Max(0, Math.Min(1, v));
+            Func<double, int> ch = x => (int)Math.Round(255 * Math.Max(0, Math.Min(1, x)));
+            return Color.FromArgb(ch(1.5 - Math.Abs(4 * v - 3)), ch(1.5 - Math.Abs(4 * v - 2)), ch(1.5 - Math.Abs(4 * v - 1)));
+        }
+    }
+
+    /// <summary>两个视图共用：时间范围、光标时刻、拖线、刻度取整、白底读数框。</summary>
+    abstract class ScanViewBase : Control
+    {
+        protected static Font AxisFont { get { return Theme.Tick; } }   // 跟着界面字号走（测试模拟高 DPI 时也一起放大）
+        public event Action CursorMoved;
+        protected const int Grab = 5;    // 离光标线几个像素以内算抓住了线
+        protected bool dragX, dragY;     // 正在拖竖线 / 横线
+
+        protected ScanViewBase()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            BackColor = Color.White;
+        }
+
+        public double T0 { get; set; }   // 时间轴范围 µs
+        public double T1 { get; set; }
+        public double CursorTime { get; set; } = double.NaN;
+        public bool Stale { get; set; }   // 结果过期：画灰
+
+        protected abstract Rectangle Plot { get; }
+        protected abstract bool HasData { get; }
+        protected abstract PointF CursorAt { get; }               // 光标交点（只有竖线的视图 Y 给 NaN）
+        protected abstract void DragTo(Point p, bool x, bool y);  // 按住的线跟着鼠标走
+
+        protected void RaiseCursor() { if (CursorMoved != null) CursorMoved(); }
+
+        /// <summary>拖到 p：马上重画自己（Update，不等 WM_PAINT 排队），再通知联动的视图。测试也走这里。</summary>
+        internal void Drag(Point p, bool x, bool y)
+        {
+            DragTo(p, x, y);
+            Invalidate();
+            Update();
+            RaiseCursor();
+        }
+
+        /// <summary>正在拖光标线（按下到松开）。</summary>
+        internal bool Dragging { get { return dragX || dragY; } }
+
+        /// <summary>光标交点在控件里的位置（测试用）。</summary>
+        internal PointF CursorPoint { get { return CursorAt; } }
+
+        void Hit(Point p, out bool x, out bool y)
+        {
+            x = y = false;
+            if (!HasData || !Plot.Contains(p)) return;
+            PointF c = CursorAt;
+            x = Math.Abs(p.X - c.X) <= Grab;
+            y = !float.IsNaN(c.Y) && Math.Abs(p.Y - c.Y) <= Grab;
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (e.Button == MouseButtons.Left) Hit(e.Location, out dragX, out dragY);
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e) { base.OnMouseUp(e); dragX = dragY = false; }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            if (dragX || dragY) { Drag(e.Location, dragX, dragY); return; }
+            bool x, y;
+            Hit(e.Location, out x, out y);
+            Cursor = x && y ? Cursors.SizeAll : y ? Cursors.SizeNS : x ? Cursors.SizeWE : Cursors.Default;
+        }
+
+        protected static double NiceStep(double raw)
+        {
+            if (raw <= 0 || double.IsNaN(raw)) return 1;
+            double e = Math.Pow(10, Math.Floor(Math.Log10(raw))), f = raw / e;
+            return (f < 1.5 ? 1 : f < 3 ? 2 : f < 7 ? 5 : 10) * e;
+        }
+
+        /// <summary>光标读数：深色药丸 + 白字。</summary>
+        protected static void Badge(Graphics g, string text, float x, float y)
+        {
+            const TextFormatFlags f = TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.SingleLine;
+            Size s = TextRenderer.MeasureText(text, AxisFont, Size.Empty, f);
+            float h = s.Height + Theme.Px(4);
+            var r = new RectangleF(x, y, s.Width + Theme.Px(12), h);
+            SmoothingMode old = g.SmoothingMode;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var path = Theme.Round(r, h / 2)) using (var b = new SolidBrush(Color.FromArgb(217, Theme.Text))) g.FillPath(b, path);
+            g.SmoothingMode = old;
+            TextRenderer.DrawText(g, text, AxisFont, Rectangle.Round(r), Color.White, f);
+        }
+
+        /// <summary>下边横轴的轴名：写在刻度那一行的最右头（灰色），返回它的左边（再往右的刻度不写，免得重叠）。</summary>
+        protected static int AxisName(Graphics g, string text, Rectangle p)
+        {
+            Size ts = TextRenderer.MeasureText(text, AxisFont);
+            int x = p.Right - ts.Width + Theme.Px(6);   // MeasureText 两边带一点空白，往右挪一点和绘图区右边对齐
+            TextRenderer.DrawText(g, text, AxisFont, new Point(x, p.Bottom + Theme.Px(5)), Theme.Muted);
+            return x - Theme.Px(4);
+        }
+
+        protected void Empty(Graphics g, string text)
+        {
+            TextRenderer.DrawText(g, text, Theme.Body, ClientRectangle, Theme.Muted, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+        }
+    }
+
+    class AScanView : ScanViewBase
+    {
+        float[] trace, trace2;   // trace2：第二条（声场「分开」时的横波，橙色），和第一条共用纵轴
+        double t0, dt, peak = 1;
+        bool positive;   // 全是非负的（声场剖面）：底线在下边，不在中间
+        public string AxisLabel = "时间 (µs)", EmptyText = "A 扫";   // 声场剖面：x (mm) / 深度 (mm)
+        public double ViewT0 = double.NaN, ViewT1 = double.NaN;   // 只看这一段（B 扫放大时跟着）；NaN = 整条
+        public double GateFrom = double.NaN, GateTo = double.NaN;  // 闸门起止：画两条橙色竖线；NaN 不画
+        // 看的范围夹在这条的时间窗里；夹完是空的（按深度放大时换算出的时间落在窗外）就看整条，免得除以 0
+        bool ViewOk { get { return !double.IsNaN(ViewT0) && !double.IsNaN(ViewT1) && Math.Min(T1, ViewT1) - Math.Max(T0, ViewT0) > 1e-9; } }
+        double V0 { get { return ViewOk ? Math.Max(T0, ViewT0) : T0; } }
+        double V1 { get { return ViewOk ? Math.Min(T1, ViewT1) : T1; } }
+
+        protected override Rectangle Plot
+        {
+            get { return Rectangle.FromLTRB(Theme.Px(14), Theme.Px(18), Width - Theme.Px(14), Height - Theme.Px(30)); }
+        }
+
+        protected override bool HasData { get { return trace != null; } }
+        protected override PointF CursorAt { get { return new PointF(double.IsNaN(CursorTime) ? -1000 : XOf(CursorTime), float.NaN); } }
+        protected override void DragTo(Point p, bool x, bool y) { if (x) CursorTime = TimeAt(p.X); }
+
+        double TimeAt(int x) { Rectangle p = Plot; return V0 + (V1 - V0) * Math.Max(0, Math.Min(1, (x - p.Left) / (double)Math.Max(1, p.Width))); }
+        float XOf(double t) { Rectangle p = Plot; return p.Left + (float)((t - V0) / (V1 - V0) * p.Width); }
+
+        /// <summary>一条 A 扫；纵轴按这条的峰值自动缩放（弱回波也看得清）；时间轴范围和 B 扫一致。second：同一轴上再画一条（橙色），纵轴按两条一起的峰值。</summary>
+        public void SetTrace(float[] a, double start, double step, bool stale, float[] second = null)
+        {
+            trace = a;
+            trace2 = a == null ? null : second;
+            t0 = start; dt = step;
+            T0 = start;
+            T1 = a == null ? start + 1 : start + (a.Length - 1) * step;
+            peak = 1e-12;
+            positive = a != null;
+            foreach (float[] tr in new[] { a, trace2 })
+                if (tr != null) foreach (float v in tr) { peak = Math.Max(peak, Math.Abs(v)); if (v < 0) positive = false; }
+            Stale = stale;
+            Invalidate();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.Clear(BackColor);
+            if (trace == null) { Empty(g, EmptyText); return; }
+            Rectangle p = Plot;
+            float mid = positive ? p.Bottom : p.Top + p.Height / 2f, half = positive ? p.Height * 0.95f : p.Height / 2f * 0.95f;
+            // 不画方框：只有底下的时间轴和中间的零线
+            if (!positive) using (var pen = new Pen(Theme.Border)) g.DrawLine(pen, p.Left, mid, p.Right, mid);
+            using (var pen = new Pen(Theme.Line)) g.DrawLine(pen, p.Left, p.Bottom, p.Right, p.Bottom);
+            // 下边：时间轴，刻度按大约 70 px 一格取整；轴名写在刻度那一行的右头，挡着的刻度不写
+            int lx = AxisName(g, AxisLabel, p);
+            double step = NiceStep((V1 - V0) * Theme.Px(70) / Math.Max(1, p.Width));
+            using (var pen = new Pen(Theme.Line))
+                for (double t = Math.Ceiling(V0 / step - 1e-9) * step; t <= V1 + 1e-9; t += step)
+                {
+                    float x = XOf(t);
+                    g.DrawLine(pen, x, p.Bottom, x, p.Bottom + Theme.Px(4));
+                    string s = Theme.Num(t, step < 1 ? "0.0" : "0");
+                    Size sz = TextRenderer.MeasureText(s, AxisFont);
+                    if (x + sz.Width / 2 < lx) TextRenderer.DrawText(g, s, AxisFont, new Point((int)x - sz.Width / 2, p.Bottom + Theme.Px(5)), Theme.Axis);
+                }
+            // 闸门：起止两条橙色竖线（光标那个序列的）
+            using (var pen = new Pen(Theme.Orange, 2f * Theme.K))
+                foreach (double gt in new[] { GateFrom, GateTo })
+                    if (gt >= V0 && gt <= V1) g.DrawLine(pen, XOf(gt), p.Top, XOf(gt), p.Bottom);
+            // 采样点多：每个像素列取这一段的最大最小值画竖线，几千个采样点也画得快、不丢尖峰；采样点比像素少（声场剖面、放大后）：直接连点
+            int cols = Math.Max(2, p.Width);
+            Region clip = g.Clip;   // 下面 g.Clip = clip 还原后就放掉
+            g.SetClip(new Rectangle(p.Left, 0, p.Width + 1, Height));   // 放大时两头伸出去的点不画到外面
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            foreach (float[] tr in new[] { trace, trace2 })
+            {
+                if (tr == null) continue;
+                using (var pen = new Pen(Stale ? Theme.Line : tr == trace ? Theme.Text : Theme.Orange, 1.2f * Theme.K))
+                {
+                    if ((V1 - V0) / dt < cols)
+                    {
+                        var pts = new PointF[tr.Length];
+                        for (int i = 0; i < tr.Length; i++) pts[i] = new PointF(XOf(t0 + i * dt), mid - (float)(tr[i] / peak) * half);
+                        if (pts.Length > 1) g.DrawLines(pen, pts);
+                        continue;
+                    }
+                    PointF[] his = new PointF[cols], los = new PointF[cols];
+                    for (int c = 0; c < cols; c++)
+                    {
+                        int i0 = (int)((TimeAt(p.Left + c) - t0) / dt), i1 = Math.Max(i0 + 1, (int)((TimeAt(p.Left + c + 1) - t0) / dt));
+                        float lo = 0, hi = 0;
+                        for (int i = Math.Max(0, i0); i < Math.Min(tr.Length, i1); i++) { lo = Math.Min(lo, tr[i]); hi = Math.Max(hi, tr[i]); }
+                        his[c] = new PointF(p.Left + c, mid - (float)(hi / peak) * half);
+                        los[c] = new PointF(p.Left + c, mid - (float)(lo / peak) * half);
+                    }
+                    g.DrawLines(pen, his);
+                    if (!positive) g.DrawLines(pen, los);
+                }
+            }
+            g.SmoothingMode = SmoothingMode.None;
+            g.Clip = clip;
+            clip.Dispose();
+            if (!double.IsNaN(CursorTime))
+            {
+                float cx = XOf(CursorTime);
+                using (var pen = new Pen(Theme.Accent)) g.DrawLine(pen, cx, p.Top, cx, p.Bottom);
+                Badge(g, Theme.Num(CursorTime, "F2"), cx + 2, p.Top + 2);
+            }
+        }
+    }
+
+}

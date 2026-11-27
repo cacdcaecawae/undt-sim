@@ -1,0 +1,23 @@
+[project]
+name = "undt"
+version = "0.1.0"
+description = "基于解析/半解析模型的超声相控阵仿真与成像原型（2D）"
+requires-python = ">=3.10"
+dependencies = ["numpy", "scipy", "matplotlib"]
+
+[project.optional-dependencies]
+dev = ["pytest", "h5py"]
+fast = ["numba"]   # 可选：TFM、Fermat、晶粒 splat 的并行核；没装时自动回退纯 NumPy
+
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["undt", "undt.blocks"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-m 'not parity'"
+markers = ["parity: 原生 DLL 与 Python 基准的完整 CPU/GPU 对拍"]

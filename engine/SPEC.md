@@ -1,0 +1,214 @@
+# undt 原生内核契约（Python 黄金基准 ↔ C++ undt.dll）
+
+Python 库 `python\undt\`（基线 `1a78bda`）是数学真值。本文件列出这一轮**两边都要按同一写法实现**的新规则和改动；
+没列出的函数按 Python 源码逐行移植（同样的公式、迭代次数、阈值、网格规则），对拍容差：确定性图像 / 波形相对误差 < 1e-4，
+晶粒散斑只比统计量（各深度段 RMS 偏差 < 0.3 dB）。ABI 见 `undt_api.h`。
+
+记号：`c(m)` 为工件 m 波声速（m ∈ {L, T}），`wave` 为作业的成像波型，`f` 为带内频点（`|spectrum(f)| > 1e-3` 且 `f > 0`，按 `rfftfreq(n_t, 1/fs)` 取），
+`k = 2πf / c(wave)`（2.5D 参考波数），`H = probe.elevation`。
+
+## 1. 界面系数与声线
+
+### 1.1 `t_fluid_solid`：无 1/cos 的等价式（P1-12）
+
+`Z1 = ρ1 c1L`、`Zp = ρ2 cL`、`Zs = ρ2 cT`，`p = sin1 / c1L`，`cos1 = √(1 − sin1² + 0j)`，`cosp = √(1 − (cL p)² + 0j)`，
+`sins = cT p`，`coss = √(1 − sins² + 0j)`，`s2 = 2 sins coss`，`c2 = 1 − 2 sins²`（复数平方根取主值，虚部 ≥ 0）：
+
+```
+D  = Zp·cos1·c2² + 4·Zs·cos1·cosp·sins²·coss + Z1·cosp
+Tp = 2·Z1·cos1·c2 / D
+Ts = 4·Z1·cos1·cosp·sins / D        （m2.ct = 0 时为 0）
+R  = (Zp·cos1·c2² + 4·Zs·cos1·cosp·sins²·coss − Z1·cosp) / D
+```
+
+即旧式分子分母同乘 `cos1·cosp`，并把 `zs·s2²` 化简成 `4·Zs·sins²·coss`（不能再乘 coss：第二临界角处 coss = 0 会让 D 的三项同时为 0）。
+非临界处与旧式相同到舍入；精确第一临界角（cosp = 0）、第二临界角（coss = 0）与掠射（`cos1 = 0` → Tp = Ts = 0、R = −1）都有限。
+
+### 1.2 `fermat_bounce`：零长段的精确退化（P1-12）
+
+三段 `(h1 = −zs, c1)`、`(T, ca)`、`(hb = T − zt, cb)`。**只有 h > 0 的段参与**：`pmax = 1 / max{c_k : h_k > 0}`，
+二分 64 次判据 `Σ_{h_k>0} h_k·tan(p c_k) > dx`（`tan(s) = s / √max(1 − s², 1e-300)`），`p` 取最后区间中点。
+h > 0 的段：`cos_k = √(1 − s_k²)`，`r_k = h_k / cos_k`；h ≤ 0 的段：`r_k = 0`，`s_k = clip(p c_k, −1, 1)`，`cos_k = √(1 − s_k²)`。
+`t = Σ r_k / c_k`，`xi = xs + (h1 > 0 ? h1·s1/cos1 : 0)`，`xb = xi + T·sa/cosa`。目标恰在底面（hb = 0）时声线正好落到目标。
+下游的扩散分母（`_bounce_sources` 里的 `c_k·r_k/cos_k²`，`_backwall` 同理）对 r_k = 0 的段取 0（否则 hb = 0 且 p·cb ≥ 1 时 cosb = 0，0·∞ = NaN）。
+
+### 1.3 `_interp`（成像取样，含 numba / C++ das 核）：末样点（P1-18）
+
+长度 n（≥ 2）、小数位置 x：`x < 0` 或 `x > n − 1` 为 0；否则 `i0 = min(floor(x), n − 2)`、`fr = x − i0`，
+值 `(a[i0](1 − fr) + a[i0+1]·fr·e^{−iθ})·e^{iθ fr}`。x = n − 1 精确返回 a[n − 1]。
+
+### 1.4 `sscan_grid`：扇区内有界二分（P1-11）
+
+`g(θ) = exit_point(θ) + z·tanθ − x` 在扇区 `[θa, θb]`（`angles[0]`、`angles[-1]`，弧度）内单调增。
+`g(θa) > 0` 或 `g(θb) < 0` → NaN（扇区外）；否则在 `[θa, θb]` 上二分 60 次取中点。`u = (deg(θ) − angles[0]) / dang`，
+`v = (z − zs[0]) / (zs[1] − zs[0])`，还要求 `0 ≤ v ≤ n_s − 1`；双线性插值 `i = min(floor(u), nA − 2)`（v 同理），实部、虚部各插。
+`wedge.cl / c(wave) · max(|sin θa|, |sin θb|, |sin θ_ascan|) ≥ 1`（楔块内超临界）→ 作业报错。桌面端点击选角用同一判据（在 [A0, A1] 内二分，界外取最近端点）。
+
+## 2. 大孔级数（P0-05）
+
+`SDH` 级数**逐频点截断**：频点 f 的项数 `N_f = floor(k_s(f)·a) + 20`（n = 0..N_f − 1，k_s = 2πf / cT）。各频点只算自己的
+`N_f` 项（NumPy 可按 N_f 分组，或先用 `np.where` 把 n ≥ N_f 的项置零再求和——不能让溢出的 inf 参与乘法）。
+C++：`J_n` 用 Miller 向下递推（按 J0 + 2ΣJ_2k = 1 归一），`Y_0`、`Y_1` 由 Neumann 级数（用同一组 J）给出后向上递推 `Y_n`，
+`H_n = J_n + iY_n`，`H'_n = H_{n−1} − (n/x)H_n`；对 scipy 逐点核对到 1e-10 相对误差。
+
+## 3. 点状缺陷：球形气孔、平底孔（3D，取代“截面圆柱”）
+
+出平面不再用截面。缺陷中心离面 `Δy = probe.y − y_c`，各声路 P、各阵元 i 的出平面等效距离
+`R_{P,i} = oop_distance(P)_i · c(P 末字母) / c(wave)`（与现有 2.5D 同一折算），单程点目标 Fresnel 因子：
+
+```
+E(Δy; R, k) = (F(u₊) − F(u₋)) / (1 + i),   F(u) = C(u) + i·S(u),   u± = (±H/2 − Δy)·√(k / (π R))
+```
+
+近场、|Δy| < H/2 时 → 1，远场 ∝ R^{-1/2}。线状缺陷的 2.5D 因子是 `elevation_factor(H, R_tx + R_rx, k)`（= ∫E_tx E_rx dy / H）；
+点状缺陷换成 `E(Δy; R_tx, k)·E(Δy; R_rx, k) / H`（收发各自的 R），其余（V_i^a、V_j^b、视图分组、互易权重）不变。
+远场 E·E ∝ 1/R，与 2D 的 1/R 合成 r⁻² 的 DAC；沿焊缝扫查得到 E² 的包络。
+
+- **PORE**（球形气孔，半径 a）：面内用 **真实半径 a** 的 SDH 弹性精确级数 `A_SDH`，乘球面出平面驻相适配
+  `L_y = √(2π a / (k_a + k_b))·e^{iπ/4}`（`k_a = 2πf/c(mode_in)`，`k_b = 2πf/c(mode_out)`；各 y 切片镜面点后退
+  `(k_a + k_b)y²/(2a)` 的相位积分），即 `A_eff = A_SDH(a)·L_y`。shortcut：几何声学级的适配（ka ≳ 3 时成立）。
+- **FBH**（平底孔圆盘，直径 d、法向倾角 angle_deg）：沿直径的 `_segments(step)` 面元（同 `scatter.FBH`），每个面元弧长权重再乘
+  该处弦长 `2√max(r² − s², 0)`（s 为面元相对中心的有符号位置，r = d/2），按 `elastic_kirchhoff` 同样的对称化 / 互易规则，不加 PTD。
+- `H = 0`（纯 2D）时没有出平面声场：作业里有点状缺陷即报错“气孔 / 平底孔是点状缺陷，需要阵元长度 elevation > 0”。
+- 点状缺陷总是参与正演（离面由 E 衰减）；“截面内”列表按 `|Δy| < a`（PORE）、`|Δy| < d/2`（FBH）。
+- 作业 JSON：`pore` 字段 `center, y_center, radius`；`fbh` 字段 `center, diameter, angle_deg, step（可选）, y_center`（不再有 `y` 范围）。
+
+## 4. 长裂纹自动分块（CRACK、POLYLINE）
+
+总长 L（CRACK 为 length，POLYLINE 为各段长之和）。`c_min` = 本作业缺陷视图所有声路里出现过的波型字母的最小声速，
+`k_max = 2π f[-1] / c_min`，`r_min = min_i |el_i − center|`（阵元中心到缺陷中心的直线距离），
+`L_max = √(π r_min / (2 k_max)) / 4`（每块 k L_b² / r ≤ π/32），块数 `m = min(64, K, max(1, ceil(L / L_max)))`，K 为单面面元数。
+收紧 4 倍的原因（A 实测，接触式 32 阵元 5 MHz、5 mm 40° 斜裂纹深 15 mm、开尖端衍射，TFM 裂纹中点残余相对最强尖端）：
+π/2 判据 m = 4 时中点 −24.3 dB，m = 16 起收敛到 −33.7 dB（逐面元 m = 300 同值）。块边界上线性化相位斜率突变，
+非镜面方向的端点残余 ∝ 2L_b / r，与 Fresnel 判据无关，所以按收敛实测定系数。
+
+- `f[-1]`：`simulate_fmc` 里分块用带内最高频点；引擎定采集窗（§5 第 2 项）时先要知道各块中心，此时 n_t 未定，调用同一个分块函数但用
+  `k_max = 2π f_hi / c_min`（f_hi 见 §5）。两者至多差一个频率格，块数几乎总相同；不同时算出的窗只会更长（更保守）。两种语言都照此做，n_t 才一致。
+- m = 1：与现在完全相同（中心、面元、尖端都不变）。
+- m > 1：单面面元按弧长顺序 k = 0..K−1 编号，归入块 `floor(k·m / K)`。块中心 = 该块面元位置按弧长权重的加权平均（绝对坐标）；
+  块的面元 = 两面（法向 ±n）的这些面元，位置相对块中心。尖端：首端尖端归第 0 块、末端尖端归第 m−1 块（位置相对所在块中心），
+  PTD 正则化长度仍用整条裂纹的 `w.sum()/2`。每块当作一个独立缺陷：在块中心算各声路入射场、出平面距离和散射幅值，FMC 相干相加。
+
+## 5. 采样率与采集窗（P0-07、P0-01）
+
+- 高斯谱 `σ_f = bw·f0 / (2√(2 ln 2))`，带上限 `f_hi = f0 + σ_f·√(2 ln 1000)`。作业不给 fs（C ABI：fs = 0）时
+  `fs = max(25e6, 1e6·ceil(4 f_hi / 1e6))`；给了 fs 而 `f_hi ≥ fs/2` → 报错（写明需要的最低采样率）。
+- 采集窗 `[0, t_max)`，`n_t = 512·ceil(t_max·fs / 512)`，t_max 取下列各项的最大值再加 `2·δ_max + tail`：
+  1. 成像网格四角（展开坐标 `(x0, z1)、(x1, z1)、(x0, 0)、(x1, 0)`）的 `2·max_i travel_time(wave)`（直线展开走时，同旧版）；
+  2. 每个缺陷（分块后的每块）中心对本作业缺陷声路集合里每条声路的 `2·max_{i,P} travel_time(P)`，再加 `2·ext / c_min`
+     （ext = 面元相对中心的最大距离；SDH / PORE 为半径）；
+  3. 底面回波开启时：各波型组合、各收发对按 `_backwall` 的 `fermat_bounce` 走时的最大值；
+  4. 散斑开启时：晶粒区四角 `(gx0, 0)、(gx1, 0)、(gx0, T)、(gx1, T)` 对直射与经底面同型（wave 波）的 `2·max travel_time`；
+  - `δ_max`：有楔块时，扇扫全部角度与 A 扫角度的聚焦法则最大延时（与成像模式无关，保证换模式时 FMC 缓存仍有效）；接触式为 0；
+  - `tail = 2e-6 + 6/(2π σ_f)`。
+- 窗口参与 FMC 缓存键（n_t 变了重算）。
+
+## 6. 晶粒散斑：固定在工件三维空间（P1-10）
+
+晶粒在工件坐标的三维瓦片里生成，与探头、网格、截面取整无关：瓦片 `(kx, ky)` = `x ∈ [kx·10 mm, (kx+1)·10 mm)`、
+`y ∈ [ky·4 mm, (ky+1)·4 mm)`、`z ∈ [0, T]`，种子只由 (kx, ky) 决定。λ = c(wave)/f_ref，`L_y = 2 mm`，
+密度 `ρ3 = 4 / (λ²·2L_y)`（截面 ±L_y 内平均每 λ² 4 个，同旧版），每瓦片个数 Poisson(ρ3·体积)，位置均匀，
+基础幅值 `s ~ N(0, σ²)`，`σ² = η / (ρ3·0.75·L_y)`（使 Σ 幅值² 的面密度 = η，0.75 L_y = ∫w_y² dy）。
+
+截面 y 上晶粒幅值 `a = w_y·w_x·s`：`w_y = cos²(π(y_g − y)/(2L_y))`（|y_g − y| < L_y，否则 0）；
+晶粒区 x ∈ `[gx0, gx1] = [grid_x0 − 5 mm, grid_x1 + 5 mm]`，`w_x` 在两端各 5 mm 内按 `sin²` 从 0 升到 1（网格内恒为 1）。
+晶粒的入射场、2.5D 非相干因子、快速 splat 与旧版相同（mode = wave，直射 + 经底面同型）。两种语言随机数不同，只比统计量。
+
+## 7. 电子噪声、混响、粗糙度
+
+- `fmc_peak` = 确定性 FMC（缺陷 + 底面 + 散斑）的 |rf| 最大值。混响（有楔块）仍按 `fmc_peak·10^(reverb_db/20)` 定起始 rms。
+- 电子噪声改为**固定绝对 rms**：`rf += N(0, 1)·noise_rms`（作业字段 `noise_rms`；不再随本帧峰值变）。客户端取参考孔作业的
+  `fmc_peak × 10^(−SNR/20)` 作 noise_rms，开底面、放强缺陷时噪底不变。`simulate_fmc` 保留旧参数 `snr_db` 给库用户，引擎作业只收 `noise_rms`。
+- 底面粗糙度同时作用于**缺陷经底面的声路**：每条经底面的单程声路（LL、TT、LT、TL）的入射场乘
+  `exp(−½·(σ·2πf·(cosθa/ca + cosθb/cb))²)`（θa、θb 为该声线在底面的入射、反射角，同型时相等），与 `_backwall` 同一表达式。晶粒不加。
+  θa、θb 取自「阵元中心 → 缺陷（块）中心」的 `fermat_bounce`（不按子线源），每条经底面的单程声路一个值。
+
+## 8. 引擎（Python `undt.engine` 协议 2 / C ABI）
+
+- 结果区分两个峰（P1-13）：`envelope_peak` = |解析信号|（声场为 |值|；脉冲声场快照输出的是实部，取 |实部|）最大处；`display_peak` = 实际输出数组 |image| 最大处
+  （RF 显示时是 |实部| 的峰）。`max_abs` 同 display。beam_field 模式：`n_t = 0`、`fmc_peak = 0`、`fmc = NULL`。FBH 的 `angle_deg` 缺省 0。
+- 其余流程同 `1a78bda` 的 `Engine.compute`：正演视图集合 `flaw_views` / `backwall_combos`、TFM 走时表
+  （相对探头、步长见 §10.4、±30 mm 余量、越界并集重建、每个上下文最多 12 张、双线性插值带边格外推）、扇扫 `n_s = max(100, ceil(z1 / (0.5·step)))`、
+  A 扫与声线表 `ray_t`、beam_field（CW 与 `beam_pulse` 快照）。C++ 的缓存规则（表的原点、扩张方式）要与 Python 一致，
+  否则插值结果差几个 1e-6 也会超对拍容差。
+- 作业校验：数值全部有限（JSON 里的 NaN / Infinity 拒收），缺陷结构在截面筛选前校验，`n_el` 1..128，网格 ≤ 400 万像素。
+
+- ABI 2 在作业偏移 52 处放 32 位 `view_mask`，x64 的 `sizeof(undt_job)` 仍为 440。单程路径按 L、T、LL、LT、TL、TT 排序，位 0..20 枚举字典序的 (a, b)，a ≤ b。非零掩码只适用于多视图。接触式只能选 L、LL。
+- 掩码 0 按当前主波型 w 做原来的四个收发方向 (w,w)、(w,ww)、(ww,w)、(ww,ww)。有非对称电子噪声时，非对角视图分别成两幅像并取最大。多选再取逐像素最大。成像选项独立于正演声路和 FMC 缓存键。
+
+## 9. CUDA 后端
+
+- `gpu.cpp` 通过 `LoadLibraryExW` 从 System32 加载 `nvcuda.dll`。导入库仅有 KERNEL32。驱动 JIT 编译内嵌 PTX，普通构建只需 MSVC 和 CMake。
+- `UNDT_BACKEND=cpu` 强制 CPU。默认或 `gpu` 在 CUDA 初始化失败时使用 CPU，原因可由 `undt_backend_info` 查询。运行期显卡错误使当前上下文清除走时和 FMC 缓存，整帧按 CPU 路径重算。`UNDT_GPU_FAULT` 只在单独配置 `-DUNDT_TEST_HOOKS=ON` 的测试 DLL 中编译。
+- `gpu_kirch_fmc` 和 `gpu_series_fmc` 每线程处理一个阵元对和频点，直接累加到频域 FMC。自由面反射矩阵、面元和尖端的频率系数、Bessel/Hankel 级数系数、阵元场、点目标出平面因子由 CPU 预计算。GPU 对相位做双精度约简，三角函数与复数收缩使用单精度。级数只在线累加当前项。线目标的 2.5D 因子查与 CPU 共用的复数三次 Hermite 表（自变量范围 [0,32)，每单位 512 个区间），超出范围的缺陷块交给 CPU。
+- `fmc.cu` 与 `gpu_args.h` 是这两个核及转换走时核的源文件。更改后用 CUDA 12.x 在本目录以 `nvcc -ptx -arch=compute_50 -std=c++14 fmc.cu -o fmc.ptx` 重新生成 PTX，或用 NVRTC 的同等选项。`gpu.rc` 将随源码提交的 PTX 嵌入 DLL。
+- 同型走时表在 GPU 上做 Fermat 二分。LT 和 TL 共用三段声线的水平慢度，每条声线用有界 Newton 解水平位移单调方程，零厚度声段从约束中略去。以表 id 缓存，一次 DAS 最多使用六条单程路径。
+- DAS 每线程一个像素，内层按接收阵元做单精度累加，外层按发射阵元做双精度累加。晶粒 splat 每个块处理一组互易收发对和一段频率节点，分段 Horner 仅算带内频点。共享内存不足时该运算使用 CPU。
+- 无附加电子噪声或楔块混响时，频域正演的正频谱同时供实数逆 FFT 和解析信号基带使用。有时域附加信号时对完整 RF 重新取解析谱。
+
+## 10. ABI 3 / Python 协议 3：多视图分图、接触式全模式、采集窗起点、大厚度适配（2026-11-26）
+
+两边同时实现；本节与上文冲突处以本节为准。Python 作业 JSON 字段名在括号里。
+
+### 10.1 多视图分图 `want_views`（只有 C ABI；Python 用 `views = [[a, b]]` 单看同一视图作对拍）
+- 只在 mode = MULTIVIEW 时生效，其他模式忽略（n_views = 0）。合法视图：有楔块 21 个（bit 0..20）；接触式 3 个
+  （L-L bit 0、L-LL bit 2、LL-LL bit 11）。`view_bits` = 这些位，`view_images` 按位号升序，每张 = 该视图单看
+  （`view_mask = 1<<位`）时的 `image`，同一后端逐位相同。主 `image`、两个峰、point 读数仍按 `view_mask`（0 = 旧四方向）的
+  逐像素最大，与 want_views = 0 逐位相同。电子噪声下非对角视图仍取两个方向的最大（同 §8）。
+- FMC 缓存键、走时表与 want_views 无关：同一场景切换 want_views 时 `fmc_ms = 0`。DAS 一次算完全部合法视图
+  （GPU：共用显存里的 FMC 基带与最多 6 张走时表），不要逐视图重跑整个成像流程。
+
+### 10.2 接触式（has_wedge = 0；`wedge: null`）开放 sscan、beam_field、A 扫
+- 仍只支持 wave = L；阵元在 z = 0（wedge_deg = height = 0）。角度可为负：`−90 < ang0 < ang1 < 90`，A 扫角 |θ| < 90
+  （常用 −45..45 扇扫、A 扫 0°）。没有楔块临界角检查；接触式改查实际角度轴（`_axis` 生成，末值可比 ang1 多半步）与 A 扫角
+  `max|θ| ≥ 90` → 报错。不校验接触式 probe 的 wedge_deg / height（入射点固定取 x_center）。
+- 入射点 `exit_point(θ) = probe.x_center`（与 θ 无关）。主声线 `x = x_center + z·tanθ`。
+- 聚焦法则（c = part.c(L)，e_i 为阵元中心）：不聚焦 `t_i = e_i·(sinθ, cosθ)/c`，延时 `t_i − min t`；聚焦在深度 d：
+  `t_i = |(x_center + d·tanθ, d) − e_i| / c`，延时 `max t − t_i`（即有楔块公式在 c1 = c2、height = 0 时的极限，直线走时不调 Fermat）。
+- 扇扫沿主声线取样、`sscan_grid`（κ = 0，入射点不随角度变，二分同 §1.4）、A 扫、`ray_t`（`ray_exit_x = x_center`）、
+  beam_field（连续波与脉冲快照，m1 = 无楔块）全部用上面的直线走时与法则；其余流程与有楔块相同。
+- 采集窗 §5 的 `δ_max` 接触式也取扇扫全部角度与 A 扫角的最大聚焦延时（不再是 0）。
+
+### 10.3 采集窗起点 t0（`t0`，s，默认 0）
+- 全部回波最早到达的严格下界 `t_first = 2·(h_min / c_w + z_first / part.cl)`：h_min = 全部子线源中心 `max(0, −z)` 的最小值，
+  c_w = 楔块 cl（接触式 h_min = 0）；z_first = 下列各项的最小值：每个参与正演的缺陷按 §4 分块后每块 `max(0, z_中心 − ext)`
+  （ext 同 §5 第 2 项）；底面回波开启时 T；散斑开启时晶粒区 z_lo（§10.5）。一项都没有时 t_first = +∞ → t_safe = 0。
+  （竖直距离是楔块段、工件段长度的下界，part.cl 是工件内最快声速，所以这是严格下界。）
+- `t_safe = max(0, t_first − lead)`，`lead = 2e-6 + 6/(2π σ_f)`（同 §5 tail）。
+- 实际起点：作业 t0 = 0 → 0（与旧版逐位相同）；t0 < 0 → t_safe（自动）；t0 > 0 → `min(t0, t_safe)`。
+  再落到采样格上：`t0_eff = floor(t0_eff·fs) / fs`。结果写 `t0`（C：result.t0）。
+- `n_t = 512·ceil((t_max − t0_eff)·fs / 512)`，t_max 同 §5（含 2·δ_max + tail）。窗口 = [t0_eff, t0_eff + n_t/fs)，
+  因为全部回波都在 [t_first, t_max] 内，循环合成不会折返。FMC 缓存键含 t0_eff。
+- 频域合成乘 `e^{−iω t0_eff}`（Python simulate_fmc 已有），混响按绝对时刻 t0_eff + k/fs 生成，噪声不变；成像取样位置
+  `(τ_tx + τ_rx − t0_eff)·fs`，扇扫 / A 扫时间轴从 t0_eff 起；`ray_t` 仍是绝对时刻。
+
+### 10.4 成像走时表步长自适应（P2 大厚度）
+- 走时表（§8，相对探头的表）步长 `H = max(0.25e-3, min(grid_step, 1.0e-3))`；H 进缓存键。其余规则（±30 mm、越界并集重建、
+  z 下界 `max(lo − H, 0)`）不变。grid_step ≤ 0.25 mm 时与旧版逐位相同。
+
+### 10.5 晶粒区：三维瓦片 + 深度范围（取代 §6 的 z ∈ [0, T] 瓦片）
+- 瓦片 `(kx, ky, kz)`：x 10 mm、y 4 mm、z 10 mm（`TILE_Z = 10e-3`），种子只由 (kx, ky, kz) 决定（Python
+  `default_rng([kx & m, ky & m, kz & m])`），个数 Poisson(ρ3·10 mm·4 mm·10 mm)，位置在整块瓦片内均匀；ρ3、σ、w_y、w_x 同 §6。
+- 只生成并保留真实深度 `z ∈ [z_lo, z_hi]` 的晶粒：网格各行的真实深度（z ≤ T 取 z，z > T 取 2T − z，再夹到 [0, T]）的最小、最大值
+  各向外扩 5 mm，再夹到 [0, T]。z 向不做渐变。x 范围、y 规则不变。[z_lo, z_hi] 进 FMC 缓存键（晶粒随网格 z 范围变）。
+- §5 第 4 项的四角改为 `(gx0, z_lo)、(gx1, z_lo)、(gx0, z_hi)、(gx1, z_hi)`。
+- 统计量与旧版同档位一致（同一深度的散斑 RMS）；具体实现两种语言随机数不同。
+
+### 10.6 PMMA 楔块预设
+- `pmma`：ρ = 1180 kg/m³、cl = 2730 m/s、ct = 0（楔块按流体）、att_l = 0.2 dB/mm、att_n = 1、f_ref 同 Rexolite（2.25 MHz）。
+  （经验值：有机玻璃比 Rexolite 损耗大。）
+
+### 10.7 大厚度（T ≤ 600 mm 的平板 / 锻件端面）
+- 引擎本身不限 T；网格仍 ≤ 400 万像素。C++ 在分配 FMC / 频谱 / 走时表前估算峰值内存，超过 2 GB 报中文错误
+  （提示用 t0 自动、缩小成像范围或增大步长），不得崩溃或抛出到调用方。晶粒 splat 共享内存放不下时按 §9 回退 CPU，CPU 路径
+  按收发对分块，不得按 N²·M 一次性分配。
+
+### 10.8 晶粒插值表步长自适应（大厚度内存）
+- 晶粒快速正演（Stage 6 的相对探头粗网格，τ 与光滑幅值 B 分开插值）的表步长 `h_g = max(0.5e-3, min(grid_step, 1.0e-3))`
+  （Python：`_grains_fast(h=…)`，由 `simulate_fmc(grain_step=…)` 传入，引擎按作业网格步长给；默认 0.5 mm 不变）。h_g 进晶粒表缓存键。
+  grid_step ≤ 0.5 mm 时与旧版逐位相同。只影响散斑（统计比较），不影响缺陷、底面等确定性部分。
+- 理由：Ø400 × 400 mm 锻件（网格 1 mm、x ±200 mm）在 0.5 mm 表下晶粒表约 1.2 GB，DLL 峰值约 2 GB，压在 §10.7 的守卫线上；
+  1 mm 表为 1/4。深部声场光滑，1 mm 插值误差远小于散斑统计起伏（验收：同深度散斑 RMS 对逐点精确 < 0.4 dB，同 Stage 6）。
+- 实测（C++，同一组晶粒，h_g = 1 mm 对 0.5 mm 的分深度散斑 RMS 差）：10–390 mm ≤ 0.003 dB，5–10 mm −0.06 dB，**0–5 mm −0.56 dB**。
+  已知局限：阵元正下方最浅几毫米的近场晶粒走时曲率大，1 mm 双线性插值偏粗，散斑偏低约半个 dB；只在网格步长 > 0.5 mm 时出现
+  （大厚度工件这一段通常是盲区）。h_g 只在有散斑时进 FMC 缓存键（C++；Python 无条件进键，只差缓存命中，数值相同）。

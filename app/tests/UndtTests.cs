@@ -1,0 +1,617 @@
+// 金属结构检测：P/Invoke 结构体大小与布局（ABI 3）、作业字段映射（SI 换算）、焊缝几何（入射点、选角往返、临界角、焊趾防碰撞）、楔块外形、
+// 工件类型（平板 / 焊缝 / 锻件）、接触式、成像范围、平底孔、参考孔局部坐标、配置文件（含旧 .utweld）与 Check() 的严格校验（离线，不用 dll）；
+// bin\undt.dll（ABI 3）在时再实算：S 扫 / TFM、内核报错原样带回、取消、连发多帧只出最新、参考孔不随探头位置变（审查 P0-04）、拖动帧耗时、
+// 多视图分图（want_views）与内存里融合逐位一致、接触式全模式、采集窗起点自动、锻件大网格；有 NVIDIA 显卡时 GPU 与 CPU 逐像素对拍。没有 dll 时实算部分打印 SKIP 并通过。
+//   build.bat test UndtTests src\Sim
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Threading;
+using UndtSim;
+
+static class UndtTests
+{
+    static int fails;
+    static void Check(bool ok, string what) { if (!ok) { Console.WriteLine("FAIL: " + what); fails++; } }
+    static bool Near(double a, double b, double tol) { return Math.Abs(a - b) <= tol; }
+    // 测试 exe 在 bin\ 下，仓库根是它的上一级
+    static readonly string Root = Path.GetDirectoryName(AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\'));
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr LoadLibraryW(string path);
+
+    static int Main()
+    {
+        // UNDT_DLL：先加载指定的 undt.dll（bin 里那份被运行中的软件锁着换不了时用；同名模块已加载，之后 DllImport("undt.dll") 就用它，同 Python 对拍的约定）
+        string pre = Environment.GetEnvironmentVariable("UNDT_DLL");
+        if (!string.IsNullOrEmpty(pre) && LoadLibraryW(pre) == IntPtr.Zero) { Console.WriteLine("FAILED: UNDT_DLL 加载不了：" + pre + "（错误 " + Marshal.GetLastWin32Error() + "）"); return 2; }
+        Json();
+        Layout();
+        Geometry();
+        Wedges();
+        Jobs();
+        Pieces();
+        Contact();
+        Validation();
+        Config();
+        Live();
+        Live3();
+        Backends();
+        Console.WriteLine(fails == 0 ? "UNDT TESTS PASSED" : fails + " FAILED");
+        return fails == 0 ? 0 : 1;
+    }
+
+    // .utweld 用的 JSON：数不跟系统区域设置（德语区小数点是逗号），非 ASCII 转 \uXXXX，读回来一样
+    static void Json()
+    {
+        CultureInfo old = Thread.CurrentThread.CurrentCulture;
+        Thread.CurrentThread.CurrentCulture = new CultureInfo("de-DE");
+        try
+        {
+            string s = UndtJson.Write(new Dictionary<string, object> { { "x", 0.5 }, { "id", "#1 未熔合" }, { "v", new[] { 1e-5, -2.25e6 } } });
+            Check(s.All(c => c < 0x80), "JSON 应全是 ASCII：" + s);
+            Check(s.Contains("0.5") && !s.Contains("0,5"), "数要按不变区域性写：" + s);
+            object back = UndtJson.Read(s);
+            Check(UndtJson.Str(back, "id") == "#1 未熔合", "中文转义后读回不变");
+            Check(Near(UndtJson.Num(back, "x"), 0.5, 1e-15) && Near(Convert.ToDouble(UndtJson.Arr(back, "v")[1], CultureInfo.InvariantCulture), -2.25e6, 1e-6), "数读回不变");
+        }
+        finally { Thread.CurrentThread.CurrentCulture = old; }
+    }
+
+    // 结构体和 undt_api.h 末尾写的 x64 大小一致；几个关键字段的偏移按头文件逐个累加核对（错一个 int 后面全错位）
+    static void Layout()
+    {
+        Check(IntPtr.Size == 8, "要按 64 位进程跑（undt.dll 是 x64）：IntPtr.Size = " + IntPtr.Size);
+        if (IntPtr.Size != 8) return;
+        Func<Type, int> size = Marshal.SizeOf;
+        Check(size(typeof(UndtMaterial)) == 64 && size(typeof(UndtProbe)) == 88 && size(typeof(UndtFlaw)) == 112, "material / probe / flaw 应 64 / 88 / 112：" +
+            size(typeof(UndtMaterial)) + " / " + size(typeof(UndtProbe)) + " / " + size(typeof(UndtFlaw)));
+        Check(size(typeof(UndtJob)) == 456 && Marshal.OffsetOf(typeof(UndtJob), "view_mask").ToInt32() == 52 && size(typeof(UndtPeak)) == 48 && size(typeof(UndtResultNative)) == 856, "job / peak / result 应 456 / 48 / 856（ABI 3）：" +
+            size(typeof(UndtJob)) + " / " + size(typeof(UndtPeak)) + " / " + size(typeof(UndtResultNative)));
+        Func<Type, string, int> at = (t, f) => (int)Marshal.OffsetOf(t, f);
+        Check(at(typeof(UndtJob), "want_views") == 440 && at(typeof(UndtJob), "t0") == 448, "ABI 3 job 新字段偏移：want_views 440、t0 448");
+        Check(at(typeof(UndtResultNative), "t0") == 832 && at(typeof(UndtResultNative), "n_views") == 840 && at(typeof(UndtResultNative), "view_bits") == 844
+            && at(typeof(UndtResultNative), "view_images") == 848, "ABI 3 result 新字段偏移：t0 832、n_views 840、view_bits 844、view_images 848");
+        Check(at(typeof(UndtJob), "probe") == 56 && at(typeof(UndtJob), "wedge") == 144 && at(typeof(UndtJob), "part") == 208 && at(typeof(UndtJob), "T") == 272
+            && at(typeof(UndtJob), "grid_x0") == 320 && at(typeof(UndtJob), "ang0") == 360 && at(typeof(UndtJob), "flaws") == 424 && at(typeof(UndtJob), "cancel") == 432, "job 字段偏移");
+        Check(at(typeof(UndtFlaw), "vertices") == 16 && at(typeof(UndtFlaw), "x") == 24 && at(typeof(UndtFlaw), "step") == 104, "flaw 字段偏移");
+        Check(at(typeof(UndtResultNative), "image") == 40 && at(typeof(UndtResultNative), "envelope_peak") == 56 && at(typeof(UndtResultNative), "n_in_section") == 152
+            && at(typeof(UndtResultNative), "ray_t") == 248 && at(typeof(UndtResultNative), "fs") == 272 && at(typeof(UndtResultNative), "fmc") == 288
+            && at(typeof(UndtResultNative), "total_ms") == 312 && at(typeof(UndtResultNative), "error") == 320, "result 字段偏移");
+    }
+
+    static void Geometry()
+    {
+        var s = new WeldSetup();
+        Check(Near(s.ExitX(60, -30), -17.999276399401083, 1e-9), "60° 横波入射点应和内核 physics.exit_point 一致：" + s.ExitX(60, -30));
+        Check(Near(s.ToeX, 1 + 17.55 * Math.Tan(Math.PI / 6), 1e-12), "焊趾 x");
+        double x = s.ClampX(0);
+        Check(Near(x, s.MaxX, 1e-12) && Near(s.WedgeAt(x).Max(p => p[0]), -s.ToeX, 1e-9), "往焊缝推到头时楔块前端正好在焊趾：" + s.WedgeAt(x).Max(p => p[0]));
+        Check(s.WedgeAt(s.ClampX(-1000)).Min(p => p[0]) >= s.Area[0], "往后推到头时楔块不出成像区");
+        Check(s.ClampX(-30) == -30, "默认位置不用夹");
+        // 选角往返（审查 P1-11）：从真实 50° 声线上取点，反算回 50°；z = 1 mm 浅层原来的固定点迭代给 75°
+        foreach (double z in new[] { 10.0, 1.0 })
+        {
+            double px = s.ExitX(50, s.X) + z * Math.Tan(50 * Math.PI / 180);
+            Check(s.AngleTo(px, z) == 50, "点在 50° 声线上、深 " + z + " mm 应选 50°：" + s.AngleTo(px, z));
+        }
+        Check(s.AngleTo(1000, 1) == s.A1 && s.AngleTo(s.X, 100) == s.A0, "选角在扇扫范围外取最近的端点");
+        var el = s.ElementsAt(-30);
+        Check(el.Length == 16 && Near((el[0][0] + el[15][0]) / 2, -30, 1e-12) && el[15][1] < el[0][1], "阵元：中心在 x、往前升高");
+        Check(s.Groove()[0][0] == -s.ToeX && s.Groove()[2][1] == s.T, "坡口：左焊趾、根部在底面");
+        Check(s.Check() == null, "默认参数应合理：" + s.Check());
+        // 截面里有哪些缺陷（没有当前帧时界面这样估；判据同 SPEC §3）：Y = 220 未熔合 + 气孔；气孔半径 1，挪 2 mm 就出去了
+        Func<double, string> ids = y => string.Join(",", s.Flaws.Where(f => f.InSection(y)).Select(f => f.Id.Split(' ')[0]));
+        Check(ids(220) == "#1,#4" && ids(222) == "#1" && ids(100) == "#2" && ids(300) == "#3", "截面内缺陷：" + ids(220) + " | " + ids(222) + " | " + ids(100) + " | " + ids(300));
+        // 临界角（楔块 Rexolite 2330 m/s，碳钢 5900 / 3230）：23.3°、46.2°；36° 楔角横波 0 延时折射 54.6°，纵波法向超临界
+        string note = s.CriticalNote();
+        Check(note.Contains("第一临界角 23.3°") && note.Contains("第二临界角 46.2°") && note.Contains("横波自然折射角 54.6°"), "临界角说明：" + note);
+        var l = new WeldSetup { Wave = "L" };
+        Check(l.CriticalNote().Contains("纵波法向超临界"), "纵波 36° 楔角法向超临界：" + l.CriticalNote());
+        Check(l.Check() == null, "楔角过第一临界角也不拦纵波（偏转 / 柱面波照样激发）：" + l.Check());
+        double sl = 2330.0 / 5900 * Math.Sin(60 * Math.PI / 180);
+        Check(Near(l.ExitX(60, -30), -30 + 15 * sl / Math.Sqrt(1 - sl * sl), 1e-12), "纵波入射点按纵波声速");
+        Check(new WeldSetup { Wave = "L", A1 = 89 }.Check() == null, "纵波终止角 89° 时楔块里不超临界（c_wedge / c_wave < 1），不报错");
+    }
+
+    // 楔块外形：四种都从后壁底角起、回到前壁底角（首尾在 z = 0、其余在上面，闭合）；没有原来后端 3 mm 的水平台阶，也没有拉到 ExitX(A1) + 3 的悬空平顶：
+    // 后壁顶点在阵列面的延长线上；前壁在楔块入射点（阵列中心法线打到底面，x + H·tanα）前 WedgeFront，不随扇扫终止角变；阵元几何不变
+    static void Wedges()
+    {
+        double a = 36 * Math.PI / 180, xf = -30 + 15 * Math.Tan(a) + 4;
+        int[] corners = { 5, 4, 6, 4 }, flats = { 1, 0, 1, 1 };   // 顶点数；水平的边（不算底边）：切角块只有平顶，直角梯形没有
+        for (int k = 0; k < 4; k++)
+        {
+            var s = new WeldSetup { WedgeShape = k };
+            double[][] w = s.WedgeAt(-30), el = s.ElementsAt(-30);
+            string name = WeldSetup.ShapeNames[k];
+            Check(w[0][1] == 0 && w[w.Length - 1][1] == 0 && w.Skip(1).Take(w.Length - 2).All(p => p[1] < 0), name + "：首尾在底面、其余在底面上方（闭合）");
+            Check(w.Length == corners[k], name + " 顶点数应 " + corners[k] + "：" + w.Length);
+            int flat = Enumerable.Range(1, w.Length - 2).Count(i => Math.Abs(w[i][1] - w[i + 1][1]) < 1e-9 && Math.Abs(w[i][0] - w[i + 1][0]) > 1e-9);
+            Check(flat == flats[k], name + " 水平边应 " + flats[k] + " 条（没有后台阶 / 多余平台）：" + flat);
+            Check(Near(w.Max(p => p[0]), xf, 1e-9) && Near(new WeldSetup { WedgeShape = k, A1 = 50 }.WedgeAt(-30).Max(p => p[0]), xf, 1e-9), name + "：前壁在楔块入射点前 4 mm，不随终止角变");
+            Check(Near(w.Min(p => p[0]), el[0][0] - Math.Cos(a) * (0.75 / 2 + 1) - 3, 1e-9), name + "：后壁在阵列后端（含 间距 / 2 + 1 mm）后 3 mm");
+            Check(el.SequenceEqual(new WeldSetup().ElementsAt(-30), new Pts()), name + "：阵元几何不变");
+            if (k == 3) continue;
+            // 后壁顶点、阵列两端在一条线上（阵列面延长线）
+            Func<double[], double> cross = p => (el[15][0] - el[0][0]) * (p[1] - el[0][1]) - (el[15][1] - el[0][1]) * (p[0] - el[0][0]);
+            Check(Math.Abs(cross(w[1])) < 1e-9, name + "：后壁顶点在阵列面延长线上：" + cross(w[1]));
+        }
+        // 切角块的平顶从阵列前端（含余量）p1 开始；后端距大到阵列面先碰底面时后壁退化掉
+        var c = new WeldSetup();
+        double[][] cw = c.WedgeAt(-30), ce = c.ElementsAt(-30);
+        Check(Near(cw[2][0], ce[15][0] + Math.Cos(a) * 1.375, 1e-9) && Near(cw[2][1], cw[3][1], 1e-12), "切角块：平顶从阵列前端开始");
+        double[][] big = new WeldSetup { WedgeBack = 40 }.WedgeAt(-30);
+        Check(big.Length == 4 && big[0][1] == 0 && big[1][1] < 0, "后端距太大：阵列面延长线落到底面，后壁没了：" + big.Length);
+        Check(new WeldSetup().Hint() == null, "默认终止角 75° 的入射点在楔块底面内：" + new WeldSetup().Hint());
+        var h = new WeldSetup { WedgeFront = 0 };
+        Check(h.Hint() != null && h.Hint().Contains("前端外") && h.Check() == null, "入射点出了前壁只是提示、不拦仿真：" + h.Hint());
+        // 楔块材料：PMMA 2730 m/s（第一临界角 27.6°），水 1480；参考键跟着变
+        var pm = new WeldSetup { WedgeMat = 1 };
+        Check(pm.WC == 2730 && pm.Job("sscan").Wedge == "pmma" && new WeldSetup { WedgeMat = 2 }.Job("sscan").Wedge == "water" && new WeldSetup().Job("sscan").Wedge == "rexolite", "楔块材料按名字查预设");
+        Check(pm.CriticalNote().Contains("第一临界角 27.6°") && pm.ReferenceKey("sscan") != new WeldSetup().ReferenceKey("sscan"), "PMMA：临界角、参考孔跟着变：" + pm.CriticalNote());
+        double sp = 2730.0 / 3230 * Math.Sin(60 * Math.PI / 180);
+        Check(Near(pm.ExitX(60, -30), -30 + 15 * sp / Math.Sqrt(1 - sp * sp), 1e-12), "PMMA 入射点按 2730 m/s");
+    }
+
+    class Pts : IEqualityComparer<double[]>
+    {
+        public bool Equals(double[] a, double[] b) { return a.SequenceEqual(b); }
+        public int GetHashCode(double[] a) { return 0; }
+    }
+
+    // 工件类型：换类型换成该类型的默认工件和缺陷；平板 / 锻件没有焊趾防碰撞（探头在上表面全宽）；自动成像范围；锻件截面弦宽
+    static void Pieces()
+    {
+        double[] w = new WeldSetup().Area;
+        Check(w.SequenceEqual(new[] { -80, 50, 0.25, 38.1, 0.25 }), "焊缝自动成像范围不变：x −80 ~ 50、z 0.25 ~ 2T、0.25 mm：" + string.Join(",", w));
+        var p = new WeldSetup();
+        p.ApplyPiece("plate");
+        Check(p.Piece == "plate" && p.T == 25 && p.Flaws.Count == 1 && p.Flaws[0].Type == "sdh" && p.Check() == null, "平板默认：25 mm + 一个横通孔：" + p.Check());
+        Check(p.Area.SequenceEqual(new[] { -100, 100, 0.25, 50, 0.25 }), "平板自动成像：全宽、z 到 2T");
+        Check(Near(p.WedgeAt(p.ClampX(1000)).Max(v => v[0]), 100, 1e-9) && Near(p.WedgeAt(p.ClampX(-1000)).Min(v => v[0]), -100, 1e-9) && p.ClampX(0) == 0, "平板：探头能在上表面全宽拖（越过中心，前后都到试块边）");
+        p.BlockW = 600; p.T = 600;
+        Check(p.Check() == null && p.Area[1] == 300 && p.Area[4] == 1 && p.Area[3] == 1200, "平板厚 600：步长 1 mm、z 到 1200：" + p.Check());
+        Check(new WeldSetup { Piece = "plate", T = 601 }.Check().Contains("600") && new WeldSetup { T = 101 }.Check().Contains("100"), "厚度上限：平板 600、焊缝 100");
+        var f = new WeldSetup();
+        f.ApplyPiece("forging");
+        double[] a = f.Area;
+        Check(f.T == 400 && f.D == 150 && f.Y == 0 && f.X == 0 && f.Check() == null, "锻件默认 Ø150 × 400、探头在端面圆心：" + f.Check());
+        Check(!f.HasWedge && f.WaveIn == "L" && f.A0 == -45 && f.A1 == 45 && f.Angle == 0, "锻件默认接触式纵波、扇扫 −45° ~ 45°、A 扫 0°");
+        Check(a.SequenceEqual(new double[] { -75, 75, 1, 400, 1 }), "锻件自动成像：x ±R、z 1 ~ T、步长 1 mm：" + string.Join(",", a));
+        UndtRequest q = f.Job("tfm");
+        Check(Near(q.Job.grid_step, 1e-3, 1e-15) && Near(q.Job.grid_z0, 1e-3, 1e-15) && Near(q.Job.grid_z1, 0.4, 1e-15) && Near(q.Job.T, 0.4, 1e-15) && q.Job.t0 == -1 && q.Job.has_wedge == 0, "锻件作业：1 mm 网格、t0 自动、接触式");
+        Check(Near(f.Span(60)[1], 45, 1e-9) && Near(f.Span(-60)[0], -45, 1e-9), "锻件截面弦宽 2√(R² − y²)");
+        f.Y = 60;
+        Check(f.WedgeAt(f.ClampX(1000)).Max(k => k[0]) <= 45 + 1e-9 && f.WedgeAt(f.ClampX(-1000)).Min(k => k[0]) >= -45 - 1e-9, "锻件：探头夹在这个截面的弦内");
+        f.Y = 250;
+        Check(f.Check() != null && f.Check().Contains("探头 y"), "锻件：探头 y 出了端面要报错：" + f.Check());
+        f.Y = 0;
+        // 平底孔：类型 5、直径 → length、圆盘中心 y；截面判据 |y − y0| < 直径 / 2；点状要阵元长度 > 0
+        UndtFlaw fb = q.Flaws[0];
+        WeldFlaw ff = f.Flaws[0];
+        Check(ff.Type == "fbh" && fb.type == 5 && Near(fb.length, 3e-3, 1e-15) && fb.angle_deg == 0 && fb.y0 == 0 && fb.y1 == 0 && Near(fb.z, 0.2, 1e-15), "平底孔作业字段");
+        Check(ff.InSection(1.4) && !ff.InSection(1.6) && ff.YFrom == -1.5 && ff.YTo == 1.5, "平底孔截面判据：直径的一半");
+        double[][] o = ff.Outline(f.T, 0);
+        Check(o.Length == 2 && Near(o[1][0] - o[0][0], 3, 1e-12) && o[0][1] == 200 && Near(ff.Outline(f.T, 1.2)[1][0], 0.9, 1e-12), "平底孔截面上是一条弦（圆盘直径 3、离中心 1.2 时半弦 0.9）");
+        ff.Angle = 30;
+        Check(Near(ff.Outline(f.T, 0)[1][1] - 200, 1.5 * Math.Sin(Math.PI / 6), 1e-12), "平底孔倾角");
+        f.Length = 0;
+        Check(f.Check() != null && f.Check().Contains("平底孔是点状缺陷"), "平底孔要阵元长度 > 0：" + f.Check());
+        Check(Math.Abs(new WeldSetup { T = 150 }.Area[4] - 0.4) < 1e-12 && new WeldSetup { Piece = "forging", T = 600 }.Area[4] == 1, "自动步长 T / 400 夹到 0.25 ~ 1、取整到 0.05");
+        var w2 = new WeldSetup();
+        w2.ApplyPiece("forging"); w2.Wave = "L"; w2.ApplyPiece("weld");
+        Check(UndtJson.Write(w2) == UndtJson.Write(new WeldSetup { Piece = "weld" }), "换回对接焊缝：完整回到原来的焊缝默认（有楔块横波、探头回默认位置）");
+        // 自定义成像范围：作业网格就是用户给的（声场也不改步长）
+        var c = new WeldSetup { AutoGrid = false, GridX0 = -40, GridX1 = 20, GridZ0 = 2, GridZ1 = 30, GridStep = 0.5 };
+        foreach (string mode in new[] { "tfm", "beam_field" })
+        {
+            UndtJob j = c.Job(mode).Job;
+            Check(Near(j.grid_x0, -0.04, 1e-15) && Near(j.grid_x1, 0.02, 1e-15) && Near(j.grid_z0, 2e-3, 1e-15) && Near(j.grid_z1, 0.03, 1e-15) && Near(j.grid_step, 0.5e-3, 1e-18), mode + "：自定义成像范围原样进作业");
+        }
+        Check(c.Check() == null && new WeldSetup { AutoGrid = false, GridX0 = 10, GridX1 = 0 }.Check() != null && new WeldSetup { AutoGrid = false, GridStep = 0.01 }.Check() != null
+            && new WeldSetup { AutoGrid = false, GridZ1 = 50 }.Check() != null, "成像范围：起点小于终点、z 不超过 2T、步长 0.05 ~ 5");
+        Check(new WeldSetup { AutoGrid = false, GridX0 = -1000, GridX1 = 1000, GridZ0 = 0, GridZ1 = 38, GridStep = 0.05 }.Check().Contains("400 万"), "成像网格超过 400 万像素要报错");
+    }
+
+    // 接触式（无楔块）：阵元贴 z = 0、入射点就是阵列中心、只有纵波、没有混响；负角扇扫；参考孔在正下方 0° 声线；多视图只有 L-L、L-LL、LL-LL
+    static void Contact()
+    {
+        var s = new WeldSetup { HasWedge = false, A0 = -45, A1 = 45, Angle = 0, Reverb = true };
+        Check(s.Check() == null && s.Hint() == null, "接触式默认合理：" + s.Check());
+        UndtRequest q = s.Job("sscan");
+        Check(q.Job.has_wedge == 0 && q.Job.probe.wedge_deg == 0 && q.Job.probe.height == 0 && q.Job.wave == 0 && q.Job.has_reverb == 0 && q.Job.ang0 == -45 && q.Job.ascan_angle == 0, "接触式作业：无楔块、纵波、没有混响");
+        Check(s.Wave == "T" && s.WaveIn == "L" && s.CW == s.CL, "接触式锁定纵波（存着的楔块主波型不动）");
+        Check(s.ElementsAt(-30).All(e => e[1] == 0) && s.ExitX(30, -30) == -30 && s.ExitX(-30, -30) == -30, "阵元贴 z = 0、入射点就是阵列中心");
+        double[][] body = s.WedgeAt(-30);
+        Check(body.Length == 4 && body[0][1] == 0 && body[3][1] == 0 && body.Min(p => p[1]) < 0, "接触式探头外壳贴在 z = 0 上");
+        Check(s.AngleTo(-30 + 10 * Math.Tan(-20 * Math.PI / 180), 10) == -20, "负角也能点选");
+        UndtRequest r = s.ReferenceJob("sscan");
+        Check(Near(r.Flaws[0].x, 0, 1e-15) && Near(r.Flaws[0].z, 0.015, 1e-15) && r.Job.ascan_angle == 0 && r.Job.has_wedge == 0, "参考孔在探头正下方 0° 声线、深 min(聚焦, 0.8T)");
+        Check(Near(r.Job.T, 0.04, 1e-15) && Near(r.Job.grid_step, 0.25e-3, 1e-18) && s.ReferenceJob("multiview_tfm").Job.view_mask == 1 && new WeldSetup().ReferenceJob("multiview_tfm").Job.view_mask == 0,
+            "参考件加厚到 2·深 + 10（半跨回波出窗口）、步长同主网格；接触式多视图参考只用 L-L（正下方 L-LL 没有深度峰）");
+        Check(new WeldSetup { HasWedge = false, WedgeHeight = 2, A0 = -45, A1 = 45, Angle = 0 }.Check() == null, "接触式不查阵元伸进钢板（本来就在 z = 0）");
+        Check(new WeldSetup { A0 = -45 }.Check() != null && new WeldSetup { HasWedge = false, A0 = -90, A1 = 45 }.Check() != null, "有楔块不许负角；接触式 −89° ~ 89°");
+        Check(s.LegalViews == WeldSetup.DefaultL && s.ViewSummary == "融合 (全 3)", "接触式 3 个视图：" + s.ViewSummary);
+        Check(new WeldSetup { HasWedge = false, FusionMask = WeldSetup.CornerT }.Job("multiview_tfm").Job.view_mask == 0, "横波视图的勾选不发给接触式内核（退回默认 3 个）");
+        Check(new WeldSetup { HasWedge = false, SingleView = 9 }.Job("multiview_tfm").Job.view_mask == 0 && new WeldSetup { HasWedge = false, SingleView = 2 }.Job("multiview_tfm").Job.view_mask == 4, "接触式单看：只认 L-L、L-LL、LL-LL");
+        Check(new WeldSetup { FusionMask = WeldSetup.CornerT }.Job("multiview_tfm").Job.view_mask == WeldSetup.CornerT, "有楔块的勾选照旧");
+    }
+
+    static void Jobs()
+    {
+        var s = new WeldSetup();
+        UndtRequest q = s.Job("sscan");
+        UndtJob j = q.Job;
+        Check(q.Mode == "sscan" && j.mode == 0 && j.display == 0 && j.wave == 1 && j.all_modes == 1 && j.backwall == 1 && j.has_wedge == 1 && j.has_ascan == 1 && j.has_focus == 1, "作业：模式、横波、全波型、底面回波");
+        Check(j.has_noise == 0 && j.has_reverb == 0 && double.IsNaN(q.SnrDb) && j.fs == 0, "默认无噪声、无混响；采样率交给内核（0 = 自动）");
+        Check(j.t0 == -1 && j.want_views == 0 && s.ReferenceJob("sscan").Job.t0 == -1, "ABI 3：采集窗起点一律自动（−1），默认不要分图");
+        Check(Near(j.probe.x_center, -0.03, 1e-15) && Near(j.probe.y, 0.22, 1e-15) && j.probe.n_el == 16 && Near(j.probe.f0, 2.25e6, 1e-6) && Near(j.probe.bw, 0.6, 1e-15)
+            && Near(j.probe.pitch, 0.75e-3, 1e-18) && Near(j.probe.width, 0.65e-3, 1e-18) && Near(j.probe.elevation, 0.01, 1e-15) && Near(j.probe.height, 0.015, 1e-15)
+            && j.probe.wedge_deg == 36 && j.probe.n_seg == 1 && j.probe.miller_pursey == 1, "作业：探头按 SI，阵元长度默认 10 mm");
+        Check(Near(j.T, 0.01905, 1e-15) && j.roughness == 0 && q.Part == "carbon_steel" && q.Speckle == "medium" && q.Wedge == "rexolite", "作业：工件");
+        Check(Near(j.grid_x0, -0.08, 1e-15) && Near(j.grid_x1, 0.05, 1e-15) && Near(j.grid_z0, 0.25e-3, 1e-18) && Near(j.grid_z1, 0.0381, 1e-15) && Near(j.grid_step, 0.25e-3, 1e-18), "作业：网格");
+        Check(j.ang0 == 35 && j.ang1 == 75 && j.dang == 1 && Near(j.focus_depth, 0.015, 1e-15) && j.ascan_angle == 60, "作业：扇扫角度、聚焦、A 扫角度");
+        Check(q.Flaws.Length == 4 && q.Flaws[0].type == 2 && Near(q.Flaws[0].length, 0.004, 1e-15) && q.Flaws[0].angle_deg == 120 && Near(q.Flaws[0].y0, 0.18, 1e-15) && Near(q.Flaws[0].y1, 0.26, 1e-15), "作业：裂纹长度按 m、沿焊缝范围");
+        Check(q.Flaws[2].tip_diffraction == 1 && q.Flaws[0].tip_diffraction == 0 && q.Flaws[0].n_pts == 0, "尖端衍射开关；面元数交给内核");
+        Check(q.Flaws[3].type == 1 && Near(q.Flaws[3].radius, 0.001, 1e-15) && Near(q.Flaws[3].y0, 0.22, 1e-15) && Near(q.Flaws[3].x, -0.002, 1e-15) && Near(q.Flaws[3].z, 0.01, 1e-15), "气孔：半径、球心 y、x / z");
+        Check(q.Ids.SequenceEqual(s.Flaws.Select(f => f.Id)) && q.Index.SequenceEqual(new[] { 0, 1, 2, 3 }) && q.Vertices.All(v => v == null), "缺陷名、下标一一对应");
+        s.Flaws[1].On = false;
+        s.Reverb = s.Noise = true;
+        s.Wave = "L";
+        s.Flaws.Add(new WeldFlaw { Id = "#5", Type = "notch", X = 5, Size = 2, Width = 0.5, Bottom = true, Y0 = 0, Y1 = 400 });
+        s.Flaws.Add(new WeldFlaw { Id = "#6", Type = "polyline", Vertices = "-1,8; 0,10; 0.5,12", Y0 = 0, Y1 = 400 });
+        q = s.Job("tfm");
+        Check(q.Job.mode == 1 && q.Job.wave == 0 && q.Job.has_reverb == 1 && q.Job.reverb_db == -30 && q.SnrDb == 40 && q.Job.has_noise == 0, "TFM、纵波、混响；噪声 rms 等参考孔算完再填");
+        Check(q.Flaws.Length == 5 && q.Index.SequenceEqual(new[] { 0, 2, 3, 4, 5 }) && q.Ids[1] == "#3 焊趾裂纹", "停用的缺陷不发，下标指回 WeldSetup.Flaws");
+        UndtFlaw n = q.Flaws[3];
+        Check(n.type == 4 && Near(n.x, 0.005, 1e-15) && Near(n.z_mouth, 0.01905, 1e-15) && Near(n.z_tip, 0.01705, 1e-15) && Near(n.width, 0.5e-3, 1e-18), "底面刻槽：槽口在 T、槽底在 T − 深度");
+        UndtFlaw p = q.Flaws[4];
+        Check(p.type == 3 && p.n_vertices == 3 && q.Vertices[4].SequenceEqual(new[] { -0.001, 0.008, 0.0, 0.01, 0.0005, 0.012 }), "折线：顶点 x, z 交错（m）");
+        Check(s.Job("sscan", "rf").Job.display == 1 && s.Job("multiview_tfm").Job.mode == 2 && s.Job("beam_field").Job.mode == 3 && Near(s.Job("beam_field").Job.grid_step, 0.5e-3, 1e-18), "射频、多视图、声场（声场 0.5 mm 网格）");
+
+        // 参考孔（审查 P0-04）：放在探头局部坐标（探头 x = y = 0），键里没有探头位置：探头怎么挪都是同一个参考
+        var a = new WeldSetup { X = -30 }; var b = new WeldSetup { X = -40, Y = 50 };
+        Check(a.ReferenceKey("sscan") == b.ReferenceKey("sscan") && a.ReferenceKey("sscan") != a.ReferenceKey("tfm"), "参考键只随模式、探头参数变");
+        Check(a.ReferenceKey("sscan") != new WeldSetup { Freq = 5 }.ReferenceKey("sscan") && a.ReferenceKey("sscan") != new WeldSetup { Wave = "L" }.ReferenceKey("sscan")
+            && a.ReferenceKey("sscan") != new WeldSetup { Material = 2 }.ReferenceKey("sscan"), "频率、波型、材料变了参考也变");
+        Check(a.ReferenceKey("sscan") == new WeldSetup { Noise = true, SnrDb = 20, Backwall = false, Speckle = 3, Roughness = 50 }.ReferenceKey("sscan"), "噪声、底面、散斑、粗糙度不改参考孔");
+        UndtRequest r = a.ReferenceJob("tfm");
+        double d = Math.Min(a.Focus, 0.8 * a.T), hx = a.ExitX(60, 0) + d * Math.Tan(Math.PI / 3);
+        Check(r.Flaws.Length == 1 && r.Flaws[0].type == 0 && Near(r.Flaws[0].radius, 1e-3, 1e-18) && Near(r.Flaws[0].x, hx / 1e3, 1e-15) && Near(r.Flaws[0].z, d / 1e3, 1e-15), "参考作业：一个 Φ2 横通孔，在局部 60° 声线上：" + r.Flaws[0].x);
+        Check(r.Job.probe.x_center == 0 && r.Job.probe.y == 0 && r.Flaws[0].y0 <= 0 && r.Flaws[0].y1 >= 0, "参考作业：探头在原点、孔在截面里");
+        Check(r.Job.all_modes == 0 && r.Job.backwall == 0 && r.Job.has_reverb == 0 && r.Job.has_noise == 0 && r.Speckle == "none" && r.Job.roughness == 0 && r.Job.ascan_angle == 60, "参考作业：纯单波型、无底面、混响、噪声、散斑、粗糙度");
+        Check(Near(r.Job.grid_x0 * 1e3, hx - 3, 1e-9) && Near(r.Job.grid_x1 * 1e3, hx + 3, 1e-9) && Near(r.Job.grid_z0 * 1e3, d - 3, 1e-9) && Near(r.Job.grid_z1 * 1e3, d + 3, 1e-9)
+            && Near(r.Job.grid_step, 0.25e-3, 1e-18), "参考作业：网格只取孔周 ±3 mm");
+        var c = new WeldSetup { A0 = 30, A1 = 50, Focus = 2 };
+        r = c.ReferenceJob("sscan");
+        Check(r.Job.ascan_angle == 50 && Near(r.Flaws[0].z, 2e-3, 1e-15) && r.Job.grid_z0 == 0, "60° 不在扇区里时夹到 50°；孔浅时网格不出上表面");
+    }
+
+    // Check() / 导入的严格校验（审查 P0-08）
+    static void Validation()
+    {
+        var s = new WeldSetup { Elements = 0 };
+        Check(s.Check() != null && s.Check().Contains("阵元数"), "阵元数 0 要报错：" + s.Check());
+        s = new WeldSetup { Elements = 16, WedgeAngle = 36, WedgeHeight = 2 };   // 审查里的例子：最深的阵元中心在 z = +1.31 mm
+        Check(s.Check() != null && s.Check().Contains("伸进钢板"), "阵元穿进钢板要报错：" + s.Check());
+        double a = 36 * Math.PI / 180, edge = -15 + (7.5 * 0.75 + 0.65 / 2) * Math.Sin(a);
+        Check(new WeldSetup().Validate() == null && edge < 0, "默认探头的阵元端点都在楔块里：" + edge);
+        s = new WeldSetup { WedgeHeight = 7.5 * 0.75 * Math.Sin(a) + 0.1 };   // 中心在楔块里、端点伸进钢板：要按端点判
+        Check(s.Check() != null && s.Check().Contains("伸进钢板"), "阵元中心在楔块里但端点伸进钢板也要报错：" + s.Check());
+        s = new WeldSetup { T = double.NaN };
+        Check(s.Check() != null && s.Check().StartsWith("T "), "NaN 要报错并指出字段：" + s.Check());
+        s = new WeldSetup { Focus = double.PositiveInfinity };
+        Check(s.Check() != null && s.Check().Contains("Focus"), "无穷大要报错：" + s.Check());
+        s = new WeldSetup();
+        s.Flaws[2].Z = double.NaN;
+        Check(s.Check() != null && s.Check().StartsWith("#3 焊趾裂纹：Z"), "缺陷字段 NaN 要报错：" + s.Check());
+        s = new WeldSetup { Length = 0 };
+        Check(s.Check() != null && s.Check().StartsWith("#4 气孔") && s.Check().Contains("阵元长度"), "有气孔时阵元长度 0 要报错：" + s.Check());
+        s.Flaws[3].On = false;
+        Check(s.Check() == null, "气孔停用后阵元长度 0 可以（线状缺陷纯 2D）");
+        s = new WeldSetup();
+        s.Flaws.Add(new WeldFlaw { Id = "#5", Type = "polyline", Vertices = "1,2; x" });
+        Check(s.Check() != null && s.Check().StartsWith("#5"), "折线顶点写错要报错：" + s.Check());
+        s.Flaws[4].Vertices = "NaN,1; 2,3";
+        Check(s.Check() != null && s.Check().Contains("NaN"), "折线顶点 NaN 要报错：" + s.Check());
+        Check(new WeldSetup { A0 = 70, A1 = 40 }.Check() != null, "起始角大于终止角要报错");
+        Check(new WeldSetup { Pitch = 0, ElemWidth = 0 }.Check() != null && new WeldSetup { AStep = 0 }.Check() != null, "间距、步长为 0 要报错");
+        Check(new WeldSetup { Piece = "pipe" }.Validate().Contains("Piece") && new WeldSetup { WedgeShape = 4 }.Validate().Contains("WedgeShape") && new WeldSetup { WedgeMat = -1 }.Validate().Contains("WedgeMat"), "工件类型、楔块外形 / 材料超出范围");
+        Check(new WeldSetup { D = double.NaN }.Validate().StartsWith("D ") && new WeldSetup { GridStep = double.PositiveInfinity }.Validate().StartsWith("GridStep "), "新加的数值字段也查 NaN / 无穷大");
+        Check(new WeldSetup { WedgeFront = -1 }.Check() != null && new WeldSetup { Piece = "forging", T = 400, Y = 0, D = 10 }.Check().Contains("外径"), "端距不能为负、锻件外径 20 ~ 1200");
+    }
+
+    static void Config()
+    {
+        string path = Path.Combine(Path.GetTempPath(), "undt_sim_" + Guid.NewGuid().ToString("N") + WeldSetup.Ext);
+        try
+        {
+            var s = new WeldSetup { T = 25, Material = 2, AllModes = false, X = -40, Wave = "L", FusionMask = WeldSetup.CornerT, SingleView = 9 };
+            s.Flaws.Add(new WeldFlaw { Id = "#5 折线", Type = "polyline", Vertices = "0,5; 1,7; 0.5,9", Tip = true, Y0 = 10, Y1 = 20 });
+            s.Flaws[0].On = false;
+            s.Save(path);
+            WeldSetup t = WeldSetup.Load(path);
+            Check(UndtJson.Write(t) == UndtJson.Write(s) && t.Wave == "L", "焊缝配置存了再读应一样");
+            Check(t.Job("multiview_tfm").Job.view_mask == 1u << 9 && t.FusionViews == WeldSetup.CornerT, "配置恢复单看和融合选择");
+            Check(!File.ReadAllText(path).Contains("ToeX"), "算出来的量（焊趾等）不存进配置");
+            var n = new WeldSetup { HasWedge = false, WedgeShape = 2, WedgeMat = 1, WedgeFront = 6, AutoGrid = false, GridStep = 0.5, BlockW = 300 };
+            n.ApplyPiece("forging");
+            n.D = 600;
+            n.Save(path);
+            t = WeldSetup.Load(path);
+            Check(UndtJson.Write(t) == UndtJson.Write(n) && t.Piece == "forging" && !t.HasWedge && t.WedgeShape == 2 && t.WedgeMat == 1 && !t.AutoGrid && t.Flaws[0].Type == "fbh", "新字段（工件类型、接触式、楔块外形 / 材料、成像范围、平底孔）存了再读一样");
+            File.WriteAllText(path, "{\"T\": 30}");
+            t = WeldSetup.Load(path);
+            Check(t.FusionMask == 0 && t.SingleView == -1 && t.ViewSummary == "融合 (4)", "旧文件沿用四方向默认融合");
+            Check(t.T == 30 && t.Flaws.Count == 4 && t.Elements == 16 && t.Wave == "T" && t.Length == 10, "配置里没有的字段用默认值");
+            // 旧版程序（HEAD 84a324c 的 WeldSetup.Save）存的完整文件：新字段全取默认 —— 对接焊缝、有楔块、切角块、Rexolite、自动成像范围
+            string legacy = Path.Combine(Root, "app", "tests", "data", "weld_legacy.utweld");
+            WeldSetup old = WeldSetup.Load(legacy);
+            Check(old.Piece == "weld" && old.HasWedge && old.WedgeShape == 0 && old.WedgeMat == 0 && old.AutoGrid && old.WedgeFront == 4 && old.WedgeBack == 3, "旧 .utweld：新字段取默认");
+            Check(old.X == -35 && old.FusionMask == WeldSetup.CornerT && !old.Flaws[0].On && old.Flaws.Count == 4 && old.Check() == null && old.ClampX(old.X) == old.X, "旧 .utweld：原有字段照读、仍然合理、探头位置不用夹：" + old.Check());
+            Check(old.Job("sscan").Job.has_wedge == 1 && old.Job("sscan").Wedge == "rexolite" && old.Area.SequenceEqual(new WeldSetup().Area), "旧 .utweld：作业和以前一样（楔块、材料、网格）");
+            // 工程文件：新存 .undt，旧 .utweld 照样打开；TryLoad 不抛异常，读不了给原因
+            WeldSetup opened;
+            Check(WeldSetup.Ext == ".undt" && WeldSetup.LegacyExt == ".utweld" && WeldSetup.TryLoad(legacy, out opened) == null && opened.X == -35, "旧 .utweld 用 TryLoad 打开");
+            Check(WeldSetup.TryLoad(Path.Combine(Root, "没有这个文件.undt"), out opened) != null && opened == null, "打不开的文件：给原因、不给工程");
+            Check(UndtJson.Write(WeldSetup.New("weld")) == UndtJson.Write(new WeldSetup()) && WeldSetup.New("plate").Piece == "plate" && WeldSetup.New("forging").PieceName == "圆柱锻件", "新建三种工件的默认工程");
+            // 结构上不成立的拒收，原因指出字段（界面上保留原配置）
+            var bad = new Dictionary<string, string>
+            {
+                { "{\"FusionMask\": 2097152}", "多视图" }, { "{\"SingleView\": 21}", "多视图" },
+                { "{\"Elements\": 0}", "阵元数" }, { "{\"T\": \"NaN\"}", "" }, { "{\"Focus\": 1e400}", "" }, { "{\"Wave\": \"X\"}", "Wave" },
+                { "{\"WedgeHeight\": 2}", "伸进钢板" }, { "{\"Flaws\": [{\"Type\": \"pore\", \"X\": \"Infinity\"}]}", "" }, { "乱写的", "" },
+                { "{\"Piece\": \"pipe\"}", "Piece" }, { "{\"WedgeShape\": 9}", "WedgeShape" }, { "{\"Flaws\": [{\"Type\": \"hole\"}]}", "" },
+            };
+            foreach (var kv in bad)
+            {
+                File.WriteAllText(path, kv.Key);
+                try { WeldSetup.Load(path); Check(false, "坏配置应拒收：" + kv.Key); }
+                catch (InvalidDataException ex) { Check(ex.Message.Contains(kv.Value), "拒收原因要指出 " + kv.Value + "：" + ex.Message); }
+            }
+        }
+        finally { File.Delete(path); }
+    }
+
+    static void Live()
+    {
+        string why = UndtEngine.Check();
+        if (why != null) { Console.WriteLine("SKIP 实算：" + why + "（bin\\undt.dll 还没有）"); return; }
+        var eng = new UndtEngine();
+        try
+        {
+            var s = new WeldSetup();
+            var sw = Stopwatch.StartNew();
+            UndtResult r = eng.Compute(s.Job("sscan"));
+            Console.WriteLine("首帧 S 扫 " + sw.ElapsedMilliseconds + " ms（内核 " + r.TotalMs.ToString("F0") + " ms，FMC " + r.FmcMs.ToString("F0") + " ms），采样率 " + (r.Fs / 1e6) + " MHz");
+            Check(r.Ok, "S 扫应成功：" + r.Error);
+            if (!r.Ok) return;
+            Check(r.Mode == "sscan" && r.Kind == "envelope" && r.NX == (int)Math.Round((s.Area[1] - s.Area[0]) / 0.25) + 1 && r.NZ == (int)Math.Round(2 * s.T / 0.25), "图像大小和网格一致：" + r.NX + "×" + r.NZ);
+            Check(r.FlawsInSection.SequenceEqual(new[] { "#1 未熔合", "#4 气孔" }) && r.InSection.SequenceEqual(new[] { 0, 3 }), "截面内缺陷（内核判的）：" + string.Join(",", r.FlawsInSection));
+            Check(r.RayT != null && r.RayT.Length == r.NZ && Near(r.RayExitX * 1e3, s.ExitX(60, s.X), 1e-6) && r.AscanRf != null && r.AscanRf.Length == r.AscanEnv.Length, "A 扫、声线表；入射点和界面算的一致");
+            Check(r.Image.Any(v => v > 0) && r.Image.Any(float.IsNaN) && r.Fs >= 25e6 && r.FmcPeak > 0, "扇扫有值、扇区外 NaN；采样率自动");
+            r = eng.Compute(s.Job("tfm"));
+            Check(r.Ok && r.Kind == "envelope" && r.Image.Any(v => v > 0), "TFM 应成功：" + r.Error);
+            string reference = s.ReferenceKey("multiview_tfm");
+            s.SingleView = 9;     // T-TL
+            var single = eng.Compute(s.Job("multiview_tfm"));
+            Check(single.Ok && single.FmcMs == 0 && single.PeakValue > 0, "切 T-TL 命中 FMC 缓存：" + single.Error);
+            s.SingleView = -1; s.FusionMask = WeldSetup.AllViews;
+            var fused = eng.Compute(s.Job("multiview_tfm"));
+            Check(fused.Ok && fused.FmcMs == 0 && fused.PeakValue >= single.PeakValue, "全部 21 视图融合复用缓存");
+            Check(s.ReferenceKey("multiview_tfm") == reference && s.ReferenceJob("multiview_tfm").Job.view_mask == 0, "各视图共用同一参考孔与峰值");
+            r = eng.Compute(new WeldSetup { Wave = "L" }.Job("sscan"));
+            Check(r.Ok && Near(r.RayExitX * 1e3, new WeldSetup { Wave = "L" }.ExitX(60, -30), 1e-6), "纵波 S 扫：入射点按纵波声速：" + r.Error);
+            // 内核报错原样带回（UTF-8 中文）：气孔要阵元长度 > 0
+            r = eng.Compute(new WeldSetup { Length = 0 }.Job("sscan"));
+            Check(!r.Ok && !r.Cancelled && r.Error.Contains("点状"), "阵元长度 0 + 气孔：内核报错带回界面：" + r.Error);
+
+            // 取消：后台正在做的事里又来了新的一件，正在算的那帧立即返回 CANCELLED
+            UndtResult rc = null;
+            var gone = new ManualResetEvent(false);
+            var heavy = new WeldSetup { Speckle = 3, Y = 123 }.Job("tfm");
+            eng.Post(() => { eng.Post(() => gone.Set()); rc = eng.Compute(heavy); });
+            Check(gone.WaitOne(60000) && rc != null && rc.Cancelled, "新帧进来时旧帧要取消：" + (rc == null ? "没算" : rc.Error));
+            // 连发 6 帧：排着没开始的丢掉，正在算的取消，只有最后一帧算完
+            var ok = new List<int>();
+            for (int k = 0; k < 6; k++)
+            {
+                int n = k;
+                var job = new WeldSetup { Y = 200 + k }.Job("tfm");
+                eng.Post(() => { UndtResult x = eng.Compute(job); if (x.Ok) lock (ok) ok.Add(n); });
+            }
+            for (int t = 0; t < 1200 && (eng.Busy || ok.Count == 0); t++) Thread.Sleep(50);
+            Check(ok.Count >= 1 && ok.Last() == 5 && ok.Count <= 2, "只出最新一帧：算完的是 " + string.Join(",", ok));
+
+            // 参考孔不随探头 x 变（审查 P0-04：板厚 60、焦深 48、坡口 5°，原来 x = −60 和 −30 差 26 dB）
+            foreach (string mode in new[] { "sscan", "tfm" })
+            {
+                var p1 = new WeldSetup { T = 60, Focus = 48, Bevel = 5, X = -60 }; var p2 = new WeldSetup { T = 60, Focus = 48, Bevel = 5, X = -30 };
+                Check(p1.Check() == null && p2.Check() == null && p1.ClampX(-60) == -60 && p2.ClampX(-30) == -30, "两个位置都合法");
+                UndtResult a = eng.Compute(p1.ReferenceJob(mode), true), b = eng.Compute(p2.ReferenceJob(mode), true);
+                Check(a.Ok && b.Ok && p1.ReferenceKey(mode) == p2.ReferenceKey(mode) && a.PeakValue > 0 && Near(a.PeakValue, b.PeakValue, 1e-9 * a.PeakValue), mode + " 两处参考峰应一致：" + a.PeakValue + " / " + b.PeakValue + " " + a.Error + b.Error);
+                if (!a.Ok) continue;
+                UndtFlaw h = p2.ReferenceJob(mode).Flaws[0];
+                Check(Near(a.PeakX, h.x, 1.5e-3) && Near(a.PeakZ, h.z, 1.5e-3), mode + " 参考峰在孔上：(" + a.PeakX * 1e3 + ", " + a.PeakZ * 1e3 + ") mm，孔 (" + h.x * 1e3 + ", " + h.z * 1e3 + ")");
+                // 同一个孔放进探头在 x = −60 的整幅图里（绝对坐标 = 局部 + x；x = −30 时孔在 65 mm、出了图），峰值应和局部参考一样（平板平移不变）
+                var full = new WeldSetup { T = 60, Focus = 48, Bevel = 5, X = -60, AllModes = false, Backwall = false, Speckle = 0 };
+                full.Flaws = new List<WeldFlaw> { new WeldFlaw { Id = "孔", Type = "sdh", X = h.x * 1e3 - 60, Z = h.z * 1e3, Size = 1, Y0 = 0, Y1 = 400 } };
+                full.Angle = 60;
+                UndtResult f = eng.Compute(full.Job(mode));
+                double db = f.Ok ? 20 * Math.Log10(f.PeakValue / a.PeakValue) : double.NaN;
+                Console.WriteLine(mode + " 参考孔：局部窗口峰 " + a.PeakValue.ToString("G6") + "，整幅图里同一个孔 " + (f.Ok ? f.PeakValue.ToString("G6") : f.Error) + "（差 " + db.ToString("F3") + " dB）");
+                Check(f.Ok && Math.Abs(db) < 0.5, mode + " 整幅图里同一个孔的峰和局部参考差 < 0.5 dB：" + db);
+            }
+
+            // 拖动帧耗时：探头 x 每次挪 0.5 mm 的 S 扫（全波型、中档散斑），和纯单波型预览
+            foreach (bool all in new[] { true, false })
+            {
+                var ms = new List<double>();
+                var d = new WeldSetup { AllModes = all };
+                for (double x = -40; x <= -30; x += 0.5) { d.X = x; UndtResult k = eng.Compute(d.Job("sscan")); if (k.Ok) ms.Add(k.RoundMs); }
+                ms.Sort();
+                Console.WriteLine("拖动 S 扫（" + (all ? "全波型" : "纯单波型") + "）每帧中位数 " + (ms.Count > 0 ? ms[ms.Count / 2].ToString("F1") : "?") + " ms，最慢 " + (ms.Count > 0 ? ms.Last().ToString("F1") : "?") + " ms（" + ms.Count + " 帧）");
+                Check(ms.Count == 21, "拖动的每一帧都应算成");
+            }
+            eng.Dispose();
+            Check(!eng.Compute(s.Job("tfm")).Ok, "关闭后不再算");
+        }
+        finally { eng.Dispose(); }
+    }
+
+    static double MemMb() { var p = Process.GetCurrentProcess(); p.Refresh(); return p.PeakWorkingSet64 / 1048576.0; }
+
+    static double Median(List<double> l) { l.Sort(); return l[l.Count / 2]; }
+
+    static bool SameImage(float[] a, float[] b)
+    {
+        if (a.Length != b.Length) return false;
+        for (int i = 0; i < a.Length; i++) if (!(a[i] == b[i] || float.IsNaN(a[i]) && float.IsNaN(b[i]))) return false;
+        return true;
+    }
+
+    // ABI 3 实算：采集窗起点自动；多视图分图（want_views）21 / 3 张、FMC 命中缓存、内存里按勾选取大和内核按 view_mask 出的图逐位相同；
+    // 接触式 S 扫 / TFM / 多视图 / 声场 / A 扫；平板全宽；Ø400 × 400 锻件不爆内存。打印 16 / 64 阵元小图墙单帧、锻件单帧耗时和进程峰值内存
+    static void Live3()
+    {
+        string why = UndtEngine.Check();
+        if (why != null) { Console.WriteLine("SKIP ABI 3 实算：" + why); return; }
+        var eng = new UndtEngine();
+        try
+        {
+            var s = new WeldSetup();
+            UndtResult r = eng.Compute(s.Job("sscan"));
+            Check(r.Ok && r.T0 > 0 && Math.Abs(r.AscanT0 - r.T0) < r.AscanDt && r.RayT[0] > r.T0, "采集窗起点自动 > 0、A 扫从 t0 起：t0 " + r.T0 * 1e6 + " µs，A 扫 " + r.AscanT0 * 1e6 + " µs " + r.Error);
+            UndtRequest q = s.Job("multiview_tfm");
+            UndtResult plain = eng.Compute(q);
+            q.Job.want_views = 1;
+            UndtResult all = eng.Compute(q);
+            Check(all.Ok && all.Views != null && all.Views.Length == 21 && all.ViewIds.SequenceEqual(Enumerable.Range(0, 21)) && all.FmcMs == 0, "有楔块 21 张分图、FMC 命中缓存：" + all.Error + " fmc " + all.FmcMs);
+            if (!all.Ok || all.Views == null) return;
+            Check(SameImage(all.Image, plain.Image) && SameImage(all.Fuse(s.FusionViews).Image, all.Image), "分图按勾选逐像素取大 = 内核按 view_mask 出的图（逐位）");
+            Check(SameImage(all.Fuse(1u << 9).Image, all.Views[9]) && all.Fuse(0).PeakValue == 0, "单看一张就是那张分图；一个不选时空图");
+            s.SingleView = 9;
+            UndtResult one = eng.Compute(s.Job("multiview_tfm"));
+            Check(one.Ok && SameImage(one.Image, all.Views[9]) && Near(one.PeakValue, all.Fuse(1u << 9).PeakValue, 1e-6 * one.PeakValue), "内核单看 T-TL 和分图第 9 张逐位一样");
+            s.SingleView = -1;
+
+            // 接触式全模式（SPEC §10.2）
+            var c = new WeldSetup { HasWedge = false, A0 = -45, A1 = 45, Angle = 0, X = -10 };
+            foreach (string mode in new[] { "sscan", "tfm", "multiview_tfm", "beam_field" })
+            {
+                UndtRequest cq = c.Job(mode);
+                cq.Job.want_views = 1;
+                UndtResult cr = eng.Compute(cq);
+                Check(cr.Ok, "接触式 " + mode + " 应能算：" + cr.Error);
+                if (!cr.Ok) continue;
+                if (mode != "beam_field") Check(cr.AscanRf != null && Near(cr.RayExitX * 1e3, -10, 1e-9), "接触式 " + mode + "：有 A 扫，入射点就是阵列中心");
+                if (mode == "multiview_tfm") Check(cr.Views != null && cr.ViewIds.SequenceEqual(new[] { 0, 2, 11 }), "接触式多视图 3 张：L-L、L-LL、LL-LL");
+            }
+            UndtResult cref = eng.Compute(c.ReferenceJob("tfm"), true);
+            Check(cref.Ok && cref.PeakValue > 0 && Near(cref.PeakX, 0, 1.5e-3) && Near(cref.PeakZ, 0.015, 1.5e-3), "接触式参考孔：探头正下方 0° 声线上：" + cref.Error + " 峰 (" + cref.PeakX * 1e3 + ", " + cref.PeakZ * 1e3 + ") mm " + cref.PeakValue + " 网格 x0 " + cref.X0 * 1e3 + " z0 " + cref.Z0 * 1e3 + " " + cref.NX + "x" + cref.NZ);
+
+            // 小图墙单帧：16 / 64 阵元多视图 want_views，冷帧 + 探头每帧挪 1 mm 的 3 帧中位数
+            foreach (int n in new[] { 16, 64 })
+            {
+                var d = new WeldSetup { Elements = n, X = -45 };
+                var ms = new List<double>();
+                double cold = 0;
+                for (int k = 0; k < 4; k++)
+                {
+                    d.X = -45 + k;
+                    UndtRequest gq = d.Job("multiview_tfm");
+                    gq.Job.want_views = 1;
+                    UndtResult gr = eng.Compute(gq);
+                    Check(gr.Ok && gr.Views != null && gr.Views.Length == 21, n + " 阵元小图墙应算成：" + gr.Error);
+                    if (k == 0) cold = gr.RoundMs; else ms.Add(gr.RoundMs);
+                }
+                Console.WriteLine(n + " 阵元小图墙（多视图 + 21 张分图）单帧：冷 " + cold.ToString("F0") + " ms，暖 " + Median(ms).ToString("F0") + " ms；进程峰值内存 " + MemMb().ToString("F0") + " MB");
+            }
+
+            // 平板：全宽网格；锻件 Ø400 × 400：1 mm 网格 401 × 400，S 扫 / TFM / 多视图都要算成、不爆内存
+            var p = new WeldSetup();
+            p.ApplyPiece("plate");
+            r = eng.Compute(p.Job("tfm"));
+            Check(r.Ok && r.NX == 801 && Near(r.X0, -0.1, 1e-12), "平板全宽 TFM：" + r.Error + " " + r.NX);
+            var f = new WeldSetup();
+            f.ApplyPiece("forging");
+            f.D = 400; f.SetWedge(true);   // 内存最重的情形：Ø400 × 400 挂横波楔块（横波晶粒最密）；默认 Ø150 接触式由 UiSmokeTest 实算
+            foreach (string mode in new[] { "sscan", "tfm", "multiview_tfm" })
+            {
+                var sw = Stopwatch.StartNew();
+                UndtResult fr = eng.Compute(f.Job(mode));
+                Console.WriteLine("锻件 Ø400 × 400 " + mode + "：" + sw.ElapsedMilliseconds + " ms（内核 " + fr.TotalMs.ToString("F0") + " ms，FMC " + fr.FmcMs.ToString("F0") + " ms，t0 " + (fr.T0 * 1e6).ToString("F1") + " µs）；进程峰值内存 " + MemMb().ToString("F0") + " MB");
+                Check(fr.Ok && fr.NX == 401 && fr.NZ == 400, "锻件 " + mode + " 应算成（401 × 400）：" + fr.Error + " " + fr.NX + "×" + fr.NZ);
+                if (mode == "tfm") Check(fr.FlawsInSection.Contains("#1 平底孔") && fr.PeakValue > 0, "锻件 TFM：平底孔在截面里");
+            }
+        }
+        finally { eng.Dispose(); }
+    }
+
+    // 计算后端：环境变量 UNDT_BACKEND 在建 ctx 时生效。cpu 必须是 CPU；有 N 卡时 gpu 与 cpu 对同一组作业（16 / 64 阵元 × S 扫 / TFM / 多视图，
+    // 全波型 + 中档散斑 + 默认 4 个缺陷 + 底面）逐像素对拍（相对峰值 < 1e-4），并打印拖动时每帧耗时（探头 x 每帧挪 1 mm，后 3 帧中位数）
+    static void Backends()
+    {
+        if (UndtEngine.Check() != null) { Console.WriteLine("SKIP 后端对拍：没有 dll"); return; }
+        try
+        {
+            Environment.SetEnvironmentVariable("UNDT_BACKEND", "cpu");
+            var cpu = new UndtEngine();
+            Environment.SetEnvironmentVariable("UNDT_BACKEND", "gpu");
+            var gpu = new UndtEngine();
+            try
+            {
+                var s = new WeldSetup();
+                // ctx 在第一次 Compute 时建：环境变量要在那时还是对应的值
+                Environment.SetEnvironmentVariable("UNDT_BACKEND", "cpu");
+                Check(cpu.Compute(s.Job("tfm")).Ok, "CPU 后端应能算");
+                Environment.SetEnvironmentVariable("UNDT_BACKEND", "gpu");
+                UndtResult g0 = gpu.Compute(s.Job("tfm"));
+                Console.WriteLine("后端：UNDT_BACKEND=cpu → " + cpu.Backend + "；UNDT_BACKEND=gpu → " + gpu.Backend);
+                Check(cpu.Backend.StartsWith("CPU ("), "UNDT_BACKEND=cpu 应是 CPU：" + cpu.Backend);
+                Check(g0.Ok, "UNDT_BACKEND=gpu 也应算成（没 GPU 时回退 CPU）：" + g0.Error);
+                if (!gpu.Backend.StartsWith("CUDA: ")) { Console.WriteLine("SKIP GPU 对拍：" + gpu.Backend); return; }
+                foreach (int n in new[] { 16, 64 })
+                    foreach (string mode in new[] { "sscan", "tfm", "multiview_tfm" })
+                    {
+                        var d = new WeldSetup { Elements = n, X = -45 };
+                        Check(d.Check() == null, n + " 阵元配置应合理：" + d.Check());
+                        var ms = new List<double>[] { new List<double>(), new List<double>() };
+                        UndtResult[] last = new UndtResult[2];
+                        for (int k = 0; k < 4; k++)
+                        {
+                            d.X = -45 + k;
+                            for (int b = 0; b < 2; b++)
+                            {
+                                UndtResult r = (b == 0 ? cpu : gpu).Compute(d.Job(mode));
+                                Check(r.Ok, n + " 阵元 " + mode + (b == 0 ? " CPU" : " GPU") + " 应算成：" + r.Error);
+                                if (!r.Ok) return;
+                                if (k > 0) ms[b].Add(r.RoundMs);
+                                last[b] = r;
+                            }
+                        }
+                        float[] a = last[0].Image, c = last[1].Image;
+                        double peak = a.Where(v => !float.IsNaN(v)).Max(v => Math.Abs(v)), err = 0;
+                        bool nanSame = true;
+                        for (int i = 0; i < a.Length; i++)
+                        {
+                            if (float.IsNaN(a[i]) != float.IsNaN(c[i])) nanSame = false;
+                            else if (!float.IsNaN(a[i])) err = Math.Max(err, Math.Abs(a[i] - c[i]));
+                        }
+                        Func<List<double>, double> med = l => { l.Sort(); return l[l.Count / 2]; };
+                        double mc = med(ms[0]), mg = med(ms[1]);
+                        Console.WriteLine(n + " 阵元 " + mode.PadRight(13) + " CPU " + mc.ToString("F1").PadLeft(6) + " ms  GPU " + mg.ToString("F1").PadLeft(6) +
+                                          " ms（" + (1000 / mg).ToString("F1") + " fps）  图像相对误差 " + (err / peak).ToString("E2"));
+                        Check(nanSame && err < 1e-4 * peak, n + " 阵元 " + mode + " GPU 与 CPU 图像逐像素一致（< 1e-4 峰值）：" + (err / peak).ToString("E2"));
+                        Check(Near(last[0].PeakValue, last[1].PeakValue, 1e-4 * last[0].PeakValue), mode + " 峰值一致");
+                    }
+            }
+            finally { cpu.Dispose(); gpu.Dispose(); }
+        }
+        finally { Environment.SetEnvironmentVariable("UNDT_BACKEND", null); }
+    }
+}

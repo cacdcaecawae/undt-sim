@@ -1,0 +1,25 @@
+# Build outputs and local environments (never committed)
+bin/
+.build/
+.venv/
+outputs/
+work/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+*.pdb
+*.exe
+*.ilk
+.vs/
+*.user
+*.suo
+
+# Optional VTK renderer (prebuilt utsim3d.dll + VTK runtime), copied by hand to ext\vtk\ on machines that want it
+ext/
+
+# Keys and certificates never belong in this repository
+*.pfx
+*.p12
+*.key
+*.pem

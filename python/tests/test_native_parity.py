@@ -1,0 +1,728 @@
+"""原生内核 undt.dll（仓库根 bin\\undt.dll，C++）与本库（黄金基准）的逐函数、逐像素对拍。
+
+DLL 由仓库根 build.bat 从 engine\\ 构建，ABI 见 engine\\undt_api.h、两边共同的规则见 engine\\SPEC.md。找不到 DLL 时整个文件跳过
+（环境变量 UNDT_DLL 可指定路径）。确定性输出要求相对误差 < 1e-4（以各自峰值归一），晶粒散斑只比各深度段统计 RMS（< 0.3 dB）。
+DLL 有 CPU、CUDA 两个后端（建 ctx 时按环境变量 UNDT_BACKEND = cpu | gpu | auto 选）：整机对拍两个后端都和本库比；
+有 NVIDIA 显卡时另比 GPU 与 CPU（16 / 64 阵元，同一组晶粒，散斑也能逐样点比）。没有显卡时 GPU 部分跳过。
+ABI 3（SPEC §10）：want_views 逐视图分图、接触式全模式、采集窗起点 t0、走时表步长自适应、大厚度、内存守卫。
+"""
+import ctypes as C
+import math
+import os
+import shutil
+import subprocess
+from itertools import combinations_with_replacement
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from undt.engine import Engine
+from undt.materials import MATERIALS, SPECKLE, TYPICAL_SPECKLE, Material
+from undt.physics import fermat_bounce, r_free_matrix, t_fluid_solid
+from undt.probe import WedgeArray
+
+DLL = Path(os.environ.get("UNDT_DLL", Path(__file__).resolve().parents[2] / "bin" / "undt.dll"))
+pytestmark = [pytest.mark.parity, pytest.mark.skipif(not DLL.exists(), reason=f"没有原生内核 {DLL}")]
+TOL = 1e-4
+
+D, I, P = C.c_double, C.c_int32, C.c_void_p
+
+
+class Mat(C.Structure):
+    _fields_ = [("rho", D), ("cl", D), ("ct", D), ("att_l", D), ("att_t", D), ("f_ref", D), ("att_n", D),
+                ("dispersion", I), ("_pad", I)]
+
+
+class Probe(C.Structure):
+    _fields_ = [("n_el", I), ("n_seg", I), ("miller_pursey", I), ("_pad", I), ("pitch", D), ("width", D), ("f0", D), ("bw", D),
+                ("wedge_deg", D), ("height", D), ("x_center", D), ("elevation", D), ("y", D)]
+
+
+class Flaw(C.Structure):
+    _fields_ = [("type", I), ("tip_diffraction", I), ("n_pts", I), ("n_vertices", I), ("vertices", C.POINTER(D)),
+                ("x", D), ("z", D), ("radius", D), ("length", D), ("angle_deg", D), ("y0", D), ("y1", D),
+                ("z_mouth", D), ("z_tip", D), ("width", D), ("step", D)]
+
+
+class Job(C.Structure):
+    _fields_ = [(n, I) for n in ("mode", "display", "wave", "all_modes", "backwall", "has_wedge", "has_reverb", "has_noise",
+                                 "has_ascan", "has_point", "has_time", "has_focus", "n_flaws")] + [("view_mask", C.c_uint32),
+        ("probe", Probe), ("wedge", Mat), ("part", Mat)] + [(n, D) for n in (
+            "T", "roughness", "speckle_eta", "reverb_db", "noise_rms", "fs", "grid_x0", "grid_x1", "grid_z0", "grid_z1",
+            "grid_step", "ang0", "ang1", "dang", "focus_depth", "ascan_angle", "point_x", "point_z", "time")] + [
+        ("flaws", C.POINTER(Flaw)), ("cancel", C.POINTER(I)), ("want_views", I), ("_pad3", I), ("t0", D)]
+
+
+class Peak(C.Structure):
+    _fields_ = [("x", D), ("z", D), ("value", D), ("z_real", D), ("ix", I), ("iz", I), ("leg", I), ("_pad", I)]
+
+
+class Result(C.Structure):
+    _fields_ = [("status", I), ("kind", I), ("nx", I), ("nz", I), ("x0", D), ("z0", D), ("step", D),
+                ("image", C.POINTER(C.c_float)), ("max_abs", D), ("envelope_peak", Peak), ("display_peak", Peak),
+                ("n_in_section", I), ("n_ascan", I), ("in_section", C.POINTER(I)), ("ang0", D), ("ang1", D), ("dang", D),
+                ("angle", D), ("ascan_rf", C.POINTER(C.c_float)), ("ascan_env", C.POINTER(C.c_float)),
+                ("ascan_t0", D), ("ascan_dt", D), ("ray_exit_x", D), ("ray_tan", D), ("ray_t", C.POINTER(D)),
+                ("point_value", D), ("point_ix", I), ("point_iz", I), ("fs", D), ("fmc_peak", D), ("fmc", C.POINTER(D)),
+                ("n_t", I), ("n_el", I), ("fmc_ms", D), ("total_ms", D), ("error", C.c_char * 512),
+                ("t0", D), ("n_views", I), ("view_bits", C.c_uint32), ("view_images", C.POINTER(C.c_float))]
+
+
+def _load(path):
+    L = C.CDLL(str(path))
+    L.undt_create.restype = P
+    L.undt_destroy.argtypes = [P]
+    L.undt_backend_info.restype = C.c_char_p
+    L.undt_backend_info.argtypes = [P]
+    L.undt_compute.argtypes = [P, C.POINTER(Job), C.POINTER(Result)]
+    pd = C.POINTER(D)
+    L.undt_wavenumber.argtypes = [C.POINTER(Mat), I, I, pd, pd]
+    L.undt_t_fluid_solid.argtypes = [I, pd, C.POINTER(Mat), C.POINTER(Mat), pd]
+    L.undt_r_free_matrix.argtypes = [I, pd, C.POINTER(Mat), I, pd]
+    L.undt_fermat_bounce.argtypes = [I, pd, pd, D, D, D, D, pd]
+    L.undt_bessel_jy.argtypes = [I, D, pd, pd]
+    L.undt_fresnel.argtypes = [I, pd, pd]
+    L.undt_scatter.argtypes = [C.POINTER(Flaw), C.POINTER(Mat), I, I, D, I, pd, I, pd, I, pd, pd]
+    L.undt_material_preset.argtypes = [C.c_char_p, C.POINTER(Mat), pd]
+    assert L.undt_abi_version() == 3 and Job.view_mask.offset == 52 and (Job.want_views.offset, Job.t0.offset) == (440, 448)
+    assert (Result.t0.offset, Result.n_views.offset, Result.view_bits.offset, Result.view_images.offset) == (832, 840, 844, 848)
+    assert [C.sizeof(s) for s in (Mat, Probe, Flaw, Job, Peak, Result)] == [64, 88, 112, 456, 48, 856]
+    return L
+
+
+@pytest.fixture(scope="module")
+def lib():
+    return _load(DLL)
+
+
+def _ctx(lib, backend):
+    """按后端建 ctx（UNDT_BACKEND 在 undt_create 时读进程环境），返回 (ctx, 后端说明)。"""
+    old = os.environ.get("UNDT_BACKEND")
+    os.environ["UNDT_BACKEND"] = backend
+    try:
+        c = lib.undt_create()
+    finally:
+        if old is None:
+            os.environ.pop("UNDT_BACKEND")
+        else:
+            os.environ["UNDT_BACKEND"] = old
+    return c, lib.undt_backend_info(c).decode("utf-8")
+
+
+@pytest.fixture(scope="module")
+def backends(lib):
+    """要比的后端：总有 cpu；有可用 CUDA 显卡时加 gpu。"""
+    c, info = _ctx(lib, "gpu")
+    lib.undt_destroy(c)
+    return ["cpu", "gpu"] if info.startswith("CUDA: ") else ["cpu"]
+
+
+def test_backend_selection(lib):
+    c, info = _ctx(lib, "cpu")
+    lib.undt_destroy(c)
+    assert info.startswith("CPU (") and "threads)" in info
+    c, info = _ctx(lib, "gpu")                  # 没有显卡时也不崩：退回 CPU 并写明原因
+    lib.undt_destroy(c)
+    assert info.startswith("CUDA: ") or (info.startswith("CPU (") and "GPU 不可用" in info), info
+
+
+def _p(a):
+    return np.ascontiguousarray(a, float).ctypes.data_as(C.POINTER(D))
+
+
+def _mat(m: Material):
+    return Mat(m.rho, m.cl, m.ct, m.att_l, m.att_t, m.f_ref, m.att_n, int(m.dispersion), 0)
+
+
+def _relerr(a, b):
+    a, b = np.asarray(a), np.asarray(b)
+    both = np.isnan(a) & np.isnan(b)
+    assert np.array_equal(np.isnan(a), np.isnan(b)), "NaN 位置不同"
+    d = np.where(both, 0, a - b)
+    return float(np.nanmax(np.abs(d)) / (np.nanmax(np.abs(b)) + 1e-300))
+
+
+# ---------------- 逐函数 ----------------
+
+def test_functions(lib):
+    from scipy.special import fresnel, jv, yv
+    f = np.linspace(0, 20e6, 101)
+    for m in (MATERIALS["rexolite"], MATERIALS["carbon_steel"], Material("n15", 7800, 5900, 3200, 0.02, 0.05, att_n=1.5)):
+        for mode in (0, 1):
+            if mode == 1 and m.ct == 0:
+                continue
+            out = np.empty(2 * len(f))
+            lib.undt_wavenumber(C.byref(_mat(m)), mode, len(f), _p(f), _p(out))
+            assert _relerr(out[0::2] + 1j * out[1::2], m.wavenumber(f, "LT"[mode])) < 1e-12
+    w, s = MATERIALS["rexolite"], MATERIALS["carbon_steel"]
+    c1 = [w.cl / s.cl, w.cl / s.ct]                                                  # 精确第一、第二临界角的入射正弦
+    sin1 = np.r_[np.linspace(-1, 1, 401), c1, np.nextafter(c1, 0), np.nextafter(c1, 2)]
+    out = np.empty(6 * len(sin1))
+    lib.undt_t_fluid_solid(len(sin1), _p(sin1), C.byref(_mat(w)), C.byref(_mat(s)), _p(out))
+    got = out.reshape(-1, 3, 2)
+    ref = np.stack(t_fluid_solid(sin1, w, s), 1)
+    assert np.isfinite(got).all() and _relerr(got[..., 0] + 1j * got[..., 1], ref) < 1e-12
+    for mode in (0, 1):
+        si = np.linspace(-1, 1, 201)
+        out = np.empty(8 * len(si))
+        lib.undt_r_free_matrix(len(si), _p(si), C.byref(_mat(s)), mode, _p(out))
+        ref = np.stack(r_free_matrix(si, s, "LT"[mode]), 1)
+        assert _relerr(out.reshape(-1, 4, 2)[..., 0] + 1j * out.reshape(-1, 4, 2)[..., 1], ref) < 1e-12
+    rng = np.random.default_rng(1)
+    src = np.c_[rng.uniform(-0.05, 0, 50), rng.uniform(-0.02, -0.001, 50)]
+    pts = np.c_[rng.uniform(-0.02, 0.08, 50), rng.uniform(0, 0.019, 50)]
+    pts[:5, 1] = 0.019                                                                 # 目标恰在底面（零长末段）
+    for ca, cb in ((s.ct, s.cl), (s.cl, s.ct), (s.ct, s.ct)):
+        out = np.empty(9 * 50)
+        lib.undt_fermat_bounce(50, _p(src), _p(pts), w.cl, ca, cb, 0.019, _p(out))
+        ray = fermat_bounce(src, pts, w.cl, ca, cb, 0.019)
+        ref = np.stack([ray[k] for k in ("t", "r1", "ra", "rb", "sin1", "sina", "sinb", "xi", "xb")], 1)
+        assert np.abs(out.reshape(-1, 9) - ref).max() < 1e-9
+    for x in (1e-3, 0.5, 3.0, 30.0, 180.0):
+        n = int(x) + 40
+        j, y = np.empty(n + 1), np.empty(n + 1)
+        lib.undt_bessel_jy(n, x, _p(j), _p(y))
+        k = np.arange(n + 1)
+        ok = np.isfinite(yv(k, x))
+        assert np.allclose(j, jv(k, x), rtol=1e-10, atol=1e-300) and np.allclose(y[ok], yv(k, x)[ok], rtol=1e-10)
+    x = np.linspace(-30, 30, 1201)
+    out = np.empty(2 * len(x))
+    lib.undt_fresnel(len(x), _p(x), _p(out))
+    assert np.abs(out.reshape(-1, 2) - np.stack(fresnel(x), 1)).max() < 1e-12
+    for name, m in MATERIALS.items():                                                  # 预设材料（含 pmma）与典型散斑档位
+        got, eta = Mat(), D()
+        assert lib.undt_material_preset(name.encode(), C.byref(got), C.byref(eta)) == 0, name
+        assert bytes(got) == bytes(_mat(m)) and eta.value == SPECKLE[TYPICAL_SPECKLE.get(name, "none")], name
+
+
+def test_scatter_each_flaw_type(lib):
+    """各类缺陷的远场散射幅值（四个波型通道，含 PTD、球面适配、圆盘弦长加权）。"""
+    from undt.scatter import SDH, Crack, DiscFBH, Hole, Notch, PolygonFlaw, PolylineCrack, Pore
+    part = MATERIALS["carbon_steel"]
+    f = np.linspace(0.5e6, 4.5e6, 9)
+    ang = np.deg2rad([-150.0, -100.0, -60.0, 20.0, 75.0, 140.0])
+    e = np.c_[np.cos(ang), np.sin(ang)]
+    flaws = [
+        (SDH((0.002, 0.01), 1e-3), dict(type="sdh", center=[0.002, 0.01], radius=1e-3)),
+        (SDH((0.0, 0.03), 15e-3), dict(type="sdh", center=[0.0, 0.03], radius=15e-3)),
+        (Pore((0.0, 0.01), 1e-3, 0.2), dict(type="pore", center=[0.0, 0.01], radius=1e-3, y_center=0.2)),
+        (Crack((0.0, 0.01), 4e-3, 120.0, 45, True), dict(type="crack", center=[0.0, 0.01], length=4e-3, angle_deg=120.0, n_pts=45, tip_diffraction=True)),
+        (PolylineCrack(np.array([[0.0, 0.006], [0.002, 0.01], [0.001, 0.015]]), 0.1e-3, True),
+         dict(type="polyline", vertices=[[0.0, 0.006], [0.002, 0.01], [0.001, 0.015]], step=0.1e-3, tip_diffraction=True)),
+        (Notch(0.0, 0.019, 0.016, 0.5e-3, 0.05e-3), dict(type="notch", x=0.0, z_mouth=0.019, z_tip=0.016, width=0.5e-3, step=0.05e-3)),
+        (DiscFBH((0.0, 0.012), 2e-3, -30.0, 0.05e-3, 0.2), dict(type="fbh", center=[0.0, 0.012], diameter=2e-3, angle_deg=-30.0, y_center=0.2, step=0.05e-3)),
+        (Hole((0.0, 0.01), 1e-3, 256), dict(type="hole", center=[0.0, 0.01], radius=1e-3, n_pts=256)),
+        (PolygonFlaw(np.array([[0.0, 0.01], [0.002, 0.011], [0.001, 0.013]]), 0.05e-3),
+         dict(type="polygon", vertices=[[0.0, 0.01], [0.002, 0.011], [0.001, 0.013]], step=0.05e-3)),
+    ]
+    for obj, spec in flaws:
+        keep = []
+        cf = _cjob(dict(BASE, flaws=[dict(spec, **({} if spec["type"] in ("pore", "fbh") else {"y": [0, 1]}))]), keep).flaws[0]
+        for mi in "LT":
+            for mo in "LT":
+                out = np.empty(2 * len(f) * len(e) * len(e))
+                st = lib.undt_scatter(C.byref(cf), C.byref(_mat(part)), int(mi == "T"), int(mo == "T"), 0.09e-3, len(f), _p(f),
+                                      len(e), _p(e), len(e), _p(e), _p(out))
+                assert st == 0
+                ref = obj.amplitude(e, e, f, part=part, mode_in=mi, mode_out=mo)
+                got = (out[0::2] + 1j * out[1::2]).reshape(ref.shape)
+                assert _relerr(got, ref) < TOL, f"{spec['type']} {mi}{mo}: {_relerr(got, ref):.3g}"
+
+
+# ---------------- 整机：作业 dict（Python 引擎格式，字段给全）→ C 结构体 ----------------
+
+MODES = {"sscan": 0, "tfm": 1, "multiview_tfm": 2, "beam_field": 3}
+KINDS = {"sdh": 0, "pore": 1, "crack": 2, "polyline": 3, "notch": 4, "fbh": 5, "hole": 6, "polygon": 7}
+
+
+def _cjob(job, keep):
+    pj, part = job["probe"], job["part"]
+    wedge = job.get("wedge", "rexolite")
+    probe = Probe(pj.get("n_el", 16), pj.get("n_seg", 1), int(pj.get("miller_pursey", True)), 0, pj.get("pitch", 0.75e-3),
+                  pj.get("width", 0.65e-3), pj.get("f0", 2.25e6), pj.get("bw", 0.6), pj.get("wedge_deg", 36.0),
+                  pj.get("height", 15e-3), pj["x_center"], pj.get("elevation", 0.0), pj.get("y", 0.0))
+    flaws = (Flaw * max(1, len(job.get("flaws", []))))()
+    for k, s in enumerate(job.get("flaws", [])):
+        fl = flaws[k]
+        fl.type = KINDS[s["type"]]
+        fl.tip_diffraction = int(s.get("tip_diffraction", False))
+        fl.n_pts = s.get("n_pts", 0)
+        if "vertices" in s:
+            v = np.ascontiguousarray(s["vertices"], float)
+            keep.append(v)
+            fl.vertices, fl.n_vertices = v.ctypes.data_as(C.POINTER(D)), len(v)
+        if "center" in s:
+            fl.x, fl.z = s["center"]
+        fl.radius = s.get("radius", 0.0)
+        fl.length = s.get("length", s.get("diameter", 0.0))
+        fl.angle_deg = s.get("angle_deg", 0.0)
+        fl.y0, fl.y1 = s["y"] if "y" in s else (s["y_center"], 0.0)
+        if s["type"] == "notch":
+            fl.x, fl.z_mouth, fl.z_tip, fl.width = s["x"], s["z_mouth"], s["z_tip"], s["width"]
+        fl.step = s.get("step", 0.0)
+    g, sc = job["grid"], job.get("sscan", {})
+    a0, a1, da = sc.get("angles", (35.0, 75.0, 1.0))
+    focus = sc.get("focus_depth", 15e-3)
+    speckle = part.get("speckle", "none")
+    eta = SPECKLE[speckle] if isinstance(speckle, str) else float(speckle)
+    cj = Job(mode=MODES[job.get("mode", "sscan")], display=int(job.get("display", "envelope") == "rf"),
+             wave=int(job.get("wave", "T") == "T"), all_modes=int(job.get("all_modes", True)), backwall=int(job.get("backwall", True)),
+             has_wedge=int(wedge is not None), has_reverb=int(job.get("wedge_reverb_db") is not None),
+             has_noise=int(job.get("noise_rms") is not None), has_ascan=int("ascan_angle" in job), has_point=int("point" in job),
+             has_time=int("time" in job), has_focus=int(focus is not None), n_flaws=len(job.get("flaws", [])),
+             probe=probe, wedge=_mat(MATERIALS[wedge]) if wedge else Mat(), part=_mat(MATERIALS[part["material"]]),
+             T=part["T"], roughness=part.get("roughness", 0.0), speckle_eta=eta, reverb_db=job.get("wedge_reverb_db") or 0.0,
+             noise_rms=job.get("noise_rms") or 0.0, fs=job.get("fs", 0.0), grid_x0=g["x"][0], grid_x1=g["x"][1],
+             grid_z0=g["z"][0], grid_z1=g["z"][1], grid_step=g["step"], ang0=a0, ang1=a1, dang=da, focus_depth=focus or 0.0,
+             ascan_angle=job.get("ascan_angle", 0.0), point_x=job.get("point", (0, 0))[0], point_z=job.get("point", (0, 0))[1],
+             time=job.get("time", 0.0), flaws=flaws, cancel=None, t0=job.get("t0", 0.0))
+    paths = ("L", "T", "LL", "LT", "TL", "TT")
+    chosen = {frozenset(pair) for pair in job.get("views", [])}
+    cj.view_mask = sum(1 << i for i, pair in enumerate(combinations_with_replacement(paths, 2)) if frozenset(pair) in chosen)
+    keep.append(flaws)
+    return cj
+
+
+def _native(lib, ctx, job, want_views=0):
+    backend = lib.undt_backend_info(ctx)
+    keep = []
+    res = Result()
+    cj = _cjob(job, keep)
+    cj.want_views = want_views                     # 只有 C ABI 有（Python 用 views = [[a, b]] 单看）
+    st = lib.undt_compute(ctx, C.byref(cj), C.byref(res))
+    assert st == 0, res.error.decode("utf-8", "replace")
+    assert lib.undt_backend_info(ctx) == backend, lib.undt_backend_info(ctx).decode("utf-8")
+    img = np.ctypeslib.as_array(res.image, (res.nz, res.nx)).astype(float)
+    out = dict(res=res, image=img)
+    if res.fmc:
+        out["fmc"] = np.ctypeslib.as_array(res.fmc, (res.n_el, res.n_el, res.n_t)).copy()
+    if res.n_ascan:
+        out["ascan"] = np.ctypeslib.as_array(res.ascan_rf, (res.n_ascan,)) + 0.0
+        out["ray_t"] = np.ctypeslib.as_array(res.ray_t, (res.nz,)).copy()
+    if res.n_views:
+        out["views"] = np.ctypeslib.as_array(res.view_images, (res.n_views, res.nz, res.nx)).copy()
+    return out
+
+
+def _python(eng, job):
+    r = eng.compute(dict(job))
+    return r, np.asarray(r["display_image"], float)
+
+
+# 默认纯 2D（elevation = 0）：Python 参考里 2.5D 因子最贵；点状缺陷与 crack_ptd_rf 用 10 mm 阵元长度覆盖 2.5D
+BASE = dict(probe=dict(n_el=16, x_center=-0.03, y=0.22, elevation=0.0), wedge="rexolite",
+            part=dict(material="carbon_steel", T=19.05e-3, speckle="none"), wave="T", all_modes=False, backwall=False,
+            grid=dict(x=[-0.06, 0.03], z=[0.25e-3, 38.1e-3], step=0.25e-3), sscan=dict(angles=[35.0, 75.0, 1.0], focus_depth=15e-3))
+
+
+def _case(**kw):
+    job = {k: (dict(v) if isinstance(v, dict) else v) for k, v in BASE.items()}
+    for k, v in kw.items():
+        if isinstance(v, dict) and isinstance(job.get(k), dict):
+            job[k].update(v)
+        else:
+            job[k] = v
+    return job
+
+
+CASES = {
+    "sdh_T_tfm": _case(mode="tfm", flaws=[dict(type="sdh", center=[0.005, 0.012], radius=1e-3, y=[0, 1])]),
+    "sdh_L_sscan": _case(mode="sscan", wave="L", sscan=dict(angles=[0.0, 40.0, 1.0], focus_depth=12e-3),
+                         flaws=[dict(type="sdh", center=[-0.02, 0.012], radius=1e-3, y=[0, 1])]),
+    "sdh_all_multiview": _case(mode="multiview_tfm", all_modes=True, flaws=[dict(type="sdh", center=[0.0, 0.01], radius=1e-3, y=[0, 1])]),
+    "converted_single": _case(mode="multiview_tfm", all_modes=True, views=[["T", "TL"]], probe=dict(n_el=6),
+                             grid=dict(x=[-0.02, 0.008], z=[0.001, 0.021], step=0.5e-3),
+                             flaws=[dict(type="sdh", center=[0.0, 0.01], radius=1e-3, y=[0, 1])]),
+    "mixed_fusion": _case(mode="multiview_tfm", all_modes=True, views=[["T","TL"], ["LT","LL"], ["TT","L"], ["T","T"]],
+                         probe=dict(n_el=6), grid=dict(x=[-0.02, 0.008], z=[0.001, 0.021], step=0.5e-3),
+                         flaws=[dict(type="crack", center=[0.0, 0.01], length=4e-3, angle_deg=120., tip_diffraction=True, y=[0, 1])]),
+    "big_hole_R15": _case(mode="tfm", part=dict(T=60e-3), grid=dict(x=[-0.06, 0.06], z=[1e-3, 60e-3], step=0.5e-3),
+                          flaws=[dict(type="sdh", center=[0.02, 0.035], radius=15e-3, y=[0, 1])]),
+    "crack_ptd_rf": _case(mode="sscan", display="rf", ascan_angle=55.0, all_modes=True, probe=dict(elevation=10e-3),
+                          flaws=[dict(type="crack", center=[0.004, 0.012], length=4e-3, angle_deg=120.0, tip_diffraction=True, y=[0, 1])]),
+    "long_crack_split": _case(mode="tfm", flaws=[dict(type="crack", center=[-0.01, 0.01], length=16e-3, angle_deg=100.0, y=[0, 1])]),
+    "polyline": _case(mode="tfm", flaws=[dict(type="polyline", vertices=[[0.0, 0.006], [0.002, 0.01], [0.001, 0.015]],
+                                              tip_diffraction=True, y=[0, 1])]),
+    "notch_bottom_multiview": _case(mode="multiview_tfm", all_modes=True,
+                                    flaws=[dict(type="notch", x=0.0, z_mouth=19.05e-3, z_tip=16.05e-3, width=0.5e-3, y=[0, 1])]),
+    "backwall_rough_L": _case(mode="sscan", wave="L", backwall=True, all_modes=True, sscan=dict(angles=[0.0, 30.0, 1.0], focus_depth=None),
+                              part=dict(roughness=50e-6), flaws=[dict(type="crack", center=[-0.02, 0.018], length=2e-3, angle_deg=90.0, y=[0, 1])]),
+    "fbh_disc": _case(mode="tfm", probe=dict(elevation=10e-3), flaws=[dict(type="fbh", center=[0.0, 0.012], diameter=2e-3, angle_deg=-30.0, y_center=0.22)]),
+    "beam_cw": _case(mode="beam_field", ascan_angle=60.0, grid=dict(x=[-0.06, 0.03], z=[0.5e-3, 38e-3], step=0.5e-3)),
+    "beam_pulse": _case(mode="beam_field", ascan_angle=60.0, time=14e-6, grid=dict(x=[-0.06, 0.03], z=[0.5e-3, 38e-3], step=0.5e-3)),
+    "contact_tfm": _case(mode="tfm", wedge=None, wave="L", probe=dict(n_el=16, x_center=0.0, wedge_deg=0.0, height=0.0, elevation=10e-3, y=0.22),
+                         backwall=True, grid=dict(x=[-0.02, 0.02], z=[1e-3, 19e-3], step=0.25e-3),
+                         flaws=[dict(type="sdh", center=[0.003, 0.01], radius=1e-3, y=[0, 1])]),
+}
+# 接触式全模式（SPEC §10.2）：入射点 = x_center，直线聚焦法则，角度可为负
+CONTACT = {k: CASES["contact_tfm"][k] for k in ("wedge", "wave", "probe", "backwall", "grid", "flaws")}
+CRACK60 = [dict(type="crack", center=[-0.004, 0.012], length=4e-3, angle_deg=60.0, tip_diffraction=True, y=[0, 1])]
+_contact = lambda **kw: _case(**dict(CONTACT, **kw))
+CASES.update({
+    "contact_sscan": _contact(mode="sscan", sscan=dict(angles=[-45.0, 45.0, 1.0], focus_depth=12e-3), ascan_angle=0.0),
+    "contact_sscan_rf": _contact(probe=dict(CONTACT["probe"], elevation=0.0), flaws=CRACK60, mode="sscan", display="rf",
+                              all_modes=True, sscan=dict(angles=[-30.0, 40.0, 2.0], focus_depth=None), ascan_angle=-20.0),
+    "contact_beam_cw": _contact(mode="beam_field", ascan_angle=15.0, grid=dict(x=[-0.02, 0.03], z=[0.5e-3, 38e-3], step=0.5e-3)),
+    "contact_beam_pulse": _contact(mode="beam_field", ascan_angle=-15.0, time=6e-6, grid=dict(x=[-0.03, 0.02], z=[0.5e-3, 38e-3], step=0.5e-3)),
+    "contact_multiview": _contact(mode="multiview_tfm", all_modes=True, ascan_angle=10.0),
+    # 采集窗起点（SPEC §10.3）：自动与请求值（> 0 取 min(t0, t_safe)）
+    "t0_auto_sscan": dict(CASES["sdh_L_sscan"], t0=-1.0, ascan_angle=20.0),
+    "contact_t0_request": _contact(mode="tfm", part=dict(T=60e-3), grid=dict(x=[-0.02, 0.02], z=[30e-3, 60e-3], step=0.5e-3),
+                                flaws=[dict(type="sdh", center=[0.003, 0.045], radius=1e-3, y=[0, 1])], t0=3e-6),
+})
+
+
+@pytest.mark.parametrize("name", sorted(CASES))
+def test_engine_parity(lib, backends, name):
+    job = CASES[name]
+    engine = Engine()
+    r, img = _python(engine, job)                 # 本库算一次，两个后端都和它比
+    for be in backends:
+        ctx, _ = _ctx(lib, be)
+        try:
+            nat = _native(lib, ctx, job)
+            res = nat["res"]
+            assert img.shape == nat["image"].shape
+            if "fmc" in nat and job["mode"] != "beam_field":
+                assert _relerr(nat["fmc"], engine._fmc[1]) < TOL
+                assert _relerr(nat["fmc"], nat["fmc"].swapaxes(0, 1)) < 1e-6
+                assert res.n_t == r["n_t"] and abs(res.fs - r["fs"]) < 1e-6
+            assert abs(res.t0 - r["t0"]) < 1e-12, (res.t0, r["t0"])
+            e = _relerr(nat["image"], img)
+            assert e < TOL, f"{name} [{be}]: 图像相对误差 {e:.3g}"
+            assert ("ascan" in nat) == ("ascan" in r)
+            if "ascan" in nat:
+                assert _relerr(nat["ascan"], r["ascan"].real) < TOL and _relerr(nat["ray_t"], r["ray"]["t"]) < 1e-9
+                assert abs(res.ascan_t0 - r["ascan_t"][0]) < 1e-12 and res.ray_exit_x == pytest.approx(r["ray"]["exit_x"], abs=1e-12)
+        finally:
+            lib.undt_destroy(ctx)
+
+
+def _weld(N, mode, speckle="medium", flaws=True, backwall=True, step=0.25e-3):
+    """默认焊缝场景（全波型、未熔合 + 气孔 + 横通孔、底面），N 阵元（64 阵元阵列长 48 mm，最低端阵元仍在楔块里）。"""
+    fl = [dict(type="crack", center=[0.0026, 0.0126], length=4e-3, angle_deg=120.0, y=[0.18, 0.26]),
+          dict(type="pore", center=[-0.002, 0.010], radius=1e-3, y_center=0.22),
+          dict(type="sdh", center=[0.01, 0.015], radius=1e-3, y=[0.0, 1.0])] if flaws else []
+    return _case(mode=mode, all_modes=True, backwall=backwall, probe=dict(n_el=N, x_center=-0.04, elevation=10e-3),
+                 part=dict(speckle=speckle), flaws=fl, grid=dict(x=[-0.08, 0.05], z=[0.25e-3, 38.1e-3], step=step), ascan_angle=60.0)
+
+
+@pytest.mark.parametrize("N", [16, 64])
+def test_gpu_matches_cpu(lib, backends, N):
+    """GPU（融合缺陷散射、Fermat 走时表、DAS、晶粒 splat）与 CPU 对同一组作业：图像与 FMC 逐样点相对误差 < 1e-4；
+    晶粒一样（种子只由工件瓦片决定），所以散斑也逐样点比，另比只有散斑时各时间段的 RMS（< 0.1 dB）。"""
+    if "gpu" not in backends:
+        pytest.skip("没有可用的 CUDA 显卡")
+    step = 0.25e-3 if N <= 16 else 0.5e-3                   # 64 阵元用粗网格：CPU 参考的冷帧（走时表、FMC）省一半时间
+    ctx = {be: _ctx(lib, be)[0] for be in ("cpu", "gpu")}
+    try:
+        for mode in ("sscan", "tfm", "multiview_tfm"):
+            out = {be: _native(lib, ctx[be], _weld(N, mode, step=step)) for be in ctx}
+            e = _relerr(out["gpu"]["image"], out["cpu"]["image"])
+            assert e < TOL, f"{N} 阵元 {mode}：GPU 与 CPU 图像相对误差 {e:.3g}"
+            assert _relerr(out["gpu"]["ascan"], out["cpu"]["ascan"]) < TOL
+        assert _relerr(out["gpu"]["fmc"], out["cpu"]["fmc"]) < TOL          # GPU 融合散射与散斑均逐样点对照
+        assert _relerr(out["gpu"]["fmc"], out["gpu"]["fmc"].swapaxes(0, 1)) < 1e-6
+        sp = {be: _native(lib, ctx[be], _weld(N, "tfm", flaws=False, backwall=False, step=step))["fmc"] for be in ctx}
+        env = np.sqrt(np.mean(sp["cpu"] ** 2, (0, 1)))
+        live = np.arange(*np.flatnonzero(env > 0.1 * env.max())[[0, -1]] + [0, 1])
+        for seg in np.array_split(live, 6):
+            r = [np.sqrt(np.mean(sp[be][..., seg] ** 2)) for be in ("gpu", "cpu")]
+            assert abs(20 * np.log10(r[0] / r[1])) < 0.1
+    finally:
+        for c in ctx.values():
+            lib.undt_destroy(c)
+
+
+def test_all_reciprocal_views_share_fmc(lib, backends):
+    paths = ("L", "T", "LL", "LT", "TL", "TT")
+    pairs = list(combinations_with_replacement(paths, 2))
+    # 电子噪声打破收发互易，缺省输出也须保留两方向最大值。每一位直接用同一 FMC 的 Python DAS 独立核对。
+    from undt.imaging import tfm_views
+    job = dict(CASES["converted_single"], noise_rms=2e-6)
+    job.pop("views")
+    engine = Engine()
+    probe = WedgeArray(n_el=6, x_center=-0.03)
+    for be in backends:
+        ctx, _ = _ctx(lib, be)
+        try:
+            default = _native(lib, ctx, job)
+            res = default["res"]
+            xx, zz = np.meshgrid(res.x0 + res.step*np.arange(res.nx), res.z0 + res.step*np.arange(res.nz))
+            real = zz <= job["part"]["T"]
+            pts = np.c_[xx[real], zz[real]]
+            legs = {p: engine._tau(probe, MATERIALS["rexolite"], MATERIALS["carbon_steel"], p, job["part"]["T"], pts) for p in paths}
+            singles = {}
+            for a, b in pairs:
+                one = _native(lib, ctx, dict(job, views=[[a,b]]))
+                assert one["res"].fmc_ms == 0 and np.array_equal(one["fmc"], default["fmc"])
+                directions = [(legs[a], legs[b])] if a == b else [(legs[a], legs[b]), (legs[b], legs[a])]
+                reference = np.maximum.reduce(tfm_views(default["fmc"], res.fs, directions))
+                assert _relerr(one["image"][real], reference) < TOL, (be, a, b)
+                singles[a, b] = one["image"]
+            assert np.array_equal(default["image"], np.maximum.reduce([singles["T","T"], singles["T","TT"], singles["TT","TT"]]), equal_nan=True)
+            all_views = _native(lib, ctx, dict(job, views=pairs))
+            assert all_views["res"].fmc_ms == 0
+            assert np.array_equal(all_views["image"], np.maximum.reduce(list(singles.values())), equal_nan=True)
+        finally:
+            lib.undt_destroy(ctx)
+
+
+def test_view_validation(lib):
+    job = dict(CASES["contact_tfm"], mode="multiview_tfm", views=[["T","TL"]])
+    with pytest.raises(ValueError, match="接触式.*含 T"):
+        Engine().compute(job)
+    for bad in ([], [["T"]], [["T","TTT"]]):
+        with pytest.raises(ValueError, match="views"):
+            Engine().compute(dict(job, views=bad))
+    ctx = lib.undt_create()
+    try:
+        keep, res = [], Result()
+        q = _cjob(job, keep)
+        for mask, why in ((q.view_mask, "接触式"), (1 << 21, "bit 0..20")):
+            q.view_mask = mask
+            assert lib.undt_compute(ctx, C.byref(q), C.byref(res)) == -1
+            assert why in res.error.decode("utf-8")
+    finally:
+        lib.undt_destroy(ctx)
+
+
+def test_fresnel_block_outside_gpu_table(lib, backends):
+    if "gpu" not in backends:
+        pytest.skip("没有可用的 CUDA 显卡")
+    # 很长的阵元令线缺陷超出 GTab。CPU 精确支路只接手这个块，点状气孔仍使用同一 CUDA 上下文。
+    job = _weld(6, "tfm", speckle="none", backwall=False, step=1e-3)
+    job["probe"]["elevation"] = 0.5
+    outputs = []
+    for be in ("cpu", "gpu"):
+        ctx, _ = _ctx(lib, be)
+        try:
+            outputs.append(_native(lib, ctx, job)["fmc"])
+        finally:
+            lib.undt_destroy(ctx)
+    assert _relerr(*outputs) < TOL
+
+
+def test_gpu_fault_falls_back_to_cpu(lib, backends, tmp_path, monkeypatch):
+    """计算中途显卡出错（UNDT_GPU_FAULT 模拟）：这一帧照常算成（整帧改用 CPU），后端说明写明原因，之后一直用 CPU。"""
+    binary = DLL.read_bytes()
+    assert all("UNDT_GPU_FAULT".encode(codec) not in binary for codec in ("ascii", "utf-16le"))
+    if "gpu" not in backends:
+        pytest.skip("没有可用的 CUDA 显卡")
+    # 单独的 CMake 缓存、输出目录和进程环境；发布 DLL 在同一环境下必须继续使用 GPU。
+    source = Path(__file__).resolve().parents[2] / "engine"
+    cmake = os.environ.get("UNDT_CMAKE") or shutil.which("cmake")   # build.bat 会把找到的 VS 自带 cmake 写进 UNDT_CMAKE
+    if not cmake:
+        pytest.skip("没有 cmake，建不了带测试钩子的 DLL")
+    subprocess.run([cmake, "-S", str(source), "-B", str(tmp_path), "-A", "x64", "-DUNDT_TEST_HOOKS=ON"], check=True)
+    subprocess.run([cmake, "--build", str(tmp_path), "--config", "Release"], check=True)
+    hooked = _load(tmp_path / "Release" / "undt.dll")
+    job = dict(_weld(8, "multiview_tfm"), views=[["T", "TL"]])
+    prod, _ = _ctx(lib, "gpu")
+    g, info = _ctx(hooked, "gpu")
+    c, _ = _ctx(hooked, "cpu")
+    try:
+        assert info.startswith("CUDA: ")
+        monkeypatch.setenv("UNDT_GPU_FAULT", "1")
+        _native(lib, prod, job)
+        keep, res = [], Result()
+        assert hooked.undt_compute(g, C.byref(_cjob(job, keep)), C.byref(res)) == 0, res.error
+        got = np.ctypeslib.as_array(res.image, (res.nz, res.nx)).copy()
+        info = hooked.undt_backend_info(g).decode("utf-8")
+        assert info.startswith("CPU (") and "UNDT_GPU_FAULT" in info, info
+        reference = _native(hooked, c, job)
+        assert np.array_equal(got, reference["image"], equal_nan=True)
+        rf = np.ctypeslib.as_array(res.fmc, (res.n_el, res.n_el, res.n_t))
+        assert np.array_equal(rf, reference["fmc"])
+        assert _native(hooked, g, job)["res"].fmc_ms == 0
+    finally:
+        lib.undt_destroy(prod)
+        hooked.undt_destroy(g)
+        hooked.undt_destroy(c)
+
+
+def test_64_elements_match_python(lib, backends):
+    """64 阵元对本库（单波型、纯 2D、横通孔，小网格：本库在大阵元下慢），两个后端都比。"""
+    job = _case(mode="tfm", probe=dict(n_el=64, x_center=-0.04, elevation=0.0), backwall=True,
+                grid=dict(x=[-0.03, 0.03], z=[1e-3, 25e-3], step=0.5e-3), flaws=[dict(type="sdh", center=[0.005, 0.012], radius=1e-3, y=[0, 1])])
+    r, img = _python(Engine(), job)
+    for be in backends:
+        ctx, _ = _ctx(lib, be)
+        try:
+            e = _relerr(_native(lib, ctx, job)["image"], img)
+            assert e < TOL, f"64 阵元 [{be}]：图像相对误差 {e:.3g}"
+        finally:
+            lib.undt_destroy(ctx)
+
+
+def test_pore_y_scan_dac(lib):
+    """球孔沿焊缝扫查与深度 DAC：DLL 与 Python 每个位置的峰值一致。"""
+    ctx = lib.undt_create()
+    eng = Engine()
+    try:
+        for yc_off in (0.0, 1e-3, 3e-3, 6e-3):
+            for z in (6e-3, 12e-3, 30e-3):
+                job = _case(mode="tfm", part=dict(T=40e-3), grid=dict(x=[-0.06, 0.06], z=[1e-3, 40e-3], step=0.5e-3),
+                            probe=dict(elevation=10e-3),
+                            flaws=[dict(type="pore", center=[0.01, z], radius=1e-3, y_center=0.22 + yc_off)])
+                nat, (_, img) = _native(lib, ctx, job), _python(eng, job)
+                assert _relerr(nat["image"], img) < TOL
+    finally:
+        lib.undt_destroy(ctx)
+
+
+def test_speckle_statistics(lib):
+    """散斑随机数两边不同，只比统计：12 个独立截面（相距 10 mm，大于 y 向相关半宽 2 mm），FMC 全部收发对的散斑能量。
+    全时段合计 RMS 偏差 < 0.3 dB；6 个时间段（对应深度段）各自的偏差 < max(0.3 dB, 3 倍截面间标准误)。
+    32 个截面实测各段 −0.22 ~ +0.29 dB，都在 2 倍标准误（±0.15 ~ 0.34 dB）内；单段要稳定压到 0.3 dB 以内需要上百个截面，
+    TFM 图像的独立散斑格更少（4 个截面时同一深度段起伏可达 1.4 dB），所以比 FMC。两边种子固定，结果每次相同。"""
+    ctx = lib.undt_create()
+    eng = Engine()
+    acc = {"n": [], "p": []}
+    try:
+        for y in 0.1 + 0.01 * np.arange(12):
+            job = _case(mode="tfm", part=dict(speckle="medium"), probe=dict(y=float(y)), grid=dict(x=[-0.04, 0.02], step=0.5e-3))
+            acc["n"].append(np.mean(_native(lib, ctx, job)["fmc"] ** 2, (0, 1)))
+            _python(eng, job)
+            acc["p"].append(np.mean(eng._fmc[1] ** 2, (0, 1)))
+    finally:
+        lib.undt_destroy(ctx)
+    n, p = np.array(acc["n"]), np.array(acc["p"])                    # (截面, n_t)：各截面各时刻的平均功率
+    env = np.sqrt(p.mean(0))
+    live = np.arange(*np.flatnonzero(env > 0.1 * env.max())[[0, -1]] + [0, 1])   # 有散斑回波的时间段
+    db = lambda a, b: 10 * np.log10(a.sum() / b.sum())
+    assert abs(db(n[:, live], p[:, live])) < 0.3
+    for seg in np.array_split(live, 6):
+        en, ep = n[:, seg].sum(1), p[:, seg].sum(1)
+        se = 10 / np.log(10) * np.sqrt(len(en)) * np.hypot(en.std() / en.sum(), ep.std() / ep.sum())
+        assert abs(db(en, ep)) < max(0.3, 3 * se), f"t[{seg[0]}:{seg[-1]}] 偏差 {db(en, ep):+.2f} dB，标准误 {se:.2f} dB"
+
+
+# ---------------- ABI 3（SPEC §10） ----------------
+
+@pytest.mark.parametrize("name", ["converted_single", "contact_multiview"])
+def test_want_views(lib, backends, name):
+    """want_views = 1（只有 C ABI）：一次 DAS 返回全部合法单视图（有楔块 21 张、接触式 L-L / L-LL / LL-LL 3 张，按位号升序），
+    每张与同一 DLL 单看（view_mask = 1<<位）逐位相同、与本库 views = [[a, b]] 相对误差 < 1e-4；主 image 与 want_views = 0 逐位相同，
+    切 want_views 不重算 FMC。加电子噪声（两边随机数不同）时只比 DLL 自身：非对角视图仍取两个方向的最大。"""
+    job = {k: v for k, v in CASES[name].items() if k != "views"}
+    pairs = list(combinations_with_replacement(("L", "T", "LL", "LT", "TL", "TT"), 2))
+    eng, ref = Engine(), {}
+    for be in backends:
+        ctx, _ = _ctx(lib, be)
+        try:
+            for jb in (job, dict(job, noise_rms=2e-6)):
+                base = _native(lib, ctx, jb)
+                allv = _native(lib, ctx, jb, want_views=1)
+                res = allv["res"]
+                bits = [b for b in range(21) if res.view_bits >> b & 1]
+                assert res.fmc_ms == 0 and res.n_views == len(bits) == (21 if jb["wedge"] else 3)
+                assert bits == (list(range(21)) if jb["wedge"] else [0, 2, 11])
+                assert np.array_equal(allv["image"], base["image"], equal_nan=True)
+                for img, b in zip(allv["views"], bits):
+                    one = _native(lib, ctx, dict(jb, views=[list(pairs[b])]))
+                    assert one["res"].fmc_ms == 0 and one["res"].n_views == 0
+                    assert np.array_equal(img, one["image"], equal_nan=True), (be, pairs[b])
+                    if "noise_rms" not in jb:
+                        if b not in ref:
+                            ref[b] = _python(eng, dict(jb, views=[list(pairs[b])]))[1]
+                        assert _relerr(img, ref[b]) < TOL, (be, pairs[b], _relerr(img, ref[b]))
+            assert _native(lib, ctx, dict(job, mode="tfm"), want_views=1)["res"].n_views == 0   # 其他模式忽略
+        finally:
+            lib.undt_destroy(ctx)
+
+
+def test_t0_window(lib, backends):
+    """采集窗起点：自动（t0 < 0）的图像与 t0 = 0 一致（< 1e-4）且 n_t 不变长；t0 > 0 取 min(t0, t_safe) 再落到采样格。"""
+    for be in backends:
+        ctx, _ = _ctx(lib, be)
+        try:
+            for name in ("sdh_T_tfm", "sdh_all_multiview", "sdh_L_sscan", "contact_t0_request"):
+                job = {k: v for k, v in CASES[name].items() if k != "t0"}
+                zero, auto = _native(lib, ctx, job), _native(lib, ctx, dict(job, t0=-1.0))
+                safe = auto["res"].t0
+                assert zero["res"].t0 == 0 and safe > 0 and auto["res"].n_t <= zero["res"].n_t, name
+                assert _relerr(auto["image"], zero["image"]) < TOL, name
+                for want in (0.5 * safe, 2 * safe):
+                    got = _native(lib, ctx, dict(job, t0=want))["res"]
+                    assert got.t0 == math.floor(min(want, safe) * got.fs) / got.fs, (name, want)
+        finally:
+            lib.undt_destroy(ctx)
+
+
+def _deep(**kw):
+    """Ø400 × 400 mm 锻件端面式的大厚度：T = 400 mm、接触式纵波 16 阵元、1 mm 网格 z 0..400 mm（走时表 H = 1 mm）、t0 自动。"""
+    return _case(**dict(dict(mode="tfm", wedge=None, wave="L", backwall=True, t0=-1.0,
+                             probe=dict(n_el=16, x_center=0.0, wedge_deg=0.0, height=0.0, elevation=10e-3, y=0.22),
+                             part=dict(T=0.4), grid=dict(x=[-0.03, 0.03], z=[0.0, 0.4], step=1e-3),
+                             flaws=[dict(type="sdh", center=[0.01, 0.30], radius=1e-3, y=[0, 1]),
+                                    dict(type="fbh", center=[-0.01, 0.35], diameter=3e-3, angle_deg=0.0, y_center=0.22)]), **kw))
+
+
+def test_deep_part(lib, backends):
+    """大厚度：300 / 350 mm 处的横通孔与平底孔 + 底面，两个后端对本库（FMC、图像、t0、n_t），t0 自动与 t0 = 0 一致；
+    只有低档散斑时，4 个截面（相距 10 mm）FMC 各深度段的 RMS 对本库 < max(0.3 dB, 3 倍截面间标准误)。"""
+    job, eng = _deep(), Engine()
+    r, img = _python(eng, job)
+    for be in backends:
+        ctx, _ = _ctx(lib, be)
+        try:
+            nat = _native(lib, ctx, job)
+            res = nat["res"]
+            assert res.n_t == r["n_t"] and abs(res.t0 - r["t0"]) < 1e-12 and res.t0 > 90e-6   # 横通孔顶 299 mm 的往返 − 前沿
+            assert _relerr(nat["fmc"], eng._fmc[1]) < TOL and _relerr(nat["image"], img) < TOL
+            assert _relerr(_native(lib, ctx, dict(job, t0=0.0))["image"], nat["image"]) < TOL
+        finally:
+            lib.undt_destroy(ctx)
+    sp = _deep(flaws=[], backwall=False, t0=0.0, part=dict(T=0.4, speckle="low"))
+    ctx, _ = _ctx(lib, backends[-1])
+    acc = {"n": [], "p": []}
+    try:
+        for y in 0.1 + 0.01 * np.arange(4):
+            job = dict(sp, probe=dict(sp["probe"], y=float(y)))
+            acc["n"].append(np.mean(_native(lib, ctx, job)["fmc"] ** 2, (0, 1)))
+            _python(eng, job)
+            acc["p"].append(np.mean(eng._fmc[1] ** 2, (0, 1)))
+    finally:
+        lib.undt_destroy(ctx)
+    n, p = np.array(acc["n"]), np.array(acc["p"])
+    fs = 25e6                                                                      # 自动采样率（2.25 MHz 探头）
+    for seg in np.array_split(np.arange(int(2 * 0.01 / 5900 * fs), int(2 * 0.39 / 5900 * fs)), 6):   # 深度 10..390 mm 的直射段
+        en, ep = n[:, seg].sum(1), p[:, seg].sum(1)
+        se = 10 / np.log(10) * np.sqrt(len(en)) * np.hypot(en.std() / en.sum(), ep.std() / ep.sum())
+        db = 10 * np.log10(en.sum() / ep.sum())
+        assert abs(db) < max(0.3, 3 * se), f"t[{seg[0]}:{seg[-1]}] 偏差 {db:+.2f} dB，标准误 {se:.2f} dB"
+
+
+def test_memory_guard(lib):
+    """大作业在分配前按估算的峰值内存拒收（> 2 GB，SPEC §10.7）：返回 UNDT_ERROR 和中文原因，不崩溃，同一 ctx 之后照常可用。"""
+    big = _case(mode="multiview_tfm", wedge=None, wave="L", all_modes=True, backwall=True, flaws=[],
+                probe=dict(n_el=128, x_center=0.0, wedge_deg=0.0, height=0.0, elevation=0.0), part=dict(T=0.6),
+                grid=dict(x=[-0.3, 0.3], z=[0.0, 0.6], step=0.5e-3))
+    ctx = lib.undt_create()
+    try:
+        keep, res = [], Result()
+        assert lib.undt_compute(ctx, C.byref(_cjob(big, keep)), C.byref(res)) == -1
+        assert "2 GB" in res.error.decode("utf-8") and "t0" in res.error.decode("utf-8")
+        assert _native(lib, ctx, CASES["sdh_T_tfm"])["res"].status == 0
+    finally:
+        lib.undt_destroy(ctx)
+
+
+def test_grain_table_step(lib, backends):
+    """晶粒表步长 h_g = max(0.5 mm, min(grid_step, 1 mm))（SPEC §10.8）：同一组晶粒（网格范围相同），1 mm 网格换 0.5 mm 网格
+    必须重算 FMC（h_g 进缓存键），10..390 mm 各深度段散斑 RMS 差 < 0.1 dB（实测 ≤ 0.003 dB；最浅几毫米近场插值差约 0.6 dB）。"""
+    sp = _deep(flaws=[], backwall=False, t0=0.0, part=dict(T=0.4, speckle="low"))
+    seg = np.array_split(np.arange(int(2 * 0.01 / 5900 * 25e6), int(2 * 0.39 / 5900 * 25e6)), 6)
+    for be in backends:
+        ctx, _ = _ctx(lib, be)
+        try:
+            a = _native(lib, ctx, dict(sp, grid=dict(sp["grid"], step=1e-3)))
+            b = _native(lib, ctx, dict(sp, grid=dict(sp["grid"], step=0.5e-3)))
+        finally:
+            lib.undt_destroy(ctx)
+        assert b["res"].fmc_ms > 0 and a["fmc"].shape == b["fmc"].shape
+        pa, pb = (np.mean(x["fmc"] ** 2, (0, 1)) for x in (a, b))
+        for s in seg:
+            assert abs(10 * np.log10(pa[s].sum() / pb[s].sum())) < 0.1, (be, s[0])

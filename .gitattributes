@@ -1,0 +1,6 @@
+* text=auto
+*.bat text eol=crlf
+*.ico binary
+*.png binary
+*.ptx text eol=lf
+app/tests/data/** -text

@@ -1,0 +1,13 @@
+@echo off
+rem UNDT Sim tests.
+rem   test.bat        -> C# tests: UndtTests (engine ABI, project files, geometry, live engine) + UiSmokeTest (start screen, workbench, screenshots in bin\ui_*.png)
+rem   test.bat py     -> the above + Python default suite (python\, pytest -q, parity excluded, about 15 s)
+rem   test.bat all    -> the above + full Python suite incl. CPU / GPU / Python parity against bin\undt.dll (pytest -m "" -q)
+setlocal
+cd /d "%~dp0"
+call "%~dp0build.bat" test UndtTests Sim || exit /b 1
+call "%~dp0build.bat" test UiSmokeTest Sim UI Controls || exit /b 1
+if /i "%1"=="py" call "%~dp0build.bat" py -q || exit /b 1
+if /i "%1"=="all" call "%~dp0build.bat" py -m "" -q || exit /b 1
+echo ALL TESTS PASSED
+exit /b 0

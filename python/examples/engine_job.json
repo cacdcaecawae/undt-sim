@@ -1,0 +1,23 @@
+{
+  "id": "weld-y220",
+  "mode": "sscan",
+  "display": "envelope",
+  "probe": {"n_el": 16, "pitch": 0.00075, "width": 0.00065, "f0": 2250000.0, "bw": 0.6, "elevation": 0.010,
+            "wedge_deg": 36.0, "height": 0.015, "x_center": -0.030, "y": 0.220},
+  "wedge": "rexolite",
+  "part": {"material": "carbon_steel", "T": 0.01905, "roughness": 0.0, "speckle": "typical",
+           "weld": [[-0.0110, 0.0], [-0.0010, 0.01755], [-0.0010, 0.01905], [0.0010, 0.01905], [0.0010, 0.01755], [0.0110, 0.0]]},
+  "wave": "T",
+  "backwall": true,
+  "flaws": [
+    {"id": "#1 LOF", "type": "crack", "center": [0.003598, 0.0126], "length": 0.004, "angle_deg": 120.0, "y": [0.180, 0.260]},
+    {"id": "#2 IP", "type": "crack", "center": [-0.001, 0.01805], "length": 0.002, "angle_deg": 90.0, "y": [0.060, 0.150]},
+    {"id": "#3 toe crack", "type": "crack", "center": [-0.0113, 0.0015], "length": 0.003, "angle_deg": 80.0,
+     "tip_diffraction": true, "y": [0.290, 0.340]},
+    {"id": "#4 pore", "type": "pore", "center": [-0.002, 0.010], "y_center": 0.220, "radius": 0.001}
+  ],
+  "grid": {"x": [-0.060, 0.040], "z": [0.0002, 0.0381], "step": 0.0002},
+  "sscan": {"angles": [35.0, 75.0, 1.0], "focus_depth": 0.015},
+  "ascan_angle": 60.0,
+  "point": [0.0036, 0.0126]
+}

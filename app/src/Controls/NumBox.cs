@@ -1,0 +1,57 @@
+// 数值输入框：只认数字，回车或离开时提交；没打字离开不改值。
+using System;
+using System.Globalization;
+using System.Windows.Forms;
+
+namespace UndtSim
+{
+    /// <summary>数值输入框（对应 MATLAB numeric uieditfield）：回车或离开时生效，非数字或超出范围退回原值。数字一律按「.」小数点读写，不跟系统地区设置。</summary>
+    class NumBox : TextBox
+    {
+        static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
+        double val;
+        internal double Min = double.MinValue, Max = double.MaxValue;
+        internal bool Integer;
+        internal event EventHandler ValueChanged;
+
+        internal NumBox(double v)
+        {
+            TextAlign = HorizontalAlignment.Right;
+            Value = v;
+        }
+
+        internal double Value
+        {
+            get { return val; }
+            set { val = value; Text = value.ToString("G6", Inv); }
+        }
+
+        /// <summary>打了字还没回车/离开（外壳描蓝边提示）。</summary>
+        internal bool Typing { get { return Text != val.ToString("G6", Inv); } }
+
+        internal void Commit()
+        {
+            // 没打字就不读回：框里只显示 6 位有效数字，读回来会把模板的 1.1799999475479126 改成 1.18（点进去再点出来就「已改」）
+            if (!Typing) { if (Parent != null) Parent.Invalidate(); return; }
+            double v;
+            if (!double.TryParse(Text, NumberStyles.Float, Inv, out v) || double.IsNaN(v) || double.IsInfinity(v) || v < Min || v > Max) v = val;   // NaN 和上下限比较都是 false，要单独挡
+            if (Integer) v = Math.Round(v);
+            bool changed = v != val;
+            Value = v;
+            if (Parent != null) Parent.Invalidate();   // 文字没变（"1.2" 回车）不触发 TextChanged，外壳的蓝边要手动刷掉
+            if (changed && ValueChanged != null) ValueChanged(this, EventArgs.Empty);
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            if (e.KeyCode == Keys.Enter) { Commit(); e.SuppressKeyPress = true; }
+            base.OnKeyDown(e);
+        }
+
+        protected override void OnLeave(EventArgs e)
+        {
+            Commit();
+            base.OnLeave(e);
+        }
+    }
+}
