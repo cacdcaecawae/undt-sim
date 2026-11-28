@@ -193,6 +193,7 @@ namespace UndtSim
         public string[] Ids = new string[0];      // 缺陷名：结果里的截面内下标换回名字
         public int[] Index = new int[0];          // 缺陷在 WeldSetup.Flaws 里的下标
         public double SnrDb = double.NaN;         // 开了电子噪声：后台按参考孔的 fmc_peak 换成 noise_rms（SPEC §7）
+        public double Cl, Ct, Rho;                // 工件声速（m/s）、密度覆盖材料预设（标定档案 material 节的）；0 = 用预设
         public CalibrationState Cal;              // 绑了标定档案：走 undt_compute_v4 标定模式（复谱句柄、档案的衰减 / η_eff 覆盖预设）；null = 名义（v3）
     }
 
@@ -456,11 +457,14 @@ namespace UndtSim
                     if (UndtNative.undt_material_preset(q.Wedge, out job.wedge, out eta) != 0) return UndtResult.Fail("仿真内核没有这种楔块材料：" + q.Wedge);
                     job.speckle_eta = UndtNative.undt_speckle_eta(q.Speckle);
                     if (job.speckle_eta < 0) return UndtResult.Fail("仿真内核没有这个散斑档位：" + q.Speckle);
+                    if (q.Cl > 0) job.part.cl = q.Cl;
+                    if (q.Ct > 0) job.part.ct = q.Ct;
+                    if (q.Rho > 0) job.part.rho = q.Rho;
                     CalibrationState cal = q.Cal;
                     UndtSpectrum spec = null;
                     if (cal != null)
                     {
-                        // 标定模式：衰减（主波型的 f_ref、n，另一波型已折到同一 f_ref）、连续 η_eff 用档案的；声速、密度仍是材料预设。缺 v4 入口就不算，不退回高斯谱
+                        // 标定模式：衰减（主波型的 f_ref、n，另一波型已折到同一 f_ref）、连续 η_eff 用档案的；声速、密度上面已换成档案 material 节的。缺 v4 入口就不算，不退回高斯谱
                         if (!V4) return UndtResult.Fail(NoV4);
                         if (!double.IsNaN(cal.AttL)) job.part.att_l = cal.AttL;
                         if (!double.IsNaN(cal.AttT)) job.part.att_t = cal.AttT;   // 档案缺这一波型（publish 对固体总写两个，不会发生）：留预设值

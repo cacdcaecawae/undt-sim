@@ -237,11 +237,18 @@ namespace UndtSim
             }
             else Row("板厚 T", "mm", s.T, 3, 100, v => s.T = v, HotPlate);
             CalibrationProfile cp = s.Cal;
-            materialDrop = Drop("材料", WeldSetup.MaterialNames, s.Material, i => s.Material = i, cp == null ? null : (Func<string>)(() => "声速、密度取这个材料预设；衰减用标定档案的（见「标定衰减」）"));
+            materialDrop = Drop("材料", WeldSetup.MaterialNames, s.Material, i => s.Material = i, cp == null ? null : (Func<string>)(() => "绑了标定档案：声速、密度、衰减都用档案 material 节的（见「标定材料」），这个预设解除标定后才起作用"));
             if (cp != null)
             {
                 CalibrationState cs = CalibrationResolver.Resolve(s, ModeKey);
-                Head("标定衰减");
+                Head("标定材料");
+                foreach (string w in new[] { "L", "T" })
+                {
+                    CalibrationProfile.Velocity v;
+                    if (cp.Velocities.TryGetValue(w, out v)) Plain(w == "L" ? "纵波声速" : "横波声速", Theme.Num(v.Value, "0.#") + " m/s", () => "材料「" + cp.MaterialId + "」"
+                        + (v.Source == "fit" ? "实测声速（已知声程反射体的到时回归）" + (v.Sigma != null ? "，σ " + Np(v.Sigma.Value) + " m/s" : "") : "没标，手册值")
+                        + "；聚焦法则、声程 / 折射角和内核都用它");
+                }
                 foreach (string w in new[] { "L", "T" })
                 {
                     CalibrationProfile.ModeAtt a;
@@ -251,7 +258,7 @@ namespace UndtSim
                         + CalibrationProfile.MethodName(a.Method) + "）" + (a.Reusable ? "，可入材料库" : "，不入材料库") + "；内核按 " + Np(cs.FRef / 1e6) + " MHz、n = " + Np(cs.AttN) + " 外推到各频点");
                 }
                 CalibrationProfile.ModeAtt m0;
-                if (cp.Modes.TryGetValue(cp.ScopeMode, out m0)) Plain("频率指数 n", Np(m0.N), () => Status(m0.NStatus) + (m0.NStatus == "identified" ? "" : "：辨识不了时按先验 2（钢的经典值）"));
+                if (cp.Modes.TryGetValue(cp.ScopeMode, out m0)) Plain("频率指数 n", Np(m0.N), () => Status(m0.NStatus) + (m0.NStatus == "identified" ? "" : "：没辨识出来，用的是先验值"));
             }
             if (!s.IsWeld) return;
             Head("单 V 坡口");

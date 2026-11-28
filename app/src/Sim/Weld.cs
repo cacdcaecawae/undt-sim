@@ -162,13 +162,13 @@ namespace UndtSim
         public double A0 = 35, A1 = 75, AStep = 1, Focus = 15, Angle = 60;   // 扇扫角度范围、聚焦深度（mm，沿主声线）、选中的 A 扫角度
         public List<WeldFlaw> Flaws = DefaultFlaws(19.05, 30, 2, 1.5);
         // 绑定的真机标定档案：.undtcal.json 原始 UTF-8 字节的 Base64 快照 + 它的 SHA-256（现场不用再找原文件，不受 JSON 重排影响）；没绑为空。
-        // MinReader：打开这个工程至少要几版的读取器（标定工程 = 2）；读取器版本低于它就拒收，不静默按名义模型打开
+        // MinReader：打开这个工程至少要几版的读取器（标定工程 = 3）；读取器版本低于它就拒收，不静默按名义模型打开
         public string Calibration = "", CalibrationSha256 = "";
         public int MinReader;
         internal CalibrationProfile Cal;   // 解开的档案（不存盘：Calibration 才是存盘的）；快照坏了为 null、CalError 写原因
         internal string CalError;
-        /// <summary>本程序的工程读取器版本：2 起认标定快照（M2）。2 以前的版本不认 MinReader 字段，挡不住，见提交说明。</summary>
-        public const int ReaderVersion = 2;
+        /// <summary>本程序的工程读取器版本：2 起认标定快照（M2，undtcal/1）；3 起快照是契约 v2 的档案（undtcal/2，旧程序读不了）。2 以前的版本不认 MinReader 字段，挡不住，见提交说明。</summary>
+        public const int ReaderVersion = 3;
 
         public static readonly string[] PieceKeys = { "plate", "weld", "forging" }, PieceNames = { "平板试块", "对接焊缝", "圆柱锻件" };
         public static readonly string[] MaterialNames = { "细晶钢", "碳钢", "粗晶钢", "铝合金" };
@@ -246,8 +246,10 @@ namespace UndtSim
         [ScriptIgnore] public bool IsWeld { get { return Piece == "weld"; } }
         [ScriptIgnore] public bool IsForging { get { return Piece == "forging"; } }
         [ScriptIgnore] public double R { get { return D / 2; } }
-        [ScriptIgnore] public double CT { get { return Ct[Math.Max(0, Math.Min(Ct.Length - 1, Material))]; } }
-        [ScriptIgnore] public double CL { get { return Cl[Math.Max(0, Math.Min(Cl.Length - 1, Material))]; } }
+        // 工件声速：绑了标定档案用它 material 节的（实测声速；档案没有横波时留预设），否则材料预设。聚焦法则、声程 / 折射角、临界角提示都从这里取，
+        // 和发给内核的 job.part.cl / ct（Job 里同一个值）是同一套声速
+        [ScriptIgnore] public double CT { get { return Cal != null && Cal.Ct > 0 ? Cal.Ct : Ct[Math.Max(0, Math.Min(Ct.Length - 1, Material))]; } }
+        [ScriptIgnore] public double CL { get { return Cal != null && Cal.Cl > 0 ? Cal.Cl : Cl[Math.Max(0, Math.Min(Cl.Length - 1, Material))]; } }
         /// <summary>工件里实际的主波型：接触式只有纵波。</summary>
         [ScriptIgnore] public string WaveIn { get { return HasWedge ? Wave : "L"; } }
         /// <summary>所选主波型在工件里的声速。</summary>
@@ -585,6 +587,7 @@ namespace UndtSim
             };
             // 绑了标定档案（声场除外：S_cal 是双程整链响应，没有单程发射谱，声场照旧按名义谱）：内核走 v4 标定模式 —— 档案的采样率、连续衰减和 η_eff
             // （Compute 查完预设再覆盖）、档案的等效噪底直接注入一次（不按参考孔缩放）、不加楔块混响（档案没标定混响）；子线源数、P 波指向性同档案
+            if (Cal != null) { q.Cl = Cal.Cl; q.Ct = Cal.Ct; q.Rho = Cal.Rho; }   // 工件声速、密度是材料量：声场（名义谱）也用档案的，和 CL / CT 同一套
             CalibrationState cal = Cal != null && mode != "beam_field" ? CalibrationResolver.Resolve(this, mode) : null;
             if (cal != null && cal.Block == null)
             {

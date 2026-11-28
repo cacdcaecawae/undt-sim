@@ -2,7 +2,8 @@
 // 工件类型（平板 / 焊缝 / 锻件）、接触式、成像范围、平底孔、参考孔局部坐标、配置文件（含旧 .utweld）与 Check() 的严格校验（离线，不用 dll）；
 // bin\undt.dll（ABI 3）在时再实算：S 扫 / TFM、内核报错原样带回、取消、连发多帧只出最新、参考孔不随探头位置变（审查 P0-04）、拖动帧耗时、
 // 多视图分图（want_views）与内存里融合逐位一致、接触式全模式、采集窗起点自动、锻件大网格；有 NVIDIA 显卡时 GPU 与 CPU 逐像素对拍。没有 dll 时实算部分打印 SKIP 并通过。
-// 真机标定（离线）：.undtcal.json 黄金样例、必填字段对 Schema、坏档案逐条拒收、绑定 / 拦计算、CalibrationResolver（外推 / 未验证）、标定作业、工程内嵌快照；
+// 真机标定（离线，契约 v2）：.undtcal.json 黄金样例的 system / material 两节、必填字段对 Schema、坏档案逐条拒收、绑定 / 拦计算（换探头 = 另一套系统）、
+//   档案声速进聚焦法则和内核、CalibrationResolver（外推：声程 / 角度 / 类型 / 孔径；未验证）、标定作业、工程内嵌快照；
 // dll 有 ABI 4 入口时实算：0 dB = 冻结的实测参考幅值、噪底只注入一次且不随缺陷变、整链复谱减半精确 −6.02 dB。
 //   build.bat test UndtTests src\Sim
 using System;
@@ -558,6 +559,7 @@ static class UndtTests
     static readonly string Golden = Path.Combine(Root, "contracts", "calibration", "golden", "minimal.undtcal.json");
 
     static Dictionary<string, object> G(object d, string k) { return (Dictionary<string, object>)UndtJson.Get(d, k); }
+    static Dictionary<string, object> Sys(object d, string k) { return G(G(d, "system"), k); }
     static object[] Arr(Dictionary<string, object> d, string k) { object[] a = UndtJson.Arr(d, k); d[k] = a; return a; }   // 放回去：改元素就是改字典里那个数组
 
     /// <summary>黄金档案解开、改几处（edit 直接改字典）、再写回原始字节。</summary>
@@ -573,18 +575,33 @@ static class UndtTests
     {
         return Derive(d =>
         {
-            var ch = G(d, "chain_response");
+            var ch = Sys(d, "chain_response");
             foreach (string c in new[] { "re", "im" }) ch[c] = Arr(ch, c).Select(v => (object)(Convert.ToDouble(v, CultureInfo.InvariantCulture) * k)).ToArray();
-            if (!noise) { var nz = G(G(d, "material_background"), "noise_rms_rf_equiv"); nz["value"] = null; nz["status"] = "not_identified"; }
+            if (!noise) { var nz = G(Sys(d, "noise"), "noise_rms_rf_equiv"); nz["value"] = null; nz["status"] = "not_identified"; }
         });
     }
 
     static CalibrationProfile Profile(byte[] b) { string why; CalibrationProfile p = CalibrationProfile.Parse(b, out why); Check(p != null, "派生档案应合格：" + why); return p; }
 
-    // 真机标定档案 .undtcal.json（contracts\calibration）：黄金样例的字段、六个分组的必填字段和 Schema 逐组一致；坏档案逐条拒收（原因指出分组 / 字段）；
-    // 绑定 → 探头换成档案的，之后换探头 / 改激励就拦（不把旧实测谱平移到新探头）；CalibrationResolver：TFM L-L 在验证域里是定量结果，
-    // 声程 / 角度 / 缺陷类型越界「外推」，换读法 / 视图 / 主波型「未验证」；标定作业（档案的采样率和噪底、不加混响、参考孔作业不带档案、声场照旧名义）；
-    // 工程内嵌快照（Base64 + SHA-256）存了再读一样，快照改过一个字节、读取器版本不够、旧 .utweld 各自的行为
+    /// <summary>黄金档案自己的参考反射体（system.amplitude_reference.feature：声轴上的平底孔）放进工程：探头在 x = 0，板厚够放下它，不算底面
+    /// （底面不在档案验证的反射体里，回波也会盖过孔）。回放它的 TFM L-L 峰值应落在 0 dB（档案冻结的实测参考幅值）附近。</summary>
+    static WeldFlaw AddReference(WeldSetup s)
+    {
+        CalibrationProfile p = s.Cal;
+        s.X = 0;
+        s.T = 30;
+        s.Backwall = false;
+        WeldFlaw f = s.AddFlaw(Array.IndexOf(WeldFlaw.Kinds, p.RefKind));
+        f.X = p.RefCenter[0] * 1e3; f.Z = p.RefCenter[1] * 1e3; f.Size = p.RefSize * 1e3; f.Angle = 0;
+        return f;
+    }
+
+    // 真机标定档案 .undtcal.json（契约 v2，contracts\calibration）：黄金样例的字段（system / material 两节）、各节的必填字段和 Schema 逐节一致；
+    // 坏档案逐条拒收（原因指出节 / 字段），旧版 undtcal/1 一句话拒收；先验 n 不限 2；
+    // 绑定 → 探头换成档案的、工件声速取 material 节，之后换探头 / 改激励就拦（另一套系统，不把旧实测谱平移过去）；
+    // CalibrationResolver：TFM L-L 在验证域里是定量结果，声程 / 角度 / 缺陷类型 / 孔径越界「外推」，换读法 / 视图 / 主波型「未验证」，体检不合格、不同批各有说明；
+    // 标定作业（档案的采样率、噪底、声速、密度，不加混响；参考孔作业不带档案；声场照旧名义谱但声速仍是档案的）；
+    // 工程内嵌快照（Base64 + SHA-256）存了再读一样，快照改过一个字节、读取器版本不够、内嵌着旧版档案、旧 .utweld 各自的行为
     static void Calibration()
     {
         byte[] bytes = File.ReadAllBytes(Golden);
@@ -592,31 +609,51 @@ static class UndtTests
         CalibrationProfile p = CalibrationProfile.Parse(bytes, out why);
         Check(p != null, "黄金档案读得出：" + why);
         if (p == null) return;
+        var gd = (Dictionary<string, object>)UndtJson.Read(File.ReadAllText(Golden, Encoding.UTF8));
         string sha;
         using (var h = System.Security.Cryptography.SHA256.Create()) sha = string.Concat(h.ComputeHash(bytes).Select(b => b.ToString("x2")));
-        Check(p.Sha256 == sha && p.Id == "golden-minimal-L" && p.Release == "validated" && p.AbiNeeded == 4 && p.Elements == 2 && !p.HasWedge && p.Fs == 25e6 && p.ChainFs == 25e6
-            && p.F.Length == 6 && p.Im[2] == 900 && Near(p.Delay, 4e-8, 1e-20) && p.Amplitude == 13200 && p.NoiseRms == 4 && Near(p.EtaUsed.Value, 0.05, 1e-15) && !p.HasFsh
-            && p.ScopeMode == "L" && p.ImagingKind == "tfm" && p.ImagingView == "L-L" && Near(p.PathM[1], 0.06, 1e-15) && p.Results.Count == 3 && p.Results[0].Passed == true,
+        Check(p.Sha256 == sha && p.Id == "golden-blocks-A" && p.Release == "validated" && p.AbiNeeded == 4 && p.Elements == 16 && !p.HasWedge && Near(p.Elevation, 0.01, 1e-15) && p.Fs == 25e6 && p.ChainFs == 25e6
+            && p.F.Length == Arr(Sys(gd, "chain_response"), "f_hz").Length && p.F.Length >= 2 && p.Delay > 0 && p.Amplitude == UndtJson.Num(Sys(gd, "amplitude_reference"), "amplitude") && p.Amplitude > 1e3
+            && Near(p.NoiseRms.Value, 4.74, 0.3) && p.EtaUsed == null && p.EtaStatus == "not_identified" && !p.HasFsh
+            && p.ScopeMode == "L" && p.ImagingKind == "tfm" && p.ImagingView == "L-L" && Near(p.PathM[0], 0.04, 1e-12) && p.Results.Count == 1 && p.Results[0].Passed == true,
             "黄金档案的字段（SHA-256 按原始字节）");
+        Check(p.SystemId == "16el-5MHz-contact@synthetic" && p.SystemSha.Length == 64 && p.SysStatus == "identified" && p.MaterialId == "A" && p.MaterialSha.Length == 64 && p.MaterialSha != p.SystemSha
+            && p.Batch == "heat-A" && p.Rho == 7850 && Near(p.Cl, 5900, 20) && p.Velocities["L"].Source == "fit" && p.Velocities["L"].Sigma > 0 && p.Ct == 3240 && p.Velocities["T"].Source == "handbook"
+            && Near(p.TZero.Value, 2e-7, 1e-7) && p.TZeroStatus == "identified" && p.NoiseGains.SequenceEqual(new[] { -6.0, 30.0 }) && Near(p.NoiseByGain[1], p.NoiseRms.Value, 1e-9) && p.EquivGainDb == 30
+            && p.Linearity != null && p.Linearity.Passed && p.Linearity.Text.StartsWith("合格 · 3 档") && p.Timing != null && p.Timing.Passed
+            && p.RefKind == "fbh" && p.RefCenter.SequenceEqual(new[] { 0.0, 0.02 }) && p.RefSize == 0.003 && p.RefMaterialId == "A" && p.FlawSize.SequenceEqual(new[] { 0.002, 0.003 })
+            && p.FitResults.Count >= 1 && Math.Abs(p.FitResults.Single(r => r.Id == p.RefId).Error) < 0.2 && double.IsNaN(p.FitResults[0].BaselineError)
+            && p.FitTol == 2 && p.HoleTol == 3 && p.BgTol == 3 && Near(p.RemountSd.Value, 0.2, 0.15) && p.BatchVerdict == null && p.Modes["L"].Method == "spectral_ratio" && p.Modes["L"].Reusable,
+            "黄金档案的 system / material 两节：编号、节哈希、实测声速、系统零点、噪底表、体检、参考反射体、孔径范围、自回放、门限");
         object schema = UndtJson.Read(File.ReadAllText(Path.Combine(Root, "contracts", "calibration", "undtcal.schema.json"), Encoding.UTF8));
         Func<object, string[]> req = o => UndtJson.Arr(o, "required").Cast<string>().ToArray();
-        var props = G(schema, "properties");
-        Check(req(schema).SequenceEqual(CalibrationProfile.Groups), "六个分组和 Schema 一致");
-        foreach (string g in CalibrationProfile.Groups) Check(req(props[g]).SequenceEqual(CalibrationProfile.Required[g]), g + "：必填字段和 Schema 一致");
+        Check(req(schema).SequenceEqual(CalibrationProfile.Groups), "四节和 Schema 一致");
+        foreach (var kv in CalibrationProfile.Required)   // 嵌套的节「system.acquisition」：逐层进 properties
+        {
+            object node = schema;
+            foreach (string part in kv.Key.Split('.')) node = G(G(node, "properties"), part);
+            Check(req(node).SequenceEqual(kv.Value), kv.Key + "：必填字段和 Schema 一致");
+        }
         var bad = new Dictionary<string, Action<Dictionary<string, object>>>
         {
-            { "严格递增", d => Arr(G(d, "chain_response"), "f_hz")[2] = 2500000.0 },
-            { "长度不等", d => G(d, "chain_response")["re"] = Arr(G(d, "chain_response"), "re").Take(5).ToArray() },
-            { "Nyquist", d => Arr(G(d, "chain_response"), "f_hz")[5] = 13000000.0 },
+            { "严格递增", d => Arr(Sys(d, "chain_response"), "f_hz")[2] = 100000.0 },
+            { "长度不等", d => Sys(d, "chain_response")["re"] = Arr(Sys(d, "chain_response"), "re").Take(5).ToArray() },
+            { "Nyquist", d => { object[] fq = Arr(Sys(d, "chain_response"), "f_hz"); fq[fq.Length - 1] = 13000000.0; } },
             { "只支持到 4", d => G(G(d, "identity"), "required_features")["abi"] = 5 },
             { "物理契约", d => G(G(d, "identity"), "required_features")["physics"] = "other/1" },
-            { "tcg_on_rf", d => G(d, "acquisition")["tcg_on_rf"] = true },
+            { "tcg_on_rf", d => Sys(d, "acquisition")["tcg_on_rf"] = true },
             { "盲测结果且全部在门限里", d => ((Dictionary<string, object>)Arr(G(d, "scope_evidence"), "results")[0])["passed"] = false },
-            { "Schema 里没有这个字段", d => G(d, "chain_response")["gain"] = 1.0 },
-            { "amplitude_reference：缺这个分组", d => d.Remove("amplitude_reference") },
-            { "amplitude_reference.amplitude", d => G(d, "amplitude_reference")["amplitude"] = 0.0 },
-            { "noise_rms_rf_equiv", d => G(G(d, "material_background"), "noise_rms_rf_equiv")["value"] = -1.0 },
-            { "not_identified", d => { var n = G(G(G(G(d, "material_background"), "modes"), "L"), "n"); n["status"] = "not_identified"; n["value_used"] = 3.0; } },
+            { "Schema 里没有这个字段", d => Sys(d, "chain_response")["gain"] = 1.0 },
+            { "system.amplitude_reference：缺这个分组", d => G(d, "system").Remove("amplitude_reference") },
+            { "amplitude_reference.amplitude", d => Sys(d, "amplitude_reference")["amplitude"] = 0.0 },
+            { "noise_rms_rf_equiv", d => G(Sys(d, "noise"), "noise_rms_rf_equiv")["value"] = -1.0 },
+            { "by_gain", d => ((Dictionary<string, object>)Arr(Sys(d, "noise"), "by_gain")[0])["rms"] = 0.0 },
+            { "not_identified", d => { var n = G(G(G(G(d, "material"), "modes"), "L"), "n"); n["status"] = "not_identified"; n["estimate"] = 1.5; } },
+            { "material.velocity.L", d => G(G(G(d, "material"), "velocity"), "L")["value_used"] = 0.0 },
+            { "system.sha256", d => G(d, "system")["sha256"] = "abc" },
+            { "体检不能有不合格项", d => Sys(d, "checks")["window_timing"] = new Dictionary<string, object> { { "passed", false }, { "lag_samples", 3.0 } } },
+            { "material：缺这个分组", d => d.Remove("material") },
+            { "「undtcal/1」本程序不认", d => G(d, "identity")["schema_version"] = "undtcal/1" },
             { "manifest_sha256", d => G(d, "scope_evidence")["manifest_sha256"] = "XYZ" },
         };
         foreach (var kv in bad)
@@ -625,16 +662,26 @@ static class UndtTests
             Check(why != null && why.Contains(kv.Key), "坏档案应拒收并写明「" + kv.Key + "」：" + why);
         }
         Check(CalibrationProfile.Parse(Encoding.UTF8.GetBytes("{ 不是 json"), out why) == null && why.StartsWith("不是 JSON"), "不是 JSON：" + why);
+        // 先验 n 不限 2：辨识不了时 value_used 就是清单给的先验（这里 4）；体检不合格的研究用档案照样能读，Resolver 出一条说明
+        CalibrationProfile n4 = Profile(Derive(d => { var n = G(G(G(G(d, "material"), "modes"), "L"), "n"); n["status"] = "not_identified"; n["value_used"] = 4.0; }));
+        Check(n4 != null && n4.Modes["L"].N == 4 && n4.Modes["L"].NStatus == "not_identified", "先验 n = 4（not_identified、fixed_prior）照样合格");
 
-        // 绑定：探头换成档案的（阵元、间距、宽度、长度、名义 f0 / bw、接触式），工程存快照；之后换探头、改激励、挂楔块都拦
+        // 绑定：探头换成档案的（阵元、间距、宽度、长度、名义 f0 / bw、接触式），工件声速取档案 material 节，工程存快照；之后换探头、改激励、挂楔块都拦
         var s = WeldSetup.NewBlank("plate");
+        double cl0 = s.CL;
         s.Bind(p);
-        Check(s.Cal == p && s.Elements == 2 && Near(s.Pitch, 0.6, 1e-12) && Near(s.ElemWidth, 0.5, 1e-12) && s.Length == 0 && s.Freq == 5 && Near(s.Band, 70, 1e-12) && !s.HasWedge
-            && s.Calibration == Convert.ToBase64String(bytes) && s.CalibrationSha256 == sha && s.MinReader == WeldSetup.ReaderVersion && s.Check() == null, "绑定：探头换成档案的，工程存快照：" + s.Check());
+        Check(s.Cal == p && s.Elements == 16 && Near(s.Pitch, 0.6, 1e-12) && Near(s.ElemWidth, 0.5, 1e-12) && Near(s.Length, 10, 1e-12) && s.Freq == 5 && Near(s.Band, 70, 1e-12) && !s.HasWedge
+            && s.Calibration == Convert.ToBase64String(bytes) && s.CalibrationSha256 == sha && s.MinReader == WeldSetup.ReaderVersion && WeldSetup.ReaderVersion == 3 && s.Check() == null,
+            "绑定：探头换成档案的，工程存快照：" + s.Check());
+        Check(s.CL == p.Cl && s.CL != cl0 && s.CT == 3240 && s.CW == p.Cl, "绑定后工件声速取档案 material 节的（聚焦法则、声程和内核同一套）：" + s.CL + " / " + s.CT);
         s.Elements = 4;
         Problem pb = s.Diagnose();
-        Check(pb != null && pb.Stage == WeldSetup.StageProbe && pb.Text.Contains("阵元数 4 ≠ 2") && pb.Text.Contains("解除标定"), "换探头：拦计算，提示换档案或解除：" + (pb == null ? "" : pb.Text));
-        s.Elements = 2;
+        Check(pb != null && pb.Stage == WeldSetup.StageProbe && pb.Text.Contains("阵元数 4 ≠ 16") && pb.Text.Contains("另一套系统（档案的 system 是 16el-5MHz-contact@synthetic）") && pb.Text.Contains("解除标定"),
+            "换探头：拦计算，写明是另一套系统，提示重标、换档案或解除：" + (pb == null ? "" : pb.Text));
+        s.Elements = 16;
+        s.Pitch = 0.7;
+        Check(s.Check() != null && s.Check().Contains("间距 0.7 ≠ 0.6 mm") && s.Check().Contains("另一套系统"), "改阵元间距也是换 system：" + s.Check());
+        s.Pitch = 0.6;
         s.Freq = 2.25;
         Check(s.Check() != null && s.Check().Contains("中心频率"), "改激励频率也拦（旧实测谱不平移到新 f0）：" + s.Check());
         s.Freq = 5;
@@ -642,26 +689,36 @@ static class UndtTests
         Check(s.Check() != null && s.Check().Contains("档案是接触式"), "挂上楔块也拦：" + s.Check());
         s.SetWedge(false);
 
-        // CalibrationResolver：探头在 x = 0 正上方，Φ2 横通孔深 12.5（往返声程 25 mm、0°），25 mm 板的底面往返 50 mm，都在 8 ~ 60 mm、−35° ~ 30° 里
-        s.X = 0;
-        s.AddFlaw(0);
+        // CalibrationResolver：回放档案自己的参考孔（声轴上 Φ3 平底孔深 20：往返 40 mm、0°、孔径在 2 ~ 3 mm 里），不算底面 → 在验证域里
+        WeldFlaw f = AddReference(s);
         CalibrationState c = CalibrationResolver.Resolve(s, "tfm");
-        Check(c.Block == null && c.Quantitative && c.View == "L-L" && c.Chip == "已验证 · L-L · 0 dB" && c.Notes.Count == 0 && c.Fs == 25e6 && c.NoiseRms == 4 && Near(c.Eta, 0.05, 1e-15)
-            && Near(c.AttL, 2.3 * 20 / Math.Log(10) / 1e3, 1e-15) && c.AttT == 0 && c.FRef == 5e6 && c.AttN == 2, "TFM L-L、在验证域里：定量结果，有效参数取档案的：" + c.Chip + " / " + string.Join(" | ", c.Notes.Select(n => n.Text)));
-        s.Flaws[0].Z = 2;
+        Check(c.Block == null && c.Quantitative && c.View == "L-L" && c.Chip == "已验证 · L-L · 30 dB" && !c.Notes.Any(n => n.Level >= 1) && c.Fs == 25e6 && c.NoiseRms == p.NoiseRms && c.Eta == 0
+            && Near(c.AttL, p.Modes["L"].AlphaNp * 20 / Math.Log(10) / 1e3, 1e-15) && c.AttT == 0 && c.FRef == 5e6 && c.AttN == 2 && c.Cl == p.Cl && c.Ct == 3240 && c.Rho == 7850
+            && c.Notes.Any(n => n.Level == 0 && n.Text.Contains("仿真不加晶粒散斑")),
+            "TFM L-L、参考孔在验证域里：定量结果，有效参数（含声速、密度）取档案的：" + c.Chip + " / " + string.Join(" | ", c.Notes.Select(n => n.Text)));
+        f.Z = 10;
         c = CalibrationResolver.Resolve(s, "tfm");
-        Check(c.Extrapolated && !c.Unverified && c.Chip == "已验证 · 外推" && c.Notes.Any(n => n.Level == 1 && n.Stage == WeldSetup.StageFlaws && n.Flaw == 0 && n.Text.Contains("往返声程 4 mm 超出验证范围 8 ~ 60 mm")),
-            "缺陷浅到 2 mm（往返 4 mm）：外推，消息指回这个缺陷：" + string.Join(" | ", c.Notes.Select(n => n.Text)));
-        s.Flaws[0].Z = 12.5;
+        Check(c.Extrapolated && !c.Unverified && c.Chip == "已验证 · 外推" && c.Notes.Any(n => n.Level == 1 && n.Stage == WeldSetup.StageFlaws && n.Flaw == 0 && n.Text.Contains("往返声程 20 mm 超出验证范围 40 ~ " + (p.PathM[1] * 1e3).ToString("0.###", CultureInfo.InvariantCulture) + " mm（已实测的窗口深度）")),
+            "缺陷浅到 10 mm（往返 20 mm，比实测的窗口浅）：外推，消息指回这个缺陷：" + string.Join(" | ", c.Notes.Select(n => n.Text)));
+        f.Z = 20;
         s.X = -30;
         c = CalibrationResolver.Resolve(s, "tfm");
-        Check(c.Extrapolated && c.Notes.Any(n => n.Text.Contains("折射角 67.4° 超出验证范围 −35° ~ 30°")) && c.Notes.Any(n => n.Text.Contains("往返声程 65 mm")), "探头挪到 −30：折射角、声程都外推：" + string.Join(" | ", c.Notes.Select(n => n.Text)));
+        Check(c.Extrapolated && c.Notes.Any(n => n.Text.Contains("折射角 56.3° 超出验证范围 0° ~ 0°")), "探头挪到 −30：折射角外推：" + string.Join(" | ", c.Notes.Select(n => n.Text)));
         s.X = 0;
-        s.Retype(s.Flaws[0], 1);
+        f.Size = 1;
         c = CalibrationResolver.Resolve(s, "tfm");
-        Check(c.Extrapolated && c.Notes.Any(n => n.Text.Contains("是裂纹，不在档案验证的缺陷类型（底面、横通孔）里")), "换成裂纹：缺陷类型外推");
-        s.Retype(s.Flaws[0], 0);
-        s.Flaws[0].Z = 12.5;
+        Check(c.Extrapolated && c.Chip == "已验证 · 外推" && c.Notes.Count(n => n.Level == 1) == 1 && c.Notes.Any(n => n.Level == 1 && n.Flaw == 0 && n.Text.Contains("直径 1 mm 小于已验证的最小孔径 2 mm")),
+            "孔径改到 Φ1（实测过的最小是 Φ2）：外推：" + string.Join(" | ", c.Notes.Select(n => n.Text)));
+        f.Size = 3;
+        s.Retype(f, 1);
+        c = CalibrationResolver.Resolve(s, "tfm");
+        Check(c.Extrapolated && c.Notes.Any(n => n.Text.Contains("是裂纹，不在档案验证的缺陷类型（平底孔）里")), "换成裂纹：缺陷类型外推：" + string.Join(" | ", c.Notes.Select(n => n.Text)));
+        s.Flaws.Clear();
+        f = AddReference(s);
+        s.Backwall = true;
+        Check(CalibrationResolver.Resolve(s, "tfm").Notes.Any(n => n.Level == 1 && n.Text.Contains("底面回波不在档案验证的反射体（平底孔）里")), "打开底面回波：底面没验证过，外推");
+        s.Backwall = false;
+        Check(CalibrationResolver.Resolve(s, "tfm").Quantitative, "换回参考孔、关掉底面：又在验证域里");
         Check(CalibrationResolver.Resolve(s, "sscan").Unverified && CalibrationResolver.Resolve(s, "sscan").Chip == "未验证", "S 扫：读法不是档案的 TFM L-L，未验证");
         Check(CalibrationResolver.Resolve(s, "multiview_tfm").Unverified, "多视图融合：未验证");
         s.SingleView = 2;
@@ -670,19 +727,38 @@ static class UndtTests
         s.SingleView = 0;
         Check(CalibrationResolver.Resolve(s, "multiview_tfm").Quantitative, "单看 L-L：和 TFM L-L 同一读法，定量");
         s.SingleView = -1;
+        // 聚焦法则、扇扫 / 成像范围随便改：不换 system，TFM L-L 照样定量
+        s.Focus += 5; s.A0 += 5; s.AutoGrid = false;
+        Check(CalibrationResolver.Resolve(s, "tfm").Quantitative && s.Check() == null, "改聚焦深度、扇扫范围、成像范围：不影响标定");
+        s.Focus -= 5; s.A0 -= 5; s.AutoGrid = true;
 
-        // 标定作业：档案的采样率和噪底直接给（不按参考孔缩放），不加混响；参考孔作业不带档案；声场照旧按名义谱
+        // 研究用档案：体检不合格、目标件和参考试块不同批，各出一条说明，不拦计算
+        var sr = WeldSetup.NewBlank("plate");
+        sr.Bind(Profile(Derive(d =>
+        {
+            G(d, "identity")["status"] = G(d, "scope_evidence")["status"] = "research_only";
+            Sys(d, "checks")["window_timing"] = new Dictionary<string, object> { { "passed", false }, { "lag_samples", 3.0 } };
+            G(d, "material")["batch_comparison"] = new Dictionary<string, object> { { "reference_material_id", "REF" }, { "delta_c_rel", -0.0076 }, { "delta_alpha_rel", 0.78 }, { "verdict", "different" } };
+        })));
+        AddReference(sr);
+        c = CalibrationResolver.Resolve(sr, "tfm");
+        Check(c.Block == null && c.Chip.StartsWith("研究用") && c.Notes.Any(n => n.Level == 1 && n.Text.Contains("系统体检不合格：延迟窗对时（不合格 · 两个窗起点差 3.00 采样）"))
+            && c.Notes.Any(n => n.Level == 0 && n.Stage == WeldSetup.StagePiece && n.Text.Contains("和参考试块的材料「REF」不是同一批（声速差 −0.76 %、衰减差 +78 %）")),
+            "体检不合格、不同批：各一条说明，照算：" + string.Join(" | ", c.Notes.Select(n => n.Text)));
+
+        // 标定作业：档案的采样率、噪底直接给（不按参考孔缩放），不加混响，工件声速 / 密度是档案的；参考孔作业不带档案；声场照旧按名义谱、声速仍是档案的
         s.Noise = true;
         UndtRequest q = s.Job("tfm");
-        Check(q.Cal != null && q.Job.fs == 25e6 && q.Job.has_noise == 1 && q.Job.noise_rms == 4 && q.Job.has_reverb == 0 && q.Job.probe.n_seg == 1 && q.Job.probe.miller_pursey == 1 && double.IsNaN(q.SnrDb),
-            "标定作业：采样率、噪底取档案，不按信噪比开关、不加混响");
-        Check(s.Job("beam_field").Cal == null && s.ReferenceJob("tfm").Cal == null && s.Cal == p, "声场、虚拟参考孔作业不带档案（也不动原工程）");
+        Check(q.Cal != null && q.Job.fs == 25e6 && q.Job.has_noise == 1 && q.Job.noise_rms == p.NoiseRms && q.Job.has_reverb == 0 && q.Job.probe.n_seg == 1 && q.Job.probe.miller_pursey == 1 && double.IsNaN(q.SnrDb)
+            && q.Cl == p.Cl && q.Ct == 3240 && q.Rho == 7850, "标定作业：采样率、噪底、声速、密度取档案，不按信噪比开关、不加混响");
+        UndtRequest qb = s.Job("beam_field"), qr = s.ReferenceJob("tfm");
+        Check(qb.Cal == null && qb.Cl == p.Cl && qr.Cal == null && qr.Cl == 0 && s.Cal == p, "声场不带档案的谱但声速是档案的；虚拟参考孔作业完全名义（也不动原工程）");
         s.Noise = false;
 
         // 楔块版档案（倾角 36°、Rexolite、纵波）：绑定后楔块参数跟着档案；主波型切横波 → 未验证
         byte[] wb = Derive(d =>
         {
-            var aq = G(d, "acquisition");
+            var aq = Sys(d, "acquisition");
             G(aq, "probe")["wedge_deg"] = 36.0;
             G(aq, "probe")["height"] = 0.015;
             aq["wedge"] = new Dictionary<string, object> { { "name", "rexolite" }, { "rho", 1050.0 }, { "cl", 2330.0 }, { "ct", 0.0 }, { "att_l", 0.0 }, { "att_t", 0.0 }, { "f_ref", 2250000.0 }, { "att_n", 1.0 }, { "dispersion", false } };
@@ -698,7 +774,8 @@ static class UndtTests
         sw.Wave = "L";
         Check(sw.Check() != null && sw.Check().Contains("楔块材料"), "换楔块材料：拦：" + sw.Check());
 
-        // 工程内嵌快照：存了再读一样；快照改过一个字节 → 照常打开但不能按标定算（可以解除）；要求的读取器版本比本程序高 → 拒收；旧 .utweld 没有标定
+        // 工程内嵌快照：存了再读一样；快照改过一个字节 → 照常打开但不能按标定算（可以解除）；要求的读取器版本比本程序高 → 拒收；
+        // 内嵌着旧版 undtcal/1 档案的工程 → 照常打开，写明档案格式不认；旧 .utweld 没有标定
         string path = Path.Combine(Path.GetTempPath(), "undt_cal_" + Guid.NewGuid().ToString("N") + WeldSetup.Ext);
         try
         {
@@ -712,18 +789,24 @@ static class UndtTests
             Check(back.Cal == null && back.CalError != null && back.CalError.Contains("SHA-256") && back.Check() != null && back.Check().Contains("标定档案不能用"), "快照被改过一个字节：照常打开，不许按标定算：" + back.CalError);
             back.Unbind();
             Check(back.Check() == null && back.Calibration == "" && back.MinReader == 0, "解除后回名义");
-            File.WriteAllText(path, text.Replace("\"MinReader\":2", "\"MinReader\":3"));
+            File.WriteAllText(path, text.Replace("\"MinReader\":3", "\"MinReader\":4"));
             WeldSetup none;
             why = WeldSetup.TryLoad(path, out none);
-            Check(none == null && why != null && why.Contains("新版 UNDT Sim") && text.Contains("\"MinReader\":2"), "读取器版本不够：拒收，不静默按名义打开：" + why);
+            Check(none == null && why != null && why.Contains("新版 UNDT Sim") && text.Contains("\"MinReader\":3"), "读取器版本不够：拒收，不静默按名义打开：" + why);
+            byte[] v1 = Derive(d => G(d, "identity")["schema_version"] = "undtcal/1");
+            File.WriteAllText(path, text.Replace(s.Calibration, Convert.ToBase64String(v1)).Replace(sha, CalibrationProfile.Hash(v1)).Replace("\"MinReader\":3", "\"MinReader\":2"));
+            back = WeldSetup.Load(path);
+            Check(back.Cal == null && back.CalError != null && back.CalError.Contains("档案格式「undtcal/1」本程序不认") && back.Check().Contains("标定档案不能用") && back.Flaws.Count == s.Flaws.Count,
+                "工程里内嵌着旧版 undtcal/1 档案：照常打开，写明格式不认，可以解除或重新导入：" + back.CalError);
         }
         finally { File.Delete(path); }
         WeldSetup legacy = WeldSetup.Load(Path.Combine(Root, "app", "tests", "data", "weld_legacy.utweld"));
-        Check(legacy.Cal == null && legacy.CalError == null && legacy.MinReader == 0 && legacy.Calibration == "" && legacy.Job("tfm").Cal == null, "旧 .utweld：没有标定，照旧名义");
+        Check(legacy.Cal == null && legacy.CalError == null && legacy.MinReader == 0 && legacy.Calibration == "" && legacy.Job("tfm").Cal == null && legacy.Job("tfm").Cl == 0, "旧 .utweld：没有标定，照旧名义（声速是材料预设）");
     }
 
-    // 有 v4 的 dll 时标定模式实算（undt_compute_v4）：0 dB = 档案冻结的实测参考幅值；整链复谱减半 → 截面峰值精确低 6.02 dB（不按虚拟参考孔重新归一）；
-    // 噪底按档案的等效 RF rms 注入一次：有噪声减没噪声的 FMC 就是噪声本身，rms ≈ 4 计数，有没有缺陷都一样（换缺陷不重标噪底）
+    // 有 v4 的 dll 时标定模式实算（undt_compute_v4）：0 dB = 档案冻结的实测参考幅值；回放档案自己的参考孔（Φ3 平底孔深 20）峰值落在 0 dB 附近；
+    // 整链复谱减半 → 截面峰值精确低 6.02 dB（不按虚拟参考孔重新归一）；
+    // 噪底按档案的等效 RF rms 注入一次：有噪声减没噪声的 FMC 就是噪声本身，rms ≈ 档案值，有没有缺陷都一样（换缺陷不重标噪底）
     static void LiveCalibration()
     {
         if (UndtEngine.Check() != null) { Console.WriteLine("SKIP 标定实算：没有 undt.dll"); return; }
@@ -731,12 +814,14 @@ static class UndtTests
         var eng = new UndtEngine();
         try
         {
+            double noise = 0;
             Func<byte[], bool, UndtResult> run = (raw, flaw) =>
             {
                 var s = WeldSetup.NewBlank("plate");
                 s.Bind(Profile(raw));
-                s.X = 0;
-                if (flaw) s.AddFlaw(0);
+                if (s.Cal.NoiseRms != null) noise = s.Cal.NoiseRms.Value;
+                WeldFlaw f = AddReference(s);
+                if (!flaw) s.Flaws.Remove(f);
                 UndtRequest q = s.Job("tfm");
                 q.Job.t0 = 0;   // 有没有缺陷采集窗都从 0 起、一样长：噪声图样逐样点对得上
                 UndtResult r = eng.Compute(q);
@@ -745,10 +830,33 @@ static class UndtTests
             };
             var sw = Stopwatch.StartNew();
             UndtResult a = run(File.ReadAllBytes(Golden), true);
-            Console.WriteLine("标定模式 TFM（2 阵元接触式、25 mm 板、Φ2 横通孔）" + sw.ElapsedMilliseconds + " ms，峰值 " + a.PeakValue.ToString("G4") + " 计数 = "
-                + (20 * Math.Log10(a.PeakValue / a.CalRef)).ToString("+0.00;-0.00") + " dB（相对实测参考 " + a.CalRef + "）（" + eng.Backend + "）");
             if (!a.Ok) return;
-            Check(a.CalRef == 13200 && a.Fs == 25e6 && a.PeakValue > 0 && a.Fmc != null && a.FmcEl == 2, "标定帧：0 dB = 档案冻结的实测参考幅值、采样率是档案的");
+            double self = 20 * Math.Log10(a.PeakValue / a.CalRef);
+            Console.WriteLine("标定模式 TFM（黄金档案：16 阵元接触式、回放它自己的参考孔 Φ3 平底孔深 20）" + sw.ElapsedMilliseconds + " ms，峰值 " + a.PeakValue.ToString("G6") + " 计数 = "
+                + self.ToString("+0.000;-0.000") + " dB（相对档案冻结的实测参考 " + a.CalRef.ToString("G6") + "），峰在 x " + (a.PeakX * 1e3).ToString("F2") + " z " + (a.PeakZ * 1e3).ToString("F2") + " mm（" + eng.Backend + "）");
+            Check(a.CalRef > 1e3 && a.Fs == 25e6 && a.PeakValue > 0 && a.Fmc != null && a.FmcEl == 16, "标定帧：0 dB = 档案冻结的实测参考幅值、采样率是档案的");
+            // 桌面端的读法是整幅 TFM 的最大值（自动网格 0.25 mm），比 Python 的读数框细读（0.1 mm）低约 0.1 dB：步长的取样损失，见下面的细网格对照
+            Check(Math.Abs(self) < 0.5 && Math.Abs(a.PeakZ * 1e3 - 20) < 1 && Math.Abs(a.PeakX * 1e3) < 1, "回放黄金档案自己的参考孔：峰在孔上，相对实测参考幅值在 0 dB 附近：" + self.ToString("F3") + " dB");
+            string be = eng.Backend;
+            eng.SetBackend("cpu");   // 同一帧换 CPU 后端：读数一样（GPU 与 CPU 对拍 < 1e-4）
+            UndtResult ac = run(File.ReadAllBytes(Golden), true);
+            Console.WriteLine("参考孔自回放 " + (20 * Math.Log10(ac.PeakValue / ac.CalRef)).ToString("+0.000;-0.000") + " dB（" + eng.Backend + "）；" + self.ToString("+0.000;-0.000") + " dB（" + be + "）");
+            Check(ac.Ok && Math.Abs(ac.PeakValue / a.PeakValue - 1) < 1e-4, "CPU 与 " + be + " 的参考孔自回放一致");
+            eng.SetBackend("auto");
+            // 同一帧换成孔附近 0.1 mm 的细网格（Python 读数框的细读步长）：读数往 Python 的预测收 —— 自动网格（0.25 mm）多出来的约 0.1 dB 是步长的取样损失，不是模型差
+            var sf = WeldSetup.NewBlank("plate");
+            sf.Bind(Profile(File.ReadAllBytes(Golden)));
+            AddReference(sf);
+            sf.AutoGrid = false; sf.GridX0 = -3; sf.GridX1 = 3; sf.GridZ0 = 17; sf.GridZ1 = 24; sf.GridStep = 0.1;
+            UndtResult fine = eng.Compute(sf.Job("tfm"));
+            Check(fine.Ok, "细网格回放应成功：" + fine.Error);
+            if (!fine.Ok) return;
+            double selfFine = 20 * Math.Log10(fine.PeakValue / fine.CalRef), py = 20 * Math.Log10(sf.Cal.FitResults.Single(r => r.Id == sf.Cal.RefId).Predicted.Value / sf.Cal.Amplitude);
+            Console.WriteLine("参考孔自回放：自动网格（步长 " + (a.DX * 1e3).ToString("0.###") + " mm）" + self.ToString("+0.000;-0.000") + " dB，0.1 mm 细网格 " + selfFine.ToString("+0.000;-0.000")
+                + " dB，Python 冻结参数的预测 " + py.ToString("+0.000;-0.000") + " dB");
+            // 实测（2026-11-28，CPU / GPU 相同）：自动网格 −0.174、0.1 mm 细网格 −0.071 dB，Python −0.052 dB（差 0.02 dB）；
+            // 全波型 / 仅主波、采集窗长短、加不加噪声都只差 0.005 dB（上一版黄金档案试过）。门限留给黄金档案重新生成时的小变化
+            Check(Math.Abs(selfFine - py) < 0.2 && Math.Abs(selfFine) < 0.3 && selfFine >= self - 1e-9, "细网格的自回放和 Python 的预测一致（< 0.2 dB）：" + selfFine + " / " + py);
             UndtResult b = run(Scaled(1, false), true), c = run(File.ReadAllBytes(Golden), false), d = run(Scaled(1, false), false);
             if (!(b.Ok && c.Ok && d.Ok)) return;
             Check(a.FmcNt == b.FmcNt && b.FmcNt == c.FmcNt && c.FmcNt == d.FmcNt, "四帧同一采集窗");
@@ -761,8 +869,8 @@ static class UndtTests
                 big = Math.Max(big, Math.Abs(n1));
             }
             double rms = Math.Sqrt(sum / a.Fmc.Length);
-            Console.WriteLine("标定噪底：有噪声减没噪声的 FMC rms " + rms.ToString("F3") + " 计数（档案 4），有 / 没有缺陷时两份噪声最大差 " + (worst / big).ToString("E1") + " × 峰值");
-            Check(Math.Abs(rms / 4 - 1) < 0.05 && worst < 1e-2 * big, "噪底只注入一次、按档案的 4 计数 rms，去掉缺陷也不变（不按参考孔或本帧峰值重标）");
+            Console.WriteLine("标定噪底：有噪声减没噪声的 FMC rms " + rms.ToString("F3") + " 计数（档案 " + noise.ToString("F3") + "），有 / 没有缺陷时两份噪声最大差 " + (worst / big).ToString("E1") + " × 峰值");
+            Check(Math.Abs(rms / noise - 1) < 0.05 && worst < 1e-2 * big, "噪底只注入一次、按档案的等效 rms，去掉缺陷也不变（不按参考孔或本帧峰值重标）");
             UndtResult h = run(Scaled(0.5, false), true);
             if (!h.Ok) return;
             double ddb = 20 * Math.Log10(h.PeakValue / h.CalRef) - 20 * Math.Log10(b.PeakValue / b.CalRef);
