@@ -7,6 +7,9 @@ setlocal
 cd /d "%~dp0"
 call "%~dp0build.bat" test UndtTests Sim || exit /b 1
 call "%~dp0build.bat" test UiSmokeTest Sim UI Controls || exit /b 1
+rem GrabTests: bin\TpacGrab.exe --mock over its stdio protocol (delayed windows, in-gate clipping, gain linearity, timing, noise, exit on stdin EOF)
+call "%~dp0build.bat" grab || exit /b 1
+call "%~dp0build.bat" test GrabTests || exit /b 1
 if /i "%1"=="py" call "%~dp0build.bat" py -q || exit /b 1
 if /i "%1"=="all" call "%~dp0build.bat" py -m "" -q || exit /b 1
 echo ALL TESTS PASSED

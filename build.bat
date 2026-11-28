@@ -2,7 +2,11 @@
 rem Build UNDT Sim. Visual Studio 2019 / 2022 (Community, Professional, Enterprise or Build Tools) is located with vswhere;
 rem it needs "Desktop development with C++" (MSVC + CMake) and ".NET desktop development" (Roslyn csc). No paths are hard-coded.
 rem   build.bat                          -> bin\undt.dll (engine\, CMake + MSVC, /MT, KERNEL32 only) + bin\UndtSim.exe (app\src\, C# 7.3, .NET Framework 4.8)
+rem                                         + bin\TpacGrab.exe (grab\src\, the isolated TPAC acquisition process; no SDK reference, --mock always works)
+rem                                         + bin\TpacGrabSdk.dll (grab\sdk\, the real-device part) only when the TPAC OEMPA SDK runtime is in ext\tpac\
+rem                                           (or in the folder named by UNDT_TPAC_SDK); without it everything else still builds with zero warnings
 rem   build.bat engine                   -> bin\undt.dll only
+rem   build.bat grab                     -> bin\TpacGrab.exe (+ bin\TpacGrabSdk.dll) only
 rem   build.bat test NAME DIR [DIR...]   -> app\tests\NAME.cs + app\src\DIR\*.cs into bin\NAME.exe, then run it (set NORUN=1 to only compile)
 rem   build.bat py [pytest args]         -> Python tests in python\ with .venv (UNDT_CMAKE = the cmake found here, for the hook-DLL test)
 setlocal
@@ -33,6 +37,7 @@ set "FW=%WINDIR%\Microsoft.NET\Framework64\v4.0.30319"
 if not exist bin mkdir bin
 
 if /i "%1"=="py" goto py
+if /i "%1"=="grab" goto grabonly
 if /i "%1"=="test" (
   if not exist bin\undt.dll call :engine
 ) else (
@@ -49,6 +54,33 @@ set OPTS=/nologo /langversion:7.3 /codepage:65001 /platform:anycpu /optimize+ %R
 if /i "%1"=="test" goto test
 "%CSC%" %OPTS% /target:winexe /win32icon:app\src\UI\art\app.ico /out:bin\UndtSim.exe /recurse:app\src\*.cs || exit /b 1
 echo built bin\UndtSim.exe
+call :grab || exit /b 1
+exit /b 0
+
+:grabonly
+if not exist "%CSC%" (
+  echo build: Roslyn csc.exe not found - install the ".NET desktop development" workload
+  exit /b 1
+)
+call :grab
+exit /b %errorlevel%
+
+rem x64 + /unsafe: undt.dll and the SDK wrappers (csDriverOEMPA*.dll, AMD64 mixed-mode) are 64-bit; the A-scan callback buffers are void*.
+:grab
+set GOPTS=/nologo /langversion:7.3 /codepage:65001 /platform:x64 /unsafe /optimize+
+"%CSC%" %GOPTS% /r:"%FW%\System.Web.Extensions.dll" /target:exe /out:bin\TpacGrab.exe /recurse:grab\src\*.cs || exit /b 1
+echo built bin\TpacGrab.exe
+set "TPAC=%UNDT_TPAC_SDK%"
+if not defined TPAC set "TPAC=ext\tpac"
+if not exist "%TPAC%\csDriverOEMPA.dll" goto nosdk
+set TREFS=
+for %%d in (csDriverOEMPA csDriverOEMPA1 csDriverOEMPA2 csDriverOEMPAmini csDriverOEMPAmax csDriverOEMPAmicro csDriverOEMMC) do call set TREFS=%%TREFS%% /r:"%TPAC%\%%d.dll"
+rem TRACE: keep Trace.WriteLine (SDK session diagnostics go to stderr); without it csc drops those calls.
+"%CSC%" %GOPTS% /define:TRACE /r:bin\TpacGrab.exe /r:"%FW%\System.Windows.Forms.dll" %TREFS% /target:library /out:bin\TpacGrabSdk.dll /recurse:grab\sdk\*.cs || exit /b 1
+echo built bin\TpacGrabSdk.dll
+exit /b 0
+:nosdk
+echo skipped bin\TpacGrabSdk.dll: no TPAC SDK runtime in "%TPAC%" - TpacGrab.exe runs with --mock only
 exit /b 0
 
 :test
