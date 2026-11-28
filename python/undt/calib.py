@@ -8,7 +8,6 @@
 from dataclasses import fields
 
 import numpy as np
-from scipy.interpolate import CubicSpline
 
 from .forward import simulate_fmc
 from .materials import Material
@@ -60,6 +59,7 @@ def _db(amp, gain):
 
 def _fit(idx, R, M, alphas):
     """实测 R = 模型 M[idx](α) + C，最小二乘。σ_α 用拟合点处的线性化估计。"""
+    from scipy.interpolate import CubicSpline      # 用到才导入（0.2 s）
     sp = CubicSpline(alphas, M[idx], axis=1)
     fine = np.linspace(alphas[0], alphas[-1], 4001)
     res = R[:, None] - sp(fine)

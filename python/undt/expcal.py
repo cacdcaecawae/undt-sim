@@ -13,9 +13,7 @@ from dataclasses import dataclass, field, fields, replace
 
 import numpy as np
 import scipy.fft as sfft
-from scipy.interpolate import CubicSpline
 from scipy.optimize import minimize_scalar
-from scipy.signal import welch
 from scipy.special import stdtrit
 
 from . import imaging as im
@@ -131,6 +129,7 @@ def fit_electronic_noise(air, t_quiet=None, exclude_diagonal=True, ref_gain_db=0
     2) 安静窗内逐道去均值（ADC 零漂）、求 rms；exclude_diagonal 时不用 tx = rx 的道（发射恢复拖尾；单道数据不排除）；
        rms 偏离中位数超过 mad_k·1.4826·MAD 的算坏道 / 强串扰道。
     3) 有效通道功率平均 → 参考增益；Welch 功率谱；给了 probe 时按 |S(f)|² 加权折成带内等效白噪声 rms。"""
+    from scipy.signal import welch                 # 用到才导入：scipy.signal 连带 scipy.stats，导入要 0.3 s
     rf = np.asarray(air.rf, float)
     n_tx, n_rx, n_t = rf.shape
     fs, warns = air.fs, []
@@ -666,6 +665,7 @@ def fit_attenuation_flaws(shots, probe, wedge, part0, mode="T", fix_n=2.0, alpha
     fit = _fit(np.arange(len(shots)), R, M, alphas)
     if spec is not None:
         alpha, sigma = spec.alpha_db_per_mm, spec.sigma_alpha
+        from scipy.interpolate import CubicSpline
         res = R - CubicSpline(alphas, M, axis=1)(alpha)
         C, resid = float(res.mean()), res - res.mean()
         warns += spec.warnings

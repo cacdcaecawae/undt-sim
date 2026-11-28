@@ -119,13 +119,12 @@ def test_gate_is_applied_to_both_sides_and_in_gate_clipping_is_rejected(blocks):
     # 把门拉到包住孔后的台阶面（那里削波了）：门内削波 → 硬拒收；同一份数据门收在台阶面之前就照常用
     with pytest.raises(ValueError, match="门内.*削波"):
         undtcal.fit(gated("o-A0-att", [t - 0.5e-6, t + 2 * STEP / 5920 + 1e-6]))
-    m = json.loads(blocks["man"].read_text(encoding="utf-8"))
-    # 显式门（只留参考孔回波，后面的侧壁波、台阶面都在门外）：实测和模型同一个门，自回放、盲孔照样对得上。
+    # 参考孔观测本来就带显式门（只留孔的回波，侧壁波、台阶面在门外）：实测和模型同一个门，自回放、盲孔照样对得上（见上面的闭环）。
     # 门不能切进回波本身：真谱和名义谱的脉冲形状不同，截断后反卷积不再是一个公共 S(f)（门末端切在回波中心后 0.28 µs 时自回放差 1.1 dB）
-    snap, _ = undtcal.fit(gated("o-ref", [t - 0.5e-6, t + 0.9e-6]))
-    v = undtcal.validate(snap, man)
-    fit = {r["observation_id"]: r["error_db"] for r in snap["fit_results"]}
-    assert abs(fit["o-ref"]) < 0.2 and v["passed"] and abs(v["rows"][0]["error_db"]) < 0.5
+    m = json.loads(blocks["man"].read_text(encoding="utf-8"))
+    ref = next(o for o in m["observations"] if o["observation_id"] == "o-ref")
+    fit = {r["observation_id"]: r["error_db"] for r in blocks["snap"]["fit_results"]}
+    assert ref["gate_s"][1] - ref["gate_s"][0] == pytest.approx(1.4e-6) and abs(fit["o-ref"]) < 0.2
     # 体检不合格的档案不能是 validated（盲测通过也不行）；语义校验同样拦
     bad = dict(blocks["snap"], system=dict(blocks["snap"]["system"], checks=dict(
         blocks["snap"]["system"]["checks"], window_timing=dict(passed=False, lag_samples=3.0))))

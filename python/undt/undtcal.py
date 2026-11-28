@@ -597,8 +597,8 @@ def fit(manifest, out=None, system=None, fix_n="manifest"):
         bws = [p for p in att if p["fe"]["kind"] == "backwall"]
         holes = [p for p in att if p["flaw"] is not None]
         shots = [FlawShot(p["flaw"], p["frames"], box=p["box"], gate=p["gate"]) for p in holes]
-        if 0 < len(shots) < 3:
-            warns.append(f"材料 {mid}：只有 {len(shots)} 个深度的孔，谱比法至少要 3 个，这些孔不参与衰减拟合")
+        if shots and len({round(p["path"], 4) for p in holes}) < 3:     # 同一深度的几次重耦合只算一个深度：跨深度回归要 ≥ 3 个声程
+            warns.append(f"材料 {mid}：孔只有 {len({round(p['path'], 4) for p in holes})} 种深度，谱比法至少要 3 种，这些孔不参与衰减拟合")
             shots = []
         bgs = [prep(o, part0, vel) for o in sel("background", mid)]
         rois = [tuple(r) for r in bgs[0]["fe"]["rois_m"]] if bgs else None

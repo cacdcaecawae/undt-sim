@@ -106,7 +106,8 @@ def build(d, target="A", seed=7):
         ob(f"o-A{k}-vf", f"A{k}-fbh-t", "velocity", "fit", f"A{k}-fbh", fbh(z, 3e-3))
         ob(f"o-A{k}-vs", f"A{k}-step-t", "velocity", "fit", f"A{k}-step", dict(kind="plane", depth_m=z + STEP))
         if k == 0:
-            ob("o-ref", "A0-ref", "reference", "fit", "A0-fbh", fbh(z, 3e-3))
+            # 参考孔带显式门：只留孔的回波（门不切进回波本身），后面的侧壁波、台阶面都在门外；别的孔用自动门
+            ob("o-ref", "A0-ref", "reference", "fit", "A0-fbh", fbh(z, 3e-3), gate_s=[2 * z / HANDBOOK.cl - 0.5e-6, 2 * z / HANDBOOK.cl + 0.9e-6])
             for m in (1, 2):                            # 参考孔重耦合
                 acq(f"A0-fbh-m{m}", x, t0, G_HI, "A", "A0", f"m{m}", couple=rng.normal(0, 0.3))
                 ob(f"o-ref-m{m}", "A0-ref", "reference", "fit", f"A0-fbh-m{m}", fbh(z, 3e-3), repeat="remount")
