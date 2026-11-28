@@ -1,20 +1,26 @@
-"""实验标定（undt.expcal、undt.pastudio）的闭环自检：合成“污染实测” → 写成 PaStudio 文件 → 读回 → 标定 → 和真值比。
+"""实验标定（undt.expcal、undt.pastudio、undt.undtcal）的闭环自检：合成“污染实测” → 写成 PaStudio 文件 + .undtset.json →
+fit（冻结快照）→ validate（留出盲测）→ publish（.undtcal.json）→ 和真值、Schema、语义规则比。
 
-生成数据和拟合用同一个正演模型，所以这里验证的是算法、推导和代码通路（增益换算、扣除项、统计量），不说明模型与真机相符。
+生成数据和拟合用同一个正演模型，所以这里验证的是算法、推导和代码通路（增益换算、扣除项、统计量），不说明模型与真机相符
+（v3 第 8.1 节：软件回归自检；真机留出盲测见第 8.2 节）。
 污染：未知增益（+18 / −6 / 0 / +6 dB）、幅度 ±30 % 起伏 + 相位失真的未知系统函数、ADC 零漂、坏道、强混响、int16 量化。
 """
+import hashlib
+import json
 import struct
-from dataclasses import fields, replace
+from dataclasses import asdict, fields, replace
 
 import numpy as np
 import pytest
 
-from undt.calib import (FlawShot, calibrate_environment, fit_attenuation_backwall, fit_attenuation_flaws,
+from undt import undtcal
+from undt.calib import (FlawShot, calibrate_system_spectrum, fit_attenuation_backwall, fit_attenuation_flaws,
                         fit_electronic_noise, fit_grain_noise, r_loaded, sscan_noise_power, tfm_noise_power)
 from undt.data import FMCData, load_pastudio
-from undt.expcal import _grid, _span, backwall_fmc
+from undt.expcal import (_attenuated, _complex_tfm, _flaw_paths, _grid, _span, background_status, backwall_fmc,
+                         estimate_random_noise, fit_attenuation_joint, spectrum_diagnostics)
 from undt.forward import simulate_fmc
-from undt.imaging import _fc, _hilbert_spec, exit_point, sscan, sscan_geometry, tfm, tof
+from undt.imaging import _fc, _hilbert_spec, analytic, exit_point, sscan, sscan_geometry, tfm, tof
 from undt.materials import REXOLITE, Material, speckle_grains
 from undt.physics import r_free
 from undt.probe import CalibratedProbe, WedgeArray
@@ -290,46 +296,90 @@ def test_tfm_noise_power_formula_matches_monte_carlo():
 
 T_LAB, N_T = 30e-3, 384
 REF = SDH((9e-3, 18e-3), 1e-3)
+HOLD = SDH((12e-3, 24e-3), 1e-3)                 # 留出盲孔：另一深度、另一角度，fit 时它的文件挪开了
 CRACK = Crack((10e-3, 10e-3), 3e-3, -45.0)       # 斜 45°、法向对着孔径：回波比参考孔高 8 dB，比框里的散斑高 30 dB
 ROIS = [(-9e-3, 4e-3, 4e-3, 14e-3), (-9e-3, 4e-3, 15e-3, 26e-3)]   # 探头正下方：散斑单元小（一帧两框约 160 个）
-GRAINS = (-22e-3, 20e-3), (1e-3, 29e-3)          # 盖住 ROI 外扩 10 mm（PSF 拖尾）和两个缺陷
-ETA, ALPHA = 0.05, 0.02
+GRAINS = (-22e-3, 20e-3), (1e-3, 29e-3)          # 盖住 ROI 外扩 10 mm（PSF 拖尾）和缺陷
+ETA, ALPHA, M_REP = 0.05, 0.02, 2                # 每个位置原地连采 2 帧
+HANDBOOK = replace(NOM, att_l=0.01)              # 手册名义值（公平基线的材料）：真值的一半
 
 
 def _counts(x, gain_db, k):
     return np.clip(np.round(x * 10 ** (gain_db / 20) * k), -32768, 32767).astype(np.int16)
 
 
+def make_lab(d, seed=11, grain_seeds=(101, 102, 103, 104)):
+    """真值实验室：16 阵元 5 MHz 接触式纵波、钢 α_L = 0.02 dB/mm（n = 2）、η = 0.05、未知系统函数。
+    各次采集写成 PaStudio .npy + .txt（int16，满刻度内）+ .undtset.json 清单：对空 +18 dB（qc）；平底 −6 dB（单板双底波）；
+    η 试块 0 dB 三个位置 p0–p2、各原地 2 帧（p0 有参考孔）；留出位置 p3 +6 dB 2 帧（盲孔 + 盲背景）；另有验证帧 +6 dB（新的斜裂纹，
+    不进清单）。电子噪声定在图像域约为晶粒散斑的一半（显著但没淹没）。留出文件挪开后跑 fit：fit 一个都不读。"""
+    rng, st, truth = np.random.default_rng(seed), distorted(CONTACT), replace(NOM, att_l=ALPHA)
+    gr = lambda s, fl=(): simulate_fmc(st, None, truth, None, list(fl), "L", FS, N_T,                  # noqa: E731
+                                       grains=speckle_grains(truth, *GRAINS, ETA, "L", seed=s, per_cell=2))
+    pos = [gr(grain_seeds[0], [REF]), gr(grain_seeds[1]), gr(grain_seeds[2])]
+    g4 = gr(grain_seeds[3])
+    crack = simulate_fmc(st, None, truth, None, [CRACK], "L", FS, N_T)
+    tau = np.hstack([tof(CONTACT, None, NOM, _grid(*r, 0.25e-3), "L") for r in ROIS])
+    p_g = np.mean(tfm(pos[1], FS, tau) ** 2)
+    sig = np.sqrt(0.5 * p_g / tfm_noise_power(tau, N_T, FS, 0.0, _fc(_hilbert_spec(pos[0]), FS)).mean())
+    k = 4.0 / sig                                                                # 0 dB 下噪声约 4 LSB
+    records, groups, files = [], [], {}
+
+    def acq(name, x, gain, n=1, noisy=True):
+        groups.append(dict(group_id=name, specimen_id="block", material_batch="lab-steel", mount_id=f"m-{name}", position_id=name))
+        files[name] = []
+        for i in range(n):
+            c = _counts(x + (sig * rng.standard_normal(x.shape) if noisy else 0), gain, k)
+            assert np.abs(c).max() < 32000                                       # 没削波
+            p = d / f"{name}_{i}.npy"
+            write_pastudio_npy(p, c, FS, 0.0)
+            files[name].append((p, gain))
+            records.append(dict(record_id=p.stem, group_id=name, path=p.name, sha256=hashlib.sha256(p.read_bytes()).hexdigest(),
+                                format="pastudio_npy", format_version=1, frames=[0, 0], encoding=dict(dtype="int16", effective_bits=14),
+                                axis_order="pastudio", tx_rx_map=dict(kind="ctfm_single_element", tx_first=0), fs_hz=FS,
+                                t_first_sample_s=0.0, gain_analog_db=dict(value_db=gain, source="operator_log"),
+                                gain_digital_db=dict(value_db=0.0, source="operator_log"), filter="none", tcg_on_rf=False,
+                                averaging=dict(count=1, mode="none")))
+
+    acq("air", air_shot(CONTACT, sig, 2500, rng), 18.0, noisy=False)
+    acq("bw", backwall_fmc(st, None, truth, T_LAB, "L", FS, 640, 0.0, (1, 2)), -6.0)
+    for i, x in enumerate(pos):
+        acq(f"p{i}", x, 0.0, M_REP)
+    acq("p3", simulate_fmc(st, None, truth, None, [HOLD], "L", FS, N_T) + g4, 6.0, M_REP)
+    acq("val", crack + g4, 6.0)
+    groups.pop(), records.pop()                                                   # 验证帧只给旧测试用，不进清单
+    roi = [list(r) for r in ROIS]
+    hole = lambda fl: dict(kind="sdh", center_m=list(fl.center), radius_m=fl.radius)   # noqa: E731
+    obs = [dict(observation_id="o-air", feature_id="air", role="air", split="qc", group_id="air", feature=dict(kind="air")),
+           dict(observation_id="o-bw", feature_id="plate-bw", role="attenuation", split="fit", group_id="bw",
+                feature=dict(kind="backwall", thickness_m=T_LAB, orders=[1, 2])),
+           dict(observation_id="o-ref", feature_id="sdh-ref", role="reference", split="fit", group_id="p0", feature=hole(REF))]
+    obs += [dict(observation_id=f"o-bg{i}", feature_id=f"roi-p{i}", role="background", split="fit", group_id=f"p{i}",
+                 feature=dict(kind="roi", rois_m=roi)) for i in range(3)]
+    obs += [dict(observation_id="o-hold-hole", feature_id="sdh-hold", role="hole", split="holdout", group_id="p3", feature=hole(HOLD)),
+            dict(observation_id="o-hold-bg", feature_id="roi-p3", role="background", split="holdout", group_id="p3",
+                 feature=dict(kind="roi", rois_m=roi[1:]))]
+    setup = dict(profile_id="lab-L", probe_id="16el-5MHz-contact", material_batch="lab-steel", probe=asdict(CONTACT), wedge=None,
+                 material=asdict(HANDBOOK), mode="L", ref_gain_db=0.0, thickness_m=T_LAB, reading=dict(box_m=4e-3, step_m=0.2e-3),
+                 grain=dict(seeds=[0, 1, 2, 3], step_m=0.25e-3, per_cell=2, eta0_per_m=1.0))
+    man = d / "lab.undtset.json"
+    man.write_text(json.dumps(dict(schema_version="undtset/1", dataset_id="lab", setup=setup,
+                                   acceptance=dict(hole_amplitude_db=1.0, background_power_db=1.5), records=records,
+                                   acquisition_groups=groups, observations=obs), ensure_ascii=False, indent=1), encoding="utf-8")
+    for p, _ in files["p3"]:
+        p.rename(p.with_suffix(".hide"))
+    snap, env = undtcal.fit(man)                                                  # 留出文件不在：读了就会报错
+    for p, _ in files["p3"]:
+        p.with_suffix(".hide").rename(p)
+    one = lambda name, i=0: load_pastudio(str(files[name][i][0]), gain_db=files[name][i][1])   # noqa: E731
+    return dict(air=one("air"), backwall=one("bw"), ref=one("p0"), bg1=one("p1"), bg2=one("p2"), val=one("val"),
+                frames={f"p{i}": [one(f"p{i}", j) for j in range(M_REP)] for i in range(3)}, sig=sig * k, k=k, crack=crack * k,
+                env=env, truth=truth, st=st, manifest=man, snapshot=snap)
+
+
 @pytest.fixture(scope="module")
 def lab(tmp_path_factory):
-    """真值实验室：16 阵元 5 MHz 接触式纵波、钢 α_L = 0.02 dB/mm（n = 2）、η = 0.05、未知系统函数。
-    各次采集写成 PaStudio .npy + .txt（int16，满刻度内）再读回：对空 +18 dB；平底 −6 dB；η 试块 0 dB 三个位置（一个有参考孔）；
-    验证位置 +6 dB（新的斜裂纹）。电子噪声定在图像域约为晶粒散斑的一半（显著但没淹没）。"""
-    d = tmp_path_factory.mktemp("pastudio")
-    rng, st, truth = np.random.default_rng(11), distorted(CONTACT), replace(NOM, att_l=ALPHA)
-    gr = lambda s: speckle_grains(truth, *GRAINS, ETA, "L", seed=s, per_cell=2)
-    frames = [simulate_fmc(st, None, truth, None, [REF], "L", FS, N_T, grains=gr(101))] + \
-             [simulate_fmc(st, None, truth, None, [], "L", FS, N_T, grains=gr(s)) for s in (102, 103)]
-    crack = simulate_fmc(st, None, truth, None, [CRACK], "L", FS, N_T)
-    val = crack + simulate_fmc(st, None, truth, None, [], "L", FS, N_T, grains=gr(104))
-    tau = np.hstack([tof(CONTACT, None, NOM, _grid(*r, 0.25e-3), "L") for r in ROIS])
-    p_g = np.mean(tfm(frames[1], FS, tau) ** 2)
-    sig = np.sqrt(0.5 * p_g / tfm_noise_power(tau, N_T, FS, 0.0, _fc(_hilbert_spec(frames[0]), FS)).mean())
-    k = 4.0 / sig                                                                # 0 dB 下噪声约 4 LSB
-    shots = dict(air=(air_shot(CONTACT, sig, 2500, rng), 18.0),
-                 backwall=(backwall_fmc(st, None, truth, T_LAB, "L", FS, 640, 0.0, (1, 2)), -6.0),
-                 ref=(frames[0], 0.0), bg1=(frames[1], 0.0), bg2=(frames[2], 0.0), val=(val, 6.0))
-    out = {}
-    for name, (x, g) in shots.items():
-        c = _counts(x + (0 if name == "air" else sig * rng.standard_normal(x.shape)), g, k)
-        assert np.abs(c).max() < 32000                                           # 没削波
-        write_pastudio_npy(d / f"{name}.npy", c, FS, 0.0)
-        out[name] = load_pastudio(str(d / f"{name}.npy"), gain_db=g)
-    env = calibrate_environment(CONTACT, None, NOM, "L", air=out["air"], backwall=dict(fmc=out["backwall"], T=T_LAB),
-                                ref=(out["ref"], REF), grain=dict(fmc=out["ref"], ref_flaw=REF, noise_roi=ROIS, T=T_LAB,
-                                                                   background=[out["bg1"], out["bg2"]], seeds=(0, 1, 2, 3),
-                                                                   step=0.25e-3))
-    return dict(out, sig=sig * k, k=k, crack=crack * k, env=env, truth=truth, st=st)
+    return make_lab(tmp_path_factory.mktemp("pastudio"))
 
 
 def test_grain_eta_with_electronic_noise_subtracted_and_noise_dominated(lab):
@@ -362,8 +412,8 @@ def test_end_to_end_calibration_predicts_a_new_flaw(lab):
     meas = val.rf * 10 ** (-val.meta["gain_db"] / 20)
     assert abs(20 * np.log10(tfm(meas, FS, tb, t0=t0).max() / tfm(model, FS, tb, t0=t0).max())) < 0.5
     # 背景噪底：标定出的 η、noise_rms 预测的 ROI 均方（散斑期望 + 电子噪声 + 裂纹旁瓣）vs 这一帧实测。
-    # 单帧散斑本身起伏 ±0.5 dB（1σ）：换 10 组真值种子实测 η 误差 −2.4 % ± 5.0 %（最大 12 %）、背景差最大 1.03 dB、
-    # 波形相关 ≥ 0.9966、幅值差 ≤ 0.17 dB、α ≤ 2.8 %、噪声 ≤ 0.4 %；这里种子 0 的背景差 −0.13 dB
+    # 单帧散斑本身起伏 ±0.4 dB（1σ）：v3 流程（fit、重复帧噪底）换 10 组真值种子实测 η 误差 −2.3 % ± 5.2 %（最大 12 %）、
+    # 区间覆盖 10/10、背景差最大 0.89 dB、波形相关 ≥ 0.997、幅值差 ≤ 0.17 dB、α ≤ 2.8 %、噪声 ≤ 1.7 %；这里种子 0 的背景差 −0.32 dB
     taus = [tof(probe, None, part, _grid(*r, 0.25e-3), "L") for r in ROIS]
     n = np.array([t.shape[1] for t in taus])
     fc = _fc(_hilbert_spec(meas - meas.mean(-1, keepdims=True)), FS)
@@ -371,3 +421,232 @@ def test_end_to_end_calibration_predicts_a_new_flaw(lab):
             + np.array([tfm_noise_power(t, N_T, FS, t0, fc, noise_rms).mean() + np.mean(tfm(model, FS, t, t0=t0) ** 2) for t in taus]))
     got = np.array([np.mean(tfm(meas - meas.mean(-1, keepdims=True), FS, t, t0=t0) ** 2) for t in taus])
     assert abs(10 * np.log10((n * got).sum() / (n * pred).sum())) < 1.5
+
+
+# ---------------------------------------------------------------- v3：原地重复帧噪底（第 4 节）
+
+def _cn(rng, *shape):
+    """单位功率复高斯。"""
+    return (rng.standard_normal(shape) + 1j * rng.standard_normal(shape)) / np.sqrt(2)
+
+
+def test_repeated_frame_identity_lag_independence_jitter_and_diff_rf():
+    rng = np.random.default_rng(0)
+    M, P = 8, 400
+    s, noise = np.sqrt(2.0) * _cn(rng, P), _cn(rng, M, P)
+    est = estimate_random_noise(s + noise, regions=[slice(0, 150), slice(150, None)])
+    # 式 (6)：逐帧功率减整份噪底 = 复数平均图功率减 1/M 份噪底，机器精度相等
+    assert np.allclose(est.p_frames - est.p_rand_img_single, est.p_mean_image - est.p_rand_img_single / M, rtol=1e-12, atol=0)
+    assert np.array_equal(est.p_stable, est.p_frames - est.p_rand_img_single)
+    assert np.allclose(est.p_rand_img_single, 1, rtol=0.15) and est.independent and not est.warnings
+    two = (s + noise)[:2]                                                         # M = 2 退化为 ½⟨|Z1 − Z2|²⟩
+    assert np.isclose(estimate_random_noise(two).p_rand_img_single[0], 0.5 * np.mean(np.abs(two[0] - two[1]) ** 2), rtol=1e-12)
+    # 硬件滑动平均（相邻两帧共享一半噪声）：Δm = 1 的差分功率只有 Δm = 2、4 的一半 → 检出，不许直接套 1/M
+    w = _cn(rng, M + 1, P)
+    ma = estimate_random_noise(s + (w[1:] + w[:-1]) / np.sqrt(2))
+    assert not ma.independent and ma.lag_power[2][0] > 1.6 * ma.lag_power[1][0] and ma.lag_power[4][0] > 1.6 * ma.lag_power[1][0]
+    # 强参考回波逐帧转相位（触发抖动 / 探头微滑）：参考像素的差分功率远高于噪底
+    echo = np.r_[np.full(10, 100.0), np.zeros(P - 10)]
+    jit = estimate_random_noise(s + echo * np.exp(1j * rng.normal(0, 0.05, (M, 1))) + noise, regions=[slice(10, None)],
+                                ref=slice(0, 10))
+    assert jit.ref_excess > 2 and est.ref_excess is None and any("抖动" in x for x in jit.warnings)
+    # 原始差分 RF：送进另一个线性算子 h，mean_m ⟨|h(diff_rf[m])|²⟩ 就是 h 的单帧噪底（与直接按式 (5) 算逐位等价）；
+    # 式 (7) 由白噪声过同一算子还原输入噪声 rms
+    H1, H2 = _cn(rng, 60, 128), _cn(rng, 40, 128)
+    base = rng.standard_normal((2, 2, 32))
+    frames = [base + 0.3 * rng.standard_normal((2, 2, 32)) for _ in range(6)]
+    e1 = estimate_random_noise(frames, lambda rf: H1 @ rf.ravel(), keep_diff=True)
+    e2 = estimate_random_noise(frames, lambda rf: H2 @ rf.ravel())
+    assert np.isclose(np.mean([np.mean(np.abs(H2 @ x.ravel()) ** 2) for x in e1.diff_rf]), e2.p_rand_img_single[0], rtol=1e-12)
+    assert abs(e1.noise_rms_rf_equiv / 0.3 - 1) < 0.15
+
+
+def test_background_status_false_alarm_rate_and_upper_bound_coverage():
+    # 只测统计量（不跑正演）：L = 5 个互不重叠位置 × M = 4 帧 × 100 个独立像素，噪声功率 1，200 次实验。
+    # 真值为零时 identified 的比例就是误报率（≈ α = 5 %，不要求每次都不报）；弱真值（约 2 个标准误）时单侧上界的实际覆盖率 ≈ 95 %。
+    # 200 次实验的比例标准误约 1.5 %，门限离期望值 3 倍以上
+    rng = np.random.default_rng(3)
+    noise = _cn(rng, 200, 5, 4, 100)
+    zero = background_status(estimate_random_noise(noise).p_stable[..., 0])
+    assert np.mean(zero["status"] == "identified") < 0.1
+    weak = background_status(estimate_random_noise(np.sqrt(0.03) * _cn(rng, 200, 5, 1, 100) + noise).p_stable[..., 0])
+    assert np.mean(weak["upper"] >= 0.03) > 0.9 and 0.2 < np.mean(weak["status"] == "identified") < 0.8
+
+
+def test_grain_clutter_from_probe_fixed_artifact_reports_neither_eta_nor_upper(lab):
+    # 跟着探头走的固定伪像（这里是每个位置、每一帧都一样的一段冻结噪声 RF，图像功率约为散斑的一半）：原地差分扣不掉，
+    # 但各位置平均图互相相关（晶粒平移后不相关）→ clutter_contaminated，不报晶粒强度也不报上界
+    part, probe, noise_rms, eta, rep = lab["env"]
+    art = 1.2 * lab["sig"] * np.random.default_rng(77).standard_normal(lab["ref"].rf.shape)
+    pos = {k: [replace(d, rf=d.rf + art) for d in v] for k, v in lab["frames"].items()}
+    g = fit_grain_noise(pos["p0"], probe, None, part, T_LAB, REF, ROIS, mode="L", seeds=(0, 1, 2, 3), step=0.25e-3,
+                        model=rep.grain.model, background=[pos["p1"], pos["p2"]])
+    assert g.status == "clutter_contaminated" and g.eta is None and g.eta_upper is None and g.eta_ci is None
+    assert g.coherent["power"] > 3 * g.coherent["sd"] and rep.grain.coherent["power"] < 3 * rep.grain.coherent["sd"]
+    assert g.q_mean is not None and all(p["noise_source"] == "repeat_frames" for p in g.positions)   # 未截断净功率留着诊断
+
+
+# ---------------------------------------------------------------- v3：S(f) 回放与分通道残差（第 6 节）
+
+def test_spectrum_calibration_replays_positive_delay_amplitude_and_nongaussian_shape():
+    probe, hole = replace(CONTACT, n_el=8, pitch=1.2e-3), SDH((0.0, 12e-3), 1e-3)
+    f = np.linspace(0, FS / 2, 4001)
+    mk = lambda s: CalibratedProbe(**{k.name: getattr(probe, k.name) for k in fields(WedgeArray)}, f_cal=f, s_cal=s)  # noqa: E731
+    shape = probe.spectrum(f) * (1 + 0.5 * (f - probe.f0) / probe.f0) * np.exp(0.7j * np.sin(2 * np.pi * f * 0.25e-6))   # 斜坡 × 非线性相位
+    K, lag = 3.7, 10                                                         # 幅值倍率、正延时 10 个采样（+0.4 µs）
+    t0, n_t = 2 * 12e-3 / NOM.cl - 3e-6, 256
+    sim = lambda p: simulate_fmc(p, None, NOM, None, [hole], "L", FS, n_t, t0=t0)                                   # noqa: E731
+    meas = sim(mk(K * shape * np.exp(2j * np.pi * f * lag / FS)))           # e^{-iωt}：延时 τ ↔ 相量乘 e^{+iωτ}
+    cal = calibrate_system_spectrum(FMCData(meas, FS, t0), probe, None, NOM, None, [hole], "L", eps=1e-6)
+    rep, ref, unit = sim(cal), sim(mk(K * shape)), sim(mk(shape))
+    peak = np.abs(meas).max()
+    assert np.abs(rep - meas).max() < 1e-3 * peak                           # 标定 → 正演回放逐样点吻合（实测 2.9e-4）
+    assert np.abs(rep[..., lag:] - ref[..., :-lag]).max() < 1e-3 * peak     # 正好是同一复谱不带延时的波形晚 +Δτ（不是提前）
+    assert np.abs(analytic(rep[3, 3])).argmax() - np.abs(analytic(ref[3, 3])).argmax() == lag
+    assert abs(np.abs(rep).max() / np.abs(unit).max() / K - 1) < 1e-3     # 幅值倍率
+    clean = spectrum_diagnostics(FMCData(meas, FS, t0), cal, None, NOM, None, [hole], "L")
+    assert not clean["warnings"] and np.abs(clean["pair_db"]).max() < 0.01
+    # 噪底、盲测用的复数成像（取包络前、固定 fc）就是 imaging.tfm 那个算子：取模后逐位相同
+    tau = tof(probe, None, NOM, _grid(-2e-3, 2e-3, 10e-3, 14e-3, 0.5e-3), "L")
+    assert np.allclose(np.abs(_complex_tfm(rep, FS, t0, tau, _fc(_hilbert_spec(rep), FS))), tfm(rep, FS, tau, t0=t0), rtol=1e-12)
+    # 阵元灵敏度 ±1.5 dB 线性倾斜：公共 S(f) 只能平均掉，按 Tx、Rx 的分项残差报 3 dB 系统趋势
+    a = 10 ** (np.linspace(-1.5, 1.5, 8) / 20)
+    tilt = FMCData(meas * a[:, None, None] * a[None, :, None], FS, t0)
+    d = spectrum_diagnostics(tilt, calibrate_system_spectrum(tilt, probe, None, NOM, None, [hole], "L", eps=1e-6), None, NOM, None,
+                             [hole], "L")
+    assert abs(d["trends"]["tx"]["span_db"] - 3) < 0.1 and abs(d["trends"]["rx"]["span_db"] - 3) < 0.1
+    assert any("发射阵元" in x for x in d["warnings"]) and any("接收阵元" in x for x in d["warnings"])
+
+
+# ---------------------------------------------------------------- v3：衰减三种口径、门宽敏感性、n 可辨识性、联合反演（第 5 节）
+
+PROBE8 = replace(CONTACT, n_el=8, pitch=1.2e-3)
+DEPTHS, GAINS = (8e-3, 16e-3, 24e-3), (-6.0, 0.0, 6.0)
+
+
+def test_backwall_apparent_only_vs_stepped_first_echo_and_known_interface():
+    rng, st, truth = np.random.default_rng(4), distorted(PROBE8), replace(NOM, att_l=0.03)
+
+    def shot(T, orders, g, interface=None):
+        rf = backwall_fmc(st, None, truth, T, "L", FS, 512, 0.0, orders, interface=interface)
+        return FMCData((rf + rng.standard_normal(rf.shape) * np.abs(rf).max() * 1e-3) * 1e3 * 10 ** (g / 20), FS, 0.0,
+                       meta=dict(gain_db=g))
+
+    plate = fit_attenuation_backwall(shot(20e-3, (1, 2), 0.0), PROBE8, None, NOM, 20e-3)
+    assert plate.status == "apparent_only" and plate.method == "single_plate_multi_echo"
+    steps = fit_attenuation_backwall([shot(12e-3, (1,), -6.0), shot(24e-3, (1,), 6.0)], PROBE8, None, NOM, [12e-3, 24e-3])
+    assert steps.status == "identified" and steps.method == "stepped_first_echo" and abs(steps.alpha_db_per_mm / 0.03 - 1) < 0.05
+    # 接触界面实际往返反射 0.8（耦合层；理论自由面是 1）：按理论值算的单板表观衰减偏一倍多，给了独立表征的界面就回到真值
+    face = (np.array([0.0, FS / 2]), np.array([0.8, 0.8]))
+    d = shot(20e-3, (1, 2), 0.0, interface=face)
+    known = fit_attenuation_backwall(d, PROBE8, None, NOM, 20e-3, interface=face)
+    naive = fit_attenuation_backwall(d, PROBE8, None, NOM, 20e-3)
+    assert known.status == "identified" and known.method == "known_interface" and abs(known.alpha_db_per_mm / 0.03 - 1) < 0.05
+    assert naive.status == "apparent_only" and naive.alpha_db_per_mm > 0.06     # ln 0.8 / 40 mm = +0.048 dB/mm（实测 0.067）
+
+
+def _sdh_shots(truth, rng, extra=None, M=1, rel=1 / 300):
+    """接触式纵波 3 个深度的 Φ2 横通孔（未知系统函数、各自增益 −6 / 0 / +6 dB），绝对噪声 = 最强回波 × rel；
+    extra = (序号, 缺陷)：在那一次采集里加一个模型外的反射体；M > 1 时每个孔原地连采 M 帧。"""
+    st, clean = distorted(PROBE8), []
+    for k, z in enumerate(DEPTHS):
+        hole = SDH((0.0, z), 1e-3)
+        t0, n_t = _span(tof(PROBE8, None, NOM, np.array([hole.center]), "L"), FS, 6e-6)
+        fl = [hole] + ([extra[1]] if extra is not None and extra[0] == k else [])
+        clean.append((hole, simulate_fmc(st, None, truth, None, fl, "L", FS, n_t, t0=t0), t0))
+    sig = rel * max(np.abs(rf).max() for _, rf, _ in clean)
+    out = []
+    for (hole, rf, t0), g in zip(clean, GAINS):
+        fr = [FMCData((rf + sig * rng.standard_normal(rf.shape)) * 10 ** (g / 20), FS, t0, meta=dict(gain_db=g)) for _ in range(M)]
+        out.append(FlawShot(hole, fr if M > 1 else fr[0]))
+    return out
+
+
+def test_flaw_spectral_attenuation_gate_sensitivity_and_unidentified_n():
+    truth = replace(NOM, att_l=0.03)
+    ok = fit_attenuation_flaws(_sdh_shots(truth, np.random.default_rng(6)), PROBE8, None, NOM, "L", fix_n=None)
+    assert ok.method == "spectral_ratio" and ok.status == "identified" and not ok.gate["sensitive"]
+    assert ok.n_status == "identified" and abs(ok.att_n - 2) < 0.3 and abs(ok.alpha_db_per_mm / 0.03 - 1) < 0.05
+    # 最深孔下方 3.9 mm 一个模型外的小孔：落在宽门里、窄门外，α 随门宽大变（实测窄门 0.0296、宽门 −0.0098）→ 不报 identified
+    bad = fit_attenuation_flaws(_sdh_shots(truth, np.random.default_rng(6), extra=(2, SDH((0.0, 27.9e-3), 0.5e-3))), PROBE8, None,
+                                NOM, "L")
+    assert bad.gate["sensitive"] and bad.status == "not_identified"
+    # 低衰减：频带内损耗变化比噪声还小，n 辨识不了 → estimate = None、按先验 2.0、source = fixed_prior；
+    # 重复 2 帧时平均帧里的噪声功率由帧间差分扣掉，α 不再被噪声压低（单帧 −0.0017、2 帧 0.0014，真值 0.001）
+    low = fit_attenuation_flaws(_sdh_shots(replace(NOM, att_l=0.001), np.random.default_rng(6), M=2, rel=1 / 50), PROBE8, None, NOM,
+                                "L", fix_n=None)
+    assert (low.n_status, low.n_estimate, low.n_used, low.n_source) == ("not_identified", None, 2.0, "fixed_prior")
+    assert abs(low.alpha_db_per_mm - 0.001) < 3 * low.sigma_alpha
+    # 幅值法改衰减不重跑正演：单路径、每阵元一个子线源时与重跑 simulate_fmc 一致（实测 4e-16；n = 1.3 带 KK 色散 3e-14）
+    hole = SDH((0.0, 16e-3), 1e-3)
+    t0, n_t = _span(tof(PROBE8, None, NOM, np.array([hole.center]), "L"), FS, 4e-6)
+    r = _flaw_paths(PROBE8, None, NOM, "L", np.asarray(hole.center))[1]
+    for a, n in ((0.03, 2.0), (0.05, 1.3)):
+        full = simulate_fmc(PROBE8, None, replace(NOM, att_l=a, att_n=n), None, [hole], "L", FS, n_t, t0=t0)
+        fast = _attenuated(simulate_fmc(PROBE8, None, NOM, None, [hole], "L", FS, n_t, t0=t0), FS, NOM, "L", a, n, r[:, None] + r[None, :])
+        assert np.abs(fast - full).max() < 1e-10 * np.abs(full).max()
+
+
+def test_joint_inversion_weights_from_repeated_frames_and_flat_n_profile():
+    # 式 (9)：权重、正则来自各孔 RF 门内的帧间差分；权重对了 J_min / 自由度 ≈ 1（实测 0.99）
+    shots = _sdh_shots(replace(NOM, att_l=0.03), np.random.default_rng(8), M=3)
+    j = fit_attenuation_joint(shots, PROBE8, None, NOM, "L")
+    assert j.method == "joint" and j.status == "identified" and j.n_status == "identified" and not j.gate["sensitive"]
+    assert abs(j.alpha_db_per_mm / 0.03 - 1) < 0.05 and abs(j.att_n - 2) < 0.2 and 0.8 < j.surface["J_min"] / j.surface["dof"] < 1.2
+    assert j.surface["J"].shape == (len(j.surface["ns"]), len(j.surface["alphas_db"]))
+    # 最优 H_f 就是第 6 节的系统响应：用它回放中间那个孔，与实测（帧平均）差 < 0.3 dB（实测 0.04 dB）
+    mid = shots[1]
+    t0, n_t = mid.fmc[0].t0, mid.fmc[0].rf.shape[-1]
+    tb = tof(PROBE8, None, NOM, _grid(-1e-3, 1e-3, 15e-3, 17e-3, 0.1e-3), "L")
+    pred = simulate_fmc(j.probe, None, j.part, None, [mid.flaw], "L", FS, n_t, t0=t0)
+    meas = np.mean([d.rf for d in mid.fmc], 0)
+    assert abs(20 * np.log10(tfm(pred, FS, tb, t0=t0).max() / tfm(meas, FS, tb, t0=t0).max())) < 0.3
+    # 低衰减：n 的剖面在 [0.5, 4] 内高不出 95 % 门限 → n not_identified、按先验 2.0，α 仍在误差内
+    low = fit_attenuation_joint(_sdh_shots(replace(NOM, att_l=0.0005), np.random.default_rng(8), M=3, rel=1 / 50), PROBE8, None, NOM,
+                                "L")
+    assert (low.n_status, low.n_estimate, low.n_used) == ("not_identified", None, 2.0)
+    assert abs(low.alpha_db_per_mm - 0.0005) < 3 * low.sigma_alpha
+
+
+# ---------------------------------------------------------------- v3：契约与 fit → 冻结 → validate → publish（第 8–10 节）
+
+def test_fit_validate_publish_roundtrip_schema_tamper_and_golden(lab, tmp_path):
+    snap = lab["snapshot"]                                                       # make_lab 里 fit 时留出文件挪开了：fit 不读盲测数据
+    att, grain = snap["calibrated"]["attenuation"][0], snap["calibrated"]["grain"]
+    assert (att["status"], att["method"], grain["status"]) == ("apparent_only", "single_plate_multi_echo", "identified")
+    assert snap["fit_observations"] and not set(snap["fit_observations"]) & {"o-hold-hole", "o-hold-bg"}
+    sp, vp, cp = tmp_path / "snap.json", tmp_path / "val.json", tmp_path / "lab.undtcal.json"
+    sp.write_text(json.dumps(snap, ensure_ascii=False, indent=1), encoding="utf-8")   # 缩进、键序都不影响哈希
+    assert undtcal.main(["validate", str(sp), str(lab["manifest"]), "-o", str(vp)]) == 0
+    v = json.loads(vp.read_text(encoding="utf-8"))
+    rows = {r["quantity"]: r for r in v["rows"]}
+    assert v["passed"] and set(rows) == {"hole_amplitude", "background_power", "snr"}
+    # 10 组种子实测：盲孔 |误差| ≤ 0.38 dB、盲背景 ≤ 1.08 dB（门限 1.0 / 1.5 dB）；基线误差照样报出来同台比
+    assert abs(rows["hole_amplitude"]["error_db"]) < 1.0 and abs(rows["background_power"]["error_db"]) < 1.5
+    assert all(np.isfinite(r["baseline_error_db"]) for r in v["rows"])
+    assert undtcal.main(["publish", str(sp), str(vp), "-o", str(cp)]) == 0
+    doc = json.loads(cp.read_text(encoding="utf-8"))
+    assert not undtcal.schema_errors(doc, undtcal.load_schema("undtcal")) and not undtcal.check_undtcal(doc)
+    mb = doc["material_background"]
+    assert doc["identity"]["status"] == doc["scope_evidence"]["status"] == "validated"
+    assert mb["modes"]["L"]["alpha_ref_np_per_m"]["status"] == "apparent_only" and not mb["modes"]["L"]["reusable"]
+    assert mb["modes"]["L"]["n"] == dict(estimate=None, value_used=2.0, source="fixed_prior", status="fixed_prior", sigma=None)
+    assert mb["eta_eff_per_m"]["status"] == "identified" and abs(mb["eta_eff_per_m"]["estimate"] / ETA - 1) < 0.15
+    assert mb["p_rand_img_single"]["value"] > 0 and abs(mb["noise_rms_rf_equiv"]["value"] / lab["sig"] - 1) < 0.03
+    assert len(doc["chain_response"]["f_hz"]) == len(doc["chain_response"]["re"]) == len(doc["chain_response"]["im"])
+    # 冻结后改一个数：哈希对不上，盲测、发布都拒绝；不给盲测报告也能存档，但只是 research_only
+    bad = dict(snap, baseline=dict(snap["baseline"], gain=1.0))
+    for call in (lambda: undtcal.validate(bad, lab["manifest"]), lambda: undtcal.publish(bad, v)):
+        with pytest.raises(ValueError, match="SHA-256"):
+            call()
+    assert undtcal.publish(snap)["identity"]["status"] == "research_only"
+    # 黄金样例（Python / C# / C++ 共用）过 Schema 和语义校验；改坏的被抓出来
+    gold = undtcal.CONTRACTS / "golden"
+    for name, check in (("undtset", undtcal.check_undtset), ("undtcal", undtcal.check_undtcal)):
+        g = json.loads((gold / f"minimal.{name}.json").read_text(encoding="utf-8"))
+        assert not undtcal.schema_errors(g, undtcal.load_schema(name)) and not check(g)
+    g["chain_response"]["f_hz"][2] = 1.0                                         # 频点不单调
+    g["material_background"]["modes"]["L"]["reusable"] = True                    # apparent_only 的衰减想入材料库
+    g["material_background"]["eta_eff_per_m"]["status"] = "clutter_contaminated"  # 固定伪像却还报着晶粒强度
+    assert len(undtcal.check_undtcal(g)) == 3 and undtcal.schema_errors(dict(g, identity=dict(g["identity"], status="ok")),
+                                                                        undtcal.load_schema("undtcal"))

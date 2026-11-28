@@ -9,6 +9,9 @@
 探头、楔块、材料：.mat 带 sim_params 时 load_pastudio 自动读（d.probe、d.wedge、d.part）；.npy/.txt 头不全，按下面的常量填。
 下面的常量是 tests/test_exp_calib.py 合成实验室的配置（16 阵元 5 MHz 接触式纵波、30 mm 钢板），换成你的探头和试块。
 运行：.venv\\Scripts\\python.exe examples\\calibrate_experiment.py 数据目录
+这是快速试算。正式标定（v3：原地重复帧噪底、解盲前冻结、留出盲测、自包含档案）把采集写进 .undtset.json 清单，走三步 CLI：
+  python -m undt.expcal fit 清单.undtset.json -o 快照.json；validate 快照.json 清单.undtset.json -o 盲测.json；
+  publish 快照.json 盲测.json -o 档案.undtcal.json（清单格式见 contracts/calibration/undtset.schema.json 和 golden/ 样例）。
 """
 import sys
 from pathlib import Path
@@ -50,15 +53,17 @@ def main(folder):
               f"谱平坦度 {n.flatness:.2f}、安静窗 {n.t_quiet[0] * 1e6:.1f}–{n.t_quiet[1] * 1e6:.1f} us、有效 {n.good.sum()} 道")
     for a in rep.attenuation:
         print(f"② {a.mode} 波衰减 {a.alpha_db_per_mm:.4f} ± {a.sigma_alpha:.4f} dB/mm @ {a.f_ref / 1e6:g} MHz，n = {a.att_n:.2f}"
-              + (f" ± {a.sigma_n:.2f}" if a.sigma_n else "（固定）") + f"，R² = {a.r2:.3f}")
+              + (f" ± {a.sigma_n:.2f}" if a.sigma_n else f"（{a.n_status}）") + f"，R² = {a.r2:.3f}，{a.method}：{a.status}")
     if rep.probe is not None:
         f = np.linspace(0.5, 1.5, 5) * probe.f0
         print("③ 标定后系统函数 |S(f)|：" + "、".join(f"{x / 1e6:.2f} MHz {abs(s):.3g}" for x, s in zip(f, probe.spectrum(f))))
     if rep.grain:
         g = rep.grain
-        print(f"④ η = {g.eta:.4g} 1/m（95 % 区间 {g.eta_ci[0]:.4g}–{g.eta_ci[1]:.4g}）"
-              + ("，被电子噪声淹没：只是上界" if g.noise_dominated else "")
-              + f"，图像域晶粒 / 电子噪声 {g.snr_grain_vs_elec_db:+.1f} dB")
+        if g.status == "clutter_contaminated":
+            print("④ 背景里是跟着探头走的固定伪像（clutter_contaminated）：不报晶粒强度也不报上界")
+        else:
+            print(f"④ η_eff = {g.eta:.4g} 1/m（{'近似单侧上界' if g.noise_dominated else '95 % 区间'} "
+                  f"{g.eta_ci[0]:.4g}–{g.eta_ci[1]:.4g}，{g.status}），图像域晶粒 / 随机噪声 {g.snr_grain_vs_elec_db:+.1f} dB")
     for w in rep.warnings:
         print("警告：" + w)
     print("正演：simulate_fmc(probe, wedge, part, T, flaws, MODE, fs, n_t, noise_rms=noise_rms, "
