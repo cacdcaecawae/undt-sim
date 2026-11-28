@@ -7,6 +7,8 @@
 | `engine\` | 原生内核 `undt.dll`（C++17，CMake + MSVC，静态运行时，只依赖 KERNEL32；有 NVIDIA 显卡时运行时加载 `nvcuda.dll` + 内嵌 PTX 自动用 GPU）。C ABI 见 `undt_api.h`，和 Python 必须一致的规则见 `SPEC.md` |
 | `python\` | Python 黄金基准库 `undt`（数学真值）、物理自检与 CPU / GPU / Python 三方对拍测试、示例 |
 | `app\` | 桌面端 `UndtSim.exe`（C# 7.3 / .NET Framework 4.8 WinForms，P/Invoke 调 `undt.dll`）：平板试块 / 对接焊缝 / 圆柱锻件，S 扫 / TFM / 21 视图小图墙 / 声场 / A 扫 / 三维 |
+| `grab\` | 采集小进程 `TpacGrab.exe`（C# 控制台，一行 JSON 请求 → 一行 JSON 响应）：TPAC OEMPA 真机 FMC 采集（SDK 运行库放 `ext\tpac\`，不入库；真机部分编成 `TpacGrabSdk.dll`，运行时才加载）、`--mock` 用 `undt.dll` 合成的可编程模拟源、导入已有 PaStudio / TpacGrab 文件。`UndtSim.exe` 不引用 TPAC SDK |
+| `contracts\` | 标定数据契约 v2：`.undtset.json` / `.undtcal.json` 的 JSON Schema 和黄金样例（Python / C# 共用） |
 | `docs\` | 算法与架构说明、引擎接口协议、CIVA 对比记录、界面风格与演进路线 |
 
 ## 新机器上从零开始
@@ -25,6 +27,10 @@
    工作台：左边模型树（工件 → 探头 → 缺陷 → 环境 → 成像范围），中间属性面板，右边结果区（截面成像 + 三维），底部抽屉（A 扫 / 剖线 / 原始 FMC / 消息 / 日志）。
    新建工程、打开（`.undt`，兼容旧版 `.utweld`）、保存、返回启动页都在顶栏「文件 ▾」：`Ctrl+O` 打开、`Ctrl+S` 保存、`Ctrl+Shift+S` 另存为。
    默认实时计算；顶栏切到「手动」后改参数只标过期，`F5` 计算（一帧太慢时会自动转手动）。
+   实验标定向导：「标定 ▾ → 新建实验标定向导…」四步（① 系统体检 → ② 参考试块 → ③ 目标件材料 → ④ 留出盲测与体检单），采集走 `TpacGrab.exe`
+   （直连 TPAC / 模拟 / 导入文件夹），求解调 `python -m undt.expcal`（要仓库的 `.venv`），出来的 `.undtcal.json` 一键应用到当前工程。
+   上真机三步：① 把 TPAC SDK 运行库目录（PaStudio 的 `bin\sdk\` 整个目录）拷成本仓库的 `ext\tpac\`；② 运行 `build.bat`（这时才会编出 `bin\TpacGrabSdk.dll`）；
+   ③ 接好仪器，先在命令行试 `bin\TpacGrab.exe status --json "{\"address\":\"<仪器 IP:端口>\",\"hardware\":\"OEMPAmini\"}"`，通了再开向导选「直连 TPAC 仪器」。
    真机标定：「标定 ▾ → 导入标定配置」读离线工具（`python -m undt.expcal` fit → validate → publish）发布的 `.undtcal.json`，按实测整链谱、衰减、散斑和噪底回放，
    读数相对档案里的实测参考孔；档案存进工程文件，原档案删了也能打开。超出档案验证域的结果标「外推」/「未验证」。要 ABI 4 的 `undt.dll`（本仓库 `build.bat` 构建的就是）。
 

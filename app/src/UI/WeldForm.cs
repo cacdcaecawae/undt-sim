@@ -315,11 +315,11 @@ namespace UndtSim
             });
         }
 
-        // 标定 ▾：新建实验标定向导（M3，现在只说明用离线工具）、导入 .undtcal.json、当前标定详情、解除标定；灰字一行是当前标定
+        // 标定 ▾：新建实验标定向导（M3，CalibWizard）、导入 .undtcal.json、当前标定详情、解除标定；灰字一行是当前标定
         ContextMenuStrip CalMenu()
         {
             var m = Ios.Menu();
-            m.Items.Add(new ToolStripMenuItem("新建实验标定向导…", null, (s, e) => Ios.Notice(this, "实验标定向导", WizardNote)));
+            m.Items.Add(new ToolStripMenuItem("新建实验标定向导…", null, (s, e) => OpenCalibWizard()));
             m.Items.Add(new ToolStripMenuItem("导入标定配置 (.undtcal)…", null, (s, e) => ImportCalibrationDialog()));
             m.Items.Add(new ToolStripMenuItem("当前标定详情…", null, (s, e) => ShowCalibration()));
             m.Items.Add(new ToolStripMenuItem("解除标定", null, (s, e) => UnbindCalibration()));
@@ -329,7 +329,17 @@ namespace UndtSim
             return m;
         }
 
-        internal const string WizardNote = "实验标定向导（M3）还没做。现在用离线工具 python -m undt.expcal（fit → validate → publish）生成 .undtcal.json，再用「导入标定配置」绑到工程上。";
+        internal CalibWizard Wizard;   // 开着的向导（测试拿它走流程）
+
+        /// <summary>实验标定向导（M3）：四步采集 → 求解 → 体检单；「立即应用到当前仿真」就是导入它求出来的档案。modal = false 只给测试用（不挡消息循环）。</summary>
+        internal void OpenCalibWizard(bool modal = true)
+        {
+            var w = new CalibWizard(this, path => ImportCalibration(path));
+            Wizard = w;
+            w.FormClosed += (s, e) => { if (Wizard == w) Wizard = null; };
+            if (modal) using (w) w.ShowDialog(this);
+            else { w.FormClosed += (s, e) => w.Dispose(); w.Show(this); }
+        }
 
         /// <summary>标定菜单打开前：详情、解除只在绑了档案时能点；灰字写当前标定。</summary>
         internal void SyncCalMenu(ToolStrip m)

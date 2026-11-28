@@ -14,6 +14,8 @@
 | 原生内核 | `engine\` | C++17 实现同一套数学，`undt.dll`（C ABI：`undt_api.h`）；GPU 后端只是同一算法的加速 |
 | 契约 | `engine\SPEC.md` | 两边必须逐条一致的写法（分支、截断、缓存规则）；冲突时以 SPEC 最新章节为准 |
 | 桌面端 | `app\` | 只做界面和作业组装，**不写物理**；所有数值都来自 `undt.dll` |
+| 采集 | `grab\` | `TpacGrab.exe`：TPAC OEMPA 真机 FMC 采集的隔离小进程（stdio JSON 协议，见 `grab\src\Program.cs` 文件头）。`grab\src\` 不引用 SDK（协议、延迟开窗、门内指标、存盘、`--mock`、`import`）；`grab\sdk\` 是真机部分，只在有 `ext\tpac\`（或 `UNDT_TPAC_SDK`）时编成 `TpacGrabSdk.dll`、运行时加载。**`UndtSim.exe` 不得引用 TPAC SDK，纯回放不得依赖 Python** |
+| 标定契约 | `contracts\calibration\` | `.undtset.json` / `.undtcal.json`（契约 v2）的 Schema 与黄金样例；Python（`undt.undtcal`）、C#（`CalibrationProfile`、`CalibSession`）两边逐条一致 |
 
 改物理的顺序：**Python 实现 + 自检 → 写进 SPEC.md → C++ 实现 → 三方对拍（`python\tests\test_native_parity.py`）→ C# 接入**。
 不允许只改 C++ 不改 Python，也不允许用对拍容差去“吸收”公式差异。
@@ -92,6 +94,12 @@
   在验证域里 = 已验证 / 研究用；缺陷声程、折射角、类型越界 = 琥珀「外推」（照算，消息列超出项、点了跳到那条缺陷）；换读法 / 视图 / 主波型 = 「未验证」；换探头、改激励 = 拦计算（不把旧实测谱挪到新探头）。
   幅值铁律：标定模式 S_cal 只乘一次、噪声只注入一次（档案的 `noise_rms_rf_equiv`，不按参考孔缩放）、不算虚拟 Φ2 参考孔；固定增益 0 dB = 档案冻结的实测参考幅值，读数写「峰值（实测参考孔）」；
   名义 f0 / 带宽锁住，散斑、噪底是档案的连续值（不吸附回四档）、不加楔块混响；没有台架实测的 `fsh_mapping` 不显示 %FSH；声场照旧按名义谱（S_cal 是双程整链响应）。
+- 实验标定向导（M3，`app\src\UI\CalibWizard.cs` + `app\src\Sim\CalibSession.cs`）：「标定 ▾ → 新建实验标定向导…」，约占主窗口 85 % 的模态窗，顶部四步进度条和现场操作卡一一对应
+  （① 系统体检 → ② 参考试块 → ③ 目标件材料 → ④ 留出盲测与体检单）。采集只经 `GrabClient` 调 `bin\TpacGrab.exe serve`（直连 / 模拟 / 导入文件夹是同一个适配器，回同样的记录和门内指标）；
+  求解只经 `CalibPython` 调 `python -m undt.expcal fit → validate → publish`（找不到 Python 时状态条写原因，不崩；数据留在 `%LocalAppData%\UndtSim\calib\<时间>\`）。
+  向导不写物理：到时、门、最早侧壁波护栏线 Δt = (√(z² + 4e²) − z)/c 只是按名义声速算的几何提示。规矩：试块表通用（预设只是快捷填入，不为哪套试块写分支）；
+  延迟窗按设备最大点数自动算；连上后锁死非增益参数；**削波只在门内判**（门外后方的台阶面 / 底波削波正常）；声速标定前「到时差 < 1 %」只是提示灯，不拦下一步；
+  观测由登记的采集按通用规则生成（`CalibSession.BuildObservations`）。关向导、结束进程前先让 `TpacGrab` 自己退出（发 quit，真机要关发射），不留僵尸进程。
 - 无参启动（窗口最大化）在同一个窗口里先到两步启动页（`StartView`）：首页只有「+ 新建工程」「打开工程…」和同宽的最近工程卡片；「新建工程」进第 2 步选工件类型（对接焊缝 / 平板试块 / 圆柱锻件），
   「包含示例缺陷」开关关着是空白工程（没有缺陷），开着带演示缺陷。命令行带工程文件直接进工作台。工作台「文件 ▾ → 新建工程…」到第 2 步、「返回启动页」到首页。
   要丢掉当前工程的入口（关窗、新建、打开、返回启动页、恢复默认）一律先过 `WeldForm.ConfirmSave()`（保存 / 不保存 / 取消，`Ios` 圆角框）；最近工程存 `%LocalAppData%\UndtSim\recent.txt`，不写仓库目录。界面风格的演进方向和已拍板的决定见 `docs\界面风格与演进路线.md`（M1 界面骨架已实施；M2 的闸门、DAC、扫查作为模型树上的新节点加，不再加页签）。
@@ -101,7 +109,7 @@
 - 照周围代码的写法；注释用中文，写「为什么」和实测数字，不复述代码。少文件、少抽象：没有第二个实现不加接口，没有第二个用处不加配置。
 - 故意的简化写 `shortcut:`（或旧的 `ponytail:`）注释，写清上限和以后怎么升级。
 - 文件保持原有编码与换行（`.bat` 一律 CRLF，见 `.gitattributes`）。
-- 不提交 `bin\`、`.build\`、`.venv\`、`ext\`、`outputs\`、任何密钥或证书。
+- 不提交 `bin\`、`.build\`、`.venv\`、`ext\`（含 `ext\tpac\` 的 TPAC SDK 运行库）、`outputs\`、任何密钥或证书。
 - 提交说明用中文：第一行写做了什么，后面写为什么、怎么验证的、实测数字。没实测的写「没实测」，推测的写「推测」。
 
 ## 8. 外部软件边界

@@ -3,7 +3,7 @@
 // 没有 dll 就只用假结果核对帧序号状态机。覆盖：模型树（节点、摘要、状态点 ● ⚠ ○（最新不画 ✓）、右键 / ＋ / Delete 增删缺陷、洋红高亮）、下拉、实时 / 手动（F5、500 ms 自动转手动）、
 // 小图墙、底部抽屉（A 扫只在 S 扫 / 剖线和图像逐点一致 / 原始 FMC 换阵元对、互易 / 消息跳节点 / 日志、收起展开）、TFM 不画 S 扫声线、
 // 侧栏手动收起（模型树图标条、属性面板，点节点展开）、最小化和缩到极小不崩、文件 ▾ 新建工程…三种工件、局部成像范围（探头在范围外照样看得见、拖得动）、窄屏 1366×768、旧 .utweld；
-// 真机标定回放（导入黄金 .undtcal.json、胶囊、外推 / 未验证、复谱减半 −6.02 dB、详情、存进工程删原档案再打开、解除；要 ABI 4 的 dll）。
+// 真机标定回放（契约 v2：导入黄金 .undtcal.json、胶囊、参考孔自回放 0 dB、换探头 = 另一套系统、外推（声程 / 孔径）/ 未验证、复谱减半 −6.02 dB、system / material 详情、存进工程删原档案再打开、解除；要 ABI 4 的 dll）。
 // 截图只截程序自己的窗口（窗口放在屏幕外），在 bin\ui_weld_*.png：1440×860 常规屏、1366×768 窄屏、21 视图小图墙、圆柱锻件、抽屉收起 / 展开等。
 //   build.bat test UiSmokeTest Sim UI Controls
 using System;
@@ -106,6 +106,7 @@ class UiSmokeTest
                 WeldCommit(wf);
                 await WeldProject(wf, legacy);
                 await WeldCalibration(wf, bin, Path.Combine(root, "contracts", "calibration", "golden", "minimal.undtcal.json"), undt == null);
+                await WeldWizard(wf, bin, undt == null);
             }
             catch (Exception ex) { Console.WriteLine("FAILED: " + ex.Message + "\n" + ex.StackTrace); fails++; }
             wf.SavePrompt = q => DialogResult.No;
@@ -936,8 +937,8 @@ class UiSmokeTest
         f.SyncCalMenu(cm);
         Check(cm.Items.Cast<ToolStripItem>().Where(i => !(i is ToolStripSeparator)).Select(i => i.Text).SequenceEqual(new[] { "新建实验标定向导…", "导入标定配置 (.undtcal)…", "当前标定详情…", "解除标定", "当前标定：名义参数（未标定）" })
             && cm.Items[0].Enabled && cm.Items[1].Enabled && !cm.Items[2].Enabled && !cm.Items[3].Enabled && !cm.Items[5].Enabled, "标定 ▾：向导、导入 .undtcal、详情 / 解除（没绑时灰），灰字一行当前标定");
-        string seen = Modal<Alert>(() => cm.Items[0].PerformClick());
-        Check(seen != null && seen.Contains("python -m undt.expcal") && seen.EndsWith("/ 按钮 确定"), "标定 ▾ → 新建实验标定向导…：M3 还没做，只有「确定」的说明，指向离线工具：" + seen);
+        string seen = Modal<CalibWizard>(() => cm.Items[0].PerformClick());
+        Check(seen != null && seen.Contains("实验标定向导") && seen.Contains("上一步") && seen.Contains("下一步") && f.Wizard == null, "标定 ▾ → 新建实验标定向导…：开出四步向导（模态），关掉后主窗口不留引用：" + seen);
 
         Fit(f, 1366, 768);
         await Task.Delay(400);
@@ -1830,18 +1831,21 @@ class UiSmokeTest
     static string Derive(string golden, double k)
     {
         var d = (System.Collections.Generic.Dictionary<string, object>)UndtJson.Read(File.ReadAllText(golden, System.Text.Encoding.UTF8));
-        var ch = (System.Collections.Generic.Dictionary<string, object>)d["chain_response"];
+        var sy = (System.Collections.Generic.Dictionary<string, object>)d["system"];
+        var ch = (System.Collections.Generic.Dictionary<string, object>)sy["chain_response"];
         foreach (string c in new[] { "re", "im" }) ch[c] = UndtJson.Arr(ch, c).Select(v => (object)(Convert.ToDouble(v, System.Globalization.CultureInfo.InvariantCulture) * k)).ToArray();
-        var noise = (System.Collections.Generic.Dictionary<string, object>)((System.Collections.Generic.Dictionary<string, object>)d["material_background"])["noise_rms_rf_equiv"];
+        var noise = (System.Collections.Generic.Dictionary<string, object>)((System.Collections.Generic.Dictionary<string, object>)sy["noise"])["noise_rms_rf_equiv"];
         noise["value"] = null;
         noise["status"] = "not_identified";
         return UndtJson.Write(d);
     }
 
-    // 真机标定回放（docs 第 11–12 节，M2）：导入黄金 .undtcal.json → 顶栏胶囊、模型树三个节点的标定摘要、探头页「已绑定实测谱」且名义 f0 / 带宽锁住、
-    // 环境页连续 η_eff 和噪底（没有四档下拉、混响、信噪比开关）、工件页标定衰减；标定模式不算虚拟 Φ2 参考孔（refs 不加、0 dB = 档案冻结的 13200 计数、读数写「实测参考孔」）；
-    // 整链复谱减半（派生档案）→ 峰值精确低 6.02 dB；缺陷挪到 2 mm 深（往返声程出 8 ~ 60 mm）→ 照算、琥珀「外推」+ 消息（点它跳到那条缺陷）；单看 L-LL（经底面）→「未验证」；
-    // 胶囊点开详情（六组、盲测表、%FSH 不显示）；1366×768 顶栏放得下胶囊；保存 .undt、删掉原档案再打开 → 照样回放、峰值一样；解除标定 → 回名义。
+    // 真机标定回放（docs 第 10–12 节，契约 v2）：导入黄金 .undtcal.json（16 阵元接触式、system / material 两节）→ 顶栏胶囊、模型树三个节点的标定摘要、
+    // 探头页「已绑定实测谱」且名义 f0 / 带宽锁住、环境页 η_eff 和噪底（没有四档下拉、混响、信噪比开关）、工件页档案的声速和衰减；
+    // 回放档案自己的参考孔（声轴上 Φ3 平底孔深 20）：不算虚拟 Φ2 参考孔（refs 不加），0 dB = 档案冻结的实测参考幅值，峰值落在 0 dB 附近、读数写「实测参考孔」；
+    // 整链复谱减半（派生档案）→ 峰值精确低 6.02 dB；换阵元数 / 间距 → 另一套系统、拦计算；孔挪到 10 mm 深（比实测的窗口浅）或孔径改到 Φ1 → 照算、琥珀「外推」+ 消息
+    // （点它跳到那条缺陷）；单看 L-LL（经底面）→「未验证」；胶囊点开详情（system / material 两栏、盲测表 + 参考孔自回放、%FSH 不显示）；
+    // 1366×768 顶栏放得下胶囊；保存 .undt、删掉原档案再打开 → 照样回放、峰值一样；解除标定 → 回名义。
     // 截图 ui_weld_calibrated / cal_env / cal_extrap / cal_detail / cal_narrow.png
     static async Task WeldCalibration(WeldForm f, string bin, string golden, bool live)
     {
@@ -1852,6 +1856,14 @@ class UiSmokeTest
         string cal = Path.Combine(tmp, "probe-A.undtcal.json"), proj = Path.Combine(tmp, "标定回放" + WeldSetup.Ext);
         File.Copy(golden, cal);
         ToolStripMenuItem Find(ToolStrip owner, string name) { return owner.Items.OfType<ToolStripMenuItem>().Single(i => i.Text == name); }
+        void Set(string box, string text)
+        {
+            Application.DoEvents();
+            NumBox b = Box(f, box);
+            if (b == null) throw new InvalidOperationException("属性页上没有数值框「" + box + "」（有：" + string.Join("、", All<NumBox>(f.page).Select(x => x.AccessibleName)) + "）");
+            b.Text = text;
+            b.Commit();
+        }
         try
         {
             f.NewProject("plate");
@@ -1862,33 +1874,35 @@ class UiSmokeTest
             string why = f.ImportCalibration(Path.Combine(tmp, "没有这个.undtcal.json"));
             Check(why != null && f.setup.Cal == null && !f.calChip.Visible && f.stateBar.Note.StartsWith("导入标定失败") && f.drawer.Messages.Items.Any(m => m.Level == MessageList.Failure && m.Text.StartsWith("导入标定失败")),
                 "导入不存在的档案：状态条、消息写原因，工程不动：" + why);
-            Check(f.ImportCalibration(cal) == null && f.setup.Cal != null && f.setup.Elements == 2 && !f.setup.HasWedge && f.modified && f.stateBar.Note == "已导入标定 golden-minimal-L",
-                "导入黄金档案：探头换成档案的 2 阵元接触式：" + f.stateBar.Note);
-            // 探头挪到 x = 0、正下方加 Φ2 横通孔（深 12.5：往返 25 mm、0°；25 mm 板底面往返 50 mm）：都在档案的验证域（8 ~ 60 mm、−35° ~ 30°）里
+            Check(f.ImportCalibration(cal) == null && f.setup.Cal != null && f.setup.Elements == 16 && !f.setup.HasWedge && f.modified && f.stateBar.Note == "已导入标定 " + f.setup.Cal.Id,
+                "导入黄金档案：探头换成档案的 16 阵元接触式：" + f.stateBar.Note);
+            CalibrationProfile cp = f.setup.Cal;
+            // 回放档案自己的参考孔：30 mm 板、不算底面（底面不在档案验证的反射体里）、探头在 x = 0，正下方 Φ3 平底孔深 20（往返 40 mm、0°、孔径在 Φ2 ~ 3 里）
+            f.tree.Select(Piece, -1);
+            Set("厚 T", "30");
+            f.setup.Backwall = false;
+            f.Changed();
             f.tree.Select(Probe, -1);
-            NumBox px = Box(f, "探头 x");
-            px.Text = "0";
-            px.Commit();
+            Set("探头 x", "0");
+            f.AddFlaw(Array.IndexOf(WeldFlaw.Kinds, cp.RefKind));
+            Set("位置 x", "0");
+            Set("直径", "3");
+            Set("倾角", "0");
             int fr = f.frames;
-            f.AddFlaw(0);
+            Set("位置 z", "20");
             UndtResult r = live ? await WeldFrame(f, "tfm", fr) : null;
             ModelTree t = f.tree;
-            Check(f.calChip.Visible && f.calChip.Text == "已验证 · L-L · 0 dB", "顶栏胶囊：" + f.calChip.Text);
-            Check(t.Rows[0].Summary == "平板 · 实测α" && t.Rows[1].Summary == "实测谱 · 接触" && t.Rows.First(x => x.Stage == Env).Summary == "η 0.05 /m" && t.Clipped() == null,
-                "模型树：工件实测衰减、探头实测谱、环境连续 η_eff，184 px 放得下：" + string.Join(" | ", t.Rows.Select(x => x.Summary)) + " / " + t.Clipped());
+            Check(f.calChip.Visible && f.calChip.Text == "已验证 · L-L · 30 dB", "顶栏胶囊：" + f.calChip.Text);
+            Check(t.Rows[0].Summary == "平板 · 实测α" && t.Rows[1].Summary == "实测谱 · 接触" && t.Rows.First(x => x.Stage == Env).Summary == "η 未辨识" && t.Clipped() == null,
+                "模型树：工件实测衰减、探头实测谱、环境 η_eff（黄金档案没标晶粒），184 px 放得下：" + string.Join(" | ", t.Rows.Select(x => x.Summary)) + " / " + t.Clipped());
             if (live)
             {
-                Check(r != null && r.CalRef == 13200 && f.refs.Count == refs0 && f.stateBar.Readout.StartsWith("峰值（实测参考孔） ") && f.stateBar.State.EndsWith("· 最新") && f.fsText == "采样率 25 MHz（标定档案）",
+                double self = r == null ? double.NaN : 20 * Math.Log10(r.PeakValue / r.CalRef);
+                Check(r != null && r.CalRef == cp.Amplitude && f.refs.Count == refs0 && f.stateBar.Readout.StartsWith("峰值（实测参考孔） ") && f.stateBar.State.EndsWith("· 最新") && f.fsText == "采样率 25 MHz（标定档案）",
                     "标定帧：不算虚拟参考孔，0 dB = 档案冻结的实测参考幅值，读数写明「实测参考孔」：" + f.stateBar.Readout + " / " + f.stateBar.State + " / " + f.fsText);
+                Check(Math.Abs(self) < 0.5 && Math.Abs(r.PeakZ * 1e3 - 20) < 1.5, "回放档案自己的参考孔：峰在孔上、落在 0 dB 附近：" + self.ToString("F3") + " dB @ z " + (r.PeakZ * 1e3).ToString("F2"));
                 Check(!f.drawer.Messages.Items.Any(m => m.Level >= MessageList.Warning), "在验证域里：没有外推 / 未验证消息：" + string.Join(" | ", f.drawer.Messages.Items.Select(m => m.Text)));
-                Console.WriteLine("标定回放（黄金档案、TFM L-L、Φ2 横通孔深 12.5）：" + f.stateBar.Readout + "，" + r.RoundMs.ToString("F0") + " ms");
-                // 黄金样例是凑数的契约样例：冻结的参考幅值 13 200 计数和它自己的 S_cal 对不上 —— 这只 2 阵元接触式探头的回波只有几个计数（横通孔半跨 −66 dB 上下），
-                // 档案的 4 计数噪底在 TFM 里约 −64 dB，整幅最大值 −52 dB 是噪声峰（Python 基准逐项拆过）；默认色窗 +6 ~ −34 dB 里是一片底色。
-                // 截图前把色窗挪到 −34 ~ −74 dB（只改显示，读数、上面的判断都按默认色窗）
-                f.rangeBox.Text = "80";   // 下沿 −74，色标量程跟着往下扩（和用户一样回车生效：直接赋 Value 不发 ValueChanged）
-                f.rangeBox.Commit();
-                f.view.MouseForTest(f.view.BarPoint(f.topDb), f.view.BarPoint(-34), 8);
-                Check(f.topDb == -34 && f.rangeBox.Value == 40, "色窗挪到 −34 ~ −74 dB：" + f.topDb + " / " + f.rangeBox.Value);
+                Console.WriteLine("标定回放（黄金档案、TFM L-L、回放它自己的参考孔 Φ3 平底孔深 20）：" + f.stateBar.Readout + "（" + self.ToString("+0.000;-0.000") + " dB），" + r.RoundMs.ToString("F0") + " ms");
             }
             f.tree.Select(Probe, -1);
             Check(Shows(f, "已绑定实测谱") && !Box(f, "中心频率").Parent.Enabled && !Box(f, "带宽").Parent.Enabled && Box(f, "阵元数").Parent.Enabled, "探头页：系统谱「已绑定实测谱」，名义中心频率、带宽锁住，阵元能改（改了拦计算）");
@@ -1897,17 +1911,23 @@ class UiSmokeTest
             await Task.Delay(300);
             Shot(f, Path.Combine(bin, "ui_weld_calibrated.png"));
             f.tree.Select(Env, -1);
-            Check(Shows(f, "0.05 /m") && Shows(f, "4 计数") && f.speckleDrop == null && !Shows(f, "楔块混响") && !Shows(f, "信噪比"), "环境页：连续 η_eff、噪底 4 计数，没有散斑四档、混响、信噪比开关");
+            Check(Shows(f, "无") && Shows(f, Theme.Num(cp.NoiseRms.Value, "0.###") + " 计数") && f.speckleDrop == null && !Shows(f, "楔块混响") && !Shows(f, "信噪比"), "环境页：η_eff 没标（不加散斑）、噪底是档案的等效 rms，没有散斑四档、混响、信噪比开关");
             Tidy(f, "标定环境页");
             Shot(f, Path.Combine(bin, "ui_weld_cal_env.png"));
             f.tree.Select(Piece, -1);
-            Check(Shows(f, "0.02 dB/mm") && Shows(f, "0.0 dB/mm") && Shows(f, "频率指数 n"), "工件页：标定衰减（纵波 0.02 dB/mm、横波 0）、频率指数 n");
+            Check(Shows(f, Theme.Num(cp.Cl, "0.#") + " m/s") && Shows(f, Theme.Num(cp.Ct, "0.#") + " m/s") && Shows(f, Theme.Num(cp.Modes["L"].AlphaNp * 20 / Math.Log(10) / 1e3, "0.0###") + " dB/mm") && Shows(f, "0.0 dB/mm") && Shows(f, "频率指数 n") && Math.Abs(f.setup.CL - cp.Cl) < 1e-9,
+                "工件页：档案 material 节的声速（纵波实测、横波手册）、标定衰减（纵波约 0.02 dB/mm、横波 0）、频率指数 n");
             Tidy(f, "标定工件页");
             f.tree.Select(Probe, -1);
-            f.setup.Elements = 4;   // 换探头：不把旧实测谱挪过去，拦计算
+            f.setup.Elements = 4;   // 换探头 = 换 system：不把旧实测谱挪过去，拦计算
             f.Changed();
-            Check(f.problem != null && f.problem.Text.Contains("阵元数 4 ≠ 2") && f.tree.StateOf(Probe, -1) == ModelTree.Error && f.calChip.Text == "标定 · 不可用", "换探头：探头 ⚠、胶囊「不可用」、不算：" + f.calChip.Text);
-            f.setup.Elements = 2;
+            Check(f.problem != null && f.problem.Text.Contains("阵元数 4 ≠ 16") && f.problem.Text.Contains("另一套系统") && f.tree.StateOf(Probe, -1) == ModelTree.Error && f.calChip.Text == "标定 · 不可用",
+                "换探头：探头 ⚠、胶囊「不可用」、不算：" + f.calChip.Text + " / " + (f.problem == null ? "" : f.problem.Text));
+            f.setup.Elements = 16;
+            f.setup.Pitch = 0.7;
+            f.Changed();
+            Check(f.problem != null && f.problem.Text.Contains("间距 0.7 ≠ 0.6 mm") && f.problem.Text.Contains("另一套系统") && f.calChip.Text == "标定 · 不可用", "改阵元间距：也是另一套系统，拦：" + (f.problem == null ? "" : f.problem.Text));
+            f.setup.Pitch = 0.6;
             fr = f.frames;
             f.Changed();
             if (live) await WeldFrame(f, "tfm", fr);
@@ -1931,16 +1951,21 @@ class UiSmokeTest
                 await WeldFrame(f, "tfm", fr);
             }
 
-            // 外推：缺陷挪到 2 mm 深（往返 4 mm < 8 mm）—— 照算，胶囊和结果旁琥珀「外推」，消息写超出项，点它跳到那条缺陷
+            // 外推 1：孔径改到 Φ1（实测过的最小是 Φ2）—— 照算，琥珀「外推」，消息写「小于已验证的最小孔径」
             f.tree.Select(Flaws, 0);
-            NumBox z = Box(f, "位置 z");
             fr = f.frames;
-            z.Text = "2";
-            z.Commit();
+            Set("直径", "1");
             if (live) await WeldFrame(f, "tfm", fr);
-            MessageList.Msg ex = f.drawer.Messages.Items.FirstOrDefault(m => m.Level == MessageList.Warning && m.Text.Contains("往返声程 4 mm 超出验证范围 8 ~ 60 mm"));
+            Check(f.calChip.Text == "已验证 · 外推" && f.drawer.Messages.Items.Any(m => m.Level == MessageList.Warning && m.Flaw == 0 && m.Text.Contains("直径 1 mm 小于已验证的最小孔径 2 mm")),
+                "孔径改到 Φ1：外推（小于已验证的最小孔径）：" + f.calChip.Text + " / " + string.Join(" | ", f.drawer.Messages.Items.Select(m => m.Text)));
+            Set("直径", "3");
+            // 外推 2：孔挪到 10 mm 深（往返 20 mm，比实测的窗口浅）—— 照算，胶囊和结果旁琥珀「外推」，消息写超出项，点它跳到那条缺陷
+            fr = f.frames;
+            Set("位置 z", "10");
+            if (live) await WeldFrame(f, "tfm", fr);
+            MessageList.Msg ex = f.drawer.Messages.Items.FirstOrDefault(m => m.Level == MessageList.Warning && m.Text.Contains("往返声程 20 mm 超出验证范围 " + Theme.Num(cp.PathM[0] * 1e3, "0.###") + " ~ " + Theme.Num(cp.PathM[1] * 1e3, "0.###") + " mm（已实测的窗口深度）"));
             Check(f.calChip.Text == "已验证 · 外推" && ex != null && ex.Stage == Flaws && ex.Flaw == 0 && (!live || f.stateBar.State.EndsWith("· 最新 · 外推")),
-                "缺陷挪到 2 mm 深：照算，胶囊、结果旁琥珀「外推」，消息写超出项：" + f.calChip.Text + " / " + f.stateBar.State);
+                "孔挪到 10 mm 深：照算，胶囊、结果旁琥珀「外推」，消息写超出项：" + f.calChip.Text + " / " + f.stateBar.State + " / " + string.Join(" | ", f.drawer.Messages.Items.Select(m => m.Text)));
             f.drawer.Open = true;
             f.drawer.Tab = Drawer.MessageTab;
             await Task.Delay(300);
@@ -1949,9 +1974,7 @@ class UiSmokeTest
             if (ex != null) f.drawer.Messages.ClickForTest(f.drawer.Messages.Items.IndexOf(ex));
             Check(f.tree.Stage == Flaws && f.tree.Flaw == 0, "点外推那条消息：跳到那个缺陷");
             f.drawer.Tab = Drawer.ProfileTab;
-            z = Box(f, "位置 z");
-            z.Text = "12.5";
-            z.Commit();
+            Set("位置 z", "20");
 
             // 未验证：单看 L-LL（经底面）—— 不是档案验证的读法
             f.modeSeg.Selected = 2;
@@ -1965,17 +1988,23 @@ class UiSmokeTest
             fr = f.frames;
             f.modeSeg.Selected = 1;
             if (live) r = await WeldFrame(f, "tfm", fr);
-            Check(f.calChip.Text == "已验证 · L-L · 0 dB", "回到 TFM L-L：又是已验证：" + f.calChip.Text);
+            Check(f.calChip.Text == "已验证 · L-L · 30 dB", "回到 TFM L-L：又是已验证：" + f.calChip.Text);
 
             // 详情：胶囊点开（模态）；另开一份放在屏幕外截图
             string seen = Modal<CalibrationSheet>(() => f.calChip.PerformClick());
-            Check(seen != null && seen.Contains("o-ref = 13200 计数（0 dB）") && seen.Contains("没有台架实测映射，不显示") && seen.Contains("在验证域里：读数是定量结果") && seen.Contains("✓") && seen.EndsWith("按钮 关闭,解除标定"),
-                "胶囊点开标定详情：实测参考幅值、%FSH 不显示、在验证域里、盲测通过，有解除按钮：" + seen);
+            Check(seen != null && seen.Contains(cp.RefId + " = " + Theme.Num(cp.Amplitude, "0.###") + " 计数（0 dB）") && seen.Contains("没有台架实测映射，不显示") && seen.Contains("在验证域里：读数是定量结果") && seen.Contains("✓")
+                && seen.Contains("系统 system") && seen.Contains(cp.SystemId + " · " + cp.SystemSha.Substring(0, 16) + "…") && seen.Contains("材料 material") && seen.Contains(cp.MaterialId + " · " + cp.MaterialSha.Substring(0, 16) + "…")
+                && seen.Contains("（实测）") && seen.Contains("（手册）") && seen.Contains("同批一步标定") && seen.Contains("平底孔 Φ3 mm，深 20 mm · 材料 A") && seen.Contains("孔径 Φ2 ~ 3 mm") && seen.Contains("重耦合散差")
+                && seen.Contains("合格 · 3 档") && seen.Contains(cp.RefId + "（参考孔自回放）") && seen.EndsWith("按钮 关闭,解除标定"),
+                "胶囊点开标定详情：system / material 两节（编号、节哈希）、实测参考幅值、声速来源、体检、孔径范围、参考孔自回放、%FSH 不显示、在验证域里、盲测通过，有解除按钮：" + seen);
             using (var sh = new CalibrationSheet(CalibrationResolver.Resolve(f.setup, f.ModeKey), f.UnbindCalibration) { StartPosition = FormStartPosition.Manual, Location = new Point(-4000, 20), ShowInTaskbar = false })
             {
                 sh.Show(f);
                 Application.DoEvents();
-                Check(sh.Table.GetRowHeights().Length == 4 && sh.Height <= Theme.Px(720) && sh.Width <= Theme.Px(720), "详情：盲测表 3 行 + 表头；1366×768 放得下：" + sh.Size);
+                // 盲测 1 行 + 参考孔自回放 1 行 + 表头；1366×768 放得下（任务栏以上约 728 px 高）
+                Check(sh.Table.GetRowHeights().Length == 3 && sh.Height <= Theme.Px(724) && sh.Width <= Theme.Px(760), "详情：盲测表 1 行 + 自回放 1 行 + 表头；1366×768 放得下：" + sh.Size);
+                string clip = string.Join("、", All<Label>(sh).Where(l => l.Visible && l.Parent != null && (l.Right > l.Parent.ClientSize.Width + 1 || l.Bottom > l.Parent.ClientSize.Height + 1)).Select(l => l.Text));
+                Check(clip.Length == 0, "详情：没有被父容器截断的文字：" + clip);
                 using (var b = new Bitmap(sh.Width, sh.Height))
                 {
                     sh.DrawToBitmap(b, new Rectangle(Point.Empty, sh.Size));
@@ -1998,25 +2027,25 @@ class UiSmokeTest
             f.file = proj;
             Check(f.SaveProject(false) && !f.modified, "保存标定工程");
             string json = File.ReadAllText(proj), sha = f.setup.Cal.Sha256;
-            Check(json.Contains("\"MinReader\":2") && json.Contains("\"CalibrationSha256\":\"" + sha + "\""), "工程里存了档案快照、SHA-256、最低读取器版本 2");
+            Check(json.Contains("\"MinReader\":3") && json.Contains("\"CalibrationSha256\":\"" + sha + "\""), "工程里存了档案快照、SHA-256、最低读取器版本 3（契约 v2 的档案旧程序读不了）");
             File.Delete(cal);
             f.NewProject("plate");
             Check(f.setup.Cal == null && !f.calChip.Visible, "新建：没有标定，胶囊收起");
             fr = f.frames;
-            Check(f.OpenFile(proj) == null && f.setup.Cal != null && f.setup.Cal.Sha256 == sha && f.calChip.Text == "已验证 · L-L · 0 dB", "原档案删了，打开工程照样是标定模式：" + f.calChip.Text);
+            Check(f.OpenFile(proj) == null && f.setup.Cal != null && f.setup.Cal.Sha256 == sha && f.calChip.Text == "已验证 · L-L · 30 dB", "原档案删了，打开工程照样是标定模式：" + f.calChip.Text);
             if (live)
             {
                 r = await WeldFrame(f, "tfm", fr);
-                Check(r != null && r.CalRef == 13200 && Math.Abs(r.PeakValue / peak - 1) < 1e-6, "重新打开回放：峰值和保存前一样：" + (r == null ? 0 : r.PeakValue) + " / " + peak);
+                Check(r != null && r.CalRef == cp.Amplitude && Math.Abs(r.PeakValue / peak - 1) < 1e-6, "重新打开回放：峰值和保存前一样：" + (r == null ? 0 : r.PeakValue) + " / " + peak);
             }
 
-            // 解除标定 → 名义：胶囊收起、摘要回去、f0 / 带宽解锁、虚拟参考孔又算
+            // 解除标定 → 名义：胶囊收起、摘要回去、f0 / 带宽解锁、虚拟参考孔又算、工件声速回材料预设
             f.SyncCalMenu(f.calMenu);
-            Check(f.calMenu.Items[2].Enabled && f.calMenu.Items[3].Enabled && f.calMenu.Items[5].Text == "当前标定：golden-minimal-L · 已验证", "标定 ▾：绑了档案时详情、解除能点，灰字写档案");
+            Check(f.calMenu.Items[2].Enabled && f.calMenu.Items[3].Enabled && f.calMenu.Items[5].Text == "当前标定：" + cp.Id + " · 已验证", "标定 ▾：绑了档案时详情、解除能点，灰字写档案");
             fr = f.frames;
             f.calMenu.Items[3].PerformClick();
-            Check(f.setup.Cal == null && f.setup.Calibration == "" && f.setup.MinReader == 0 && !f.calChip.Visible && t.Rows[0].Summary == "平板 · 碳钢" && t.Rows[1].Summary == "2 阵元 · 接触"
-                && t.Rows.First(x => x.Stage == Env).Summary == "散斑 无" && f.modified, "解除标定：回名义，胶囊收起、摘要回去：" + string.Join(" | ", t.Rows.Select(x => x.Summary)));
+            Check(f.setup.Cal == null && f.setup.Calibration == "" && f.setup.MinReader == 0 && !f.calChip.Visible && t.Rows[0].Summary == "平板 · 碳钢" && t.Rows[1].Summary == "16 阵元 · 接触"
+                && t.Rows.First(x => x.Stage == Env).Summary == "散斑 无" && f.modified && f.setup.CL != cp.Cl, "解除标定：回名义，胶囊收起、摘要回去、声速回材料预设：" + string.Join(" | ", t.Rows.Select(x => x.Summary)));
             if (live)
             {
                 r = await WeldFrame(f, "tfm", fr);
@@ -2026,5 +2055,169 @@ class UiSmokeTest
             Check(Box(f, "中心频率").Parent.Enabled && !Shows(f, "已绑定实测谱"), "探头页：f0 / 带宽解锁");
         }
         finally { Directory.Delete(tmp, true); }
+    }
+
+    // 实验标定向导（M3）端到端：bin\TpacGrab.exe --mock 当真机 → 四步走完（① 系统体检 → ② 参考试块 → ③ 目标件材料（另一批）→ ④ 留出盲测）
+    // → Python 求解出体检单 → 「立即应用到当前仿真」→ 主工作台按这份档案进标定模式（胶囊、回放参考孔落在 0 dB 附近、小孔径外推、存进工程重开一致）。
+    // 再用「导入文件夹」把同一批文件按同样的顺序喂一遍：同一个适配器，结果一样。最后核对没有残留的 TpacGrab 进程。
+    // 要 ABI 4 的 undt.dll、bin\TpacGrab.exe 和仓库的 Python 环境（.venv）；缺了就跳过并写明（回放不依赖它们）。
+    static async Task WeldWizard(WeldForm f, string bin, bool live)
+    {
+        string skip = !live ? "没有真内核" : !File.Exists(GrabClient.Exe) ? "没有 bin\\TpacGrab.exe" : CalibPython.Find() == null ? "没有 Python 标定环境（.venv / UNDT_PYTHON）" : null;
+        if (skip != null) { Console.WriteLine("SKIP 标定向导端到端：" + skip); return; }
+        string tmp = Path.Combine(Path.GetTempPath(), "undt_wizard_" + System.Diagnostics.Process.GetCurrentProcess().Id);
+        Directory.CreateDirectory(tmp);
+        void Set(string box, string text)
+        {
+            NumBox b = Box(f, box);
+            if (b == null) throw new InvalidOperationException("属性页上没有「" + box + "」：现在有 " + string.Join("、", All<NumBox>(f.page).Select(x => x.AccessibleName)));
+            b.Text = text; b.Commit();
+        }
+        CalibWizard w = null;
+        async Task Step(Func<Task> act, string what)
+        {
+            for (int t = 0; t < 400 && w.Busy; t++) await Task.Delay(30);
+            if (!await w.Do(act)) throw new InvalidOperationException("向导「" + what + "」失败：" + w.LastError);
+        }
+        // 一遍流程：files = null 用模拟源；否则是导入模式，按采集顺序给文件
+        async Task Run(System.Collections.Generic.Queue<string[]> files, bool shots)
+        {
+            w.Source.Selected = files == null ? 1 : 2;
+            if (files != null) w.PickFiles = what => files.Dequeue();
+            w.rate.Selected = 1;                                   // 25 MHz：点数少，Python 求解快
+            w.noiseFrames.Value = 8; w.holeFrames.Value = 2; w.bgN.Value = 3; w.bgFrames.Value = 4; w.holdFrames.Value = 4;
+            await Step(w.Connect, "连接");
+            if (files == null)
+            {
+                Check(new[] { w.LConn, w.LTgc, w.LAvg, w.LRaw, w.LTx }.All(l => l.State == 1) && !w.nEl.Enabled && !w.pitch.Enabled && !w.rate.Enabled && w.baseGain.Enabled,
+                    "第 ① 步：连上后五盏灯都绿（已连接、TGC 关、检波 / 平均关、原始 RF、CTFM 单阵元发射），探头和采样率锁死，增益还能改");
+            }
+            await Step(w.CheckLinearity, "增益线性");
+            await Step(w.CheckTiming, "延迟窗对时");
+            await Step(w.CheckNoise, "噪底");
+            await Step(w.CheckGhost, "PRF 鬼波");
+            if (files == null)
+            {
+                Check(w.LLin.State == 1 && w.LTim.State == 1 && w.LNoise.State == 1 && w.LGhost.State == 1, "第 ① 步体检：增益步进、延迟窗对时、噪底、鬼波都合格：" + string.Join(" | ", new[] { w.LLin, w.LTim, w.LNoise, w.LGhost }.Select(l => l.Text)));
+                Check(w.Scope.Trace != null && !double.IsNaN(w.Scope.GateFrom), "第 ① 步：右边实时 A 扫有波形和时间门");
+            }
+            if (shots) Shot(w, Path.Combine(bin, "ui_calib_step1.png"));
+            w.Go(1);
+            Check(w.Steps.Current == 1 && w.Table.Rows.Count == 3 && w.S.Blocks.Count == 3, "第 ② 步：默认预设填了 3 行试块（可增删）");
+            for (int k = 0; k < w.S.Blocks.Count; k++)
+            {
+                w.Table.CurrentCell = w.Table.Rows[k].Cells[0];
+                for (int m = 0; m < (k == 0 ? 3 : 1); m++)        // 参考孔重耦合 3 次
+                {
+                    if (m > 0) await Step(w.NextMount, "下一次耦合");
+                    if (m == 0) await Step(w.AutoGain, "自动增益");
+                    await Step(w.GrabHole, w.S.Blocks[k].Id + " 孔");
+                    if (files == null && k == 0 && m == 0)
+                    {
+                        // 护栏线：块25 的侧壁距 25 mm → 最早侧壁波比孔的回波晚 (√(25² + 4·25²) − 25)/c ≈ 5.2 µs；门收在它之前
+                        Check(!double.IsNaN(w.Scope.Guard) && w.Scope.GateTo < w.Scope.Guard && Math.Abs((w.Scope.Guard - w.Scope.GateFrom) * 1e6 - (1.5 - 0.3 + 5.24)) < 0.3 && w.LClip.State == 1,
+                            "第 ② 步：时间门在橙色护栏线（最早侧壁波）之前，门内不削波：门 " + (w.Scope.GateFrom * 1e6).ToString("F2") + "–" + (w.Scope.GateTo * 1e6).ToString("F2") + " µs，护栏线 " + (w.Scope.Guard * 1e6).ToString("F2") + " µs");
+                        if (shots) Shot(w, Path.Combine(bin, "ui_calib_step2.png"));
+                    }
+                    await Step(w.GrabPlane, w.S.Blocks[k].Id + " 台阶面 / 底波");
+                }
+            }
+            if (files == null) Check(w.Guide.Mode == WizardGuide.Kind.Center || w.Guide.Mode == WizardGuide.Kind.Remount, "第 ② 步：左下是探头对中 / 重耦合的引导示意");
+            w.Go(2);                                                // 到时差只是提示灯：不管它什么颜色，下一步都能走
+            Check(w.Steps.Current == 2, "到时差提示灯不拦下一步（声速还没标）：" + w.LArrive.Text);
+            w.Batch.Selected = 1;                                   // 不同批：独立标定目标件
+            for (int m = 0; m < 3; m++) await Step(w.GrabTargetBackwall, "目标件底波");
+            for (int k = 0; k < 3; k++) await Step(w.GrabBackground, "母材位置");
+            if (files == null) Check(w.Guide.Mode == WizardGuide.Kind.Ring && w.Guide.Done == 3, "第 ③ 步：圆盘上 3 个母材位置都变绿");
+            if (shots) Shot(w, Path.Combine(bin, "ui_calib_step3.png"));
+            w.Go(3);
+            await Step(w.GrabHoldout, "留出缺陷");
+            await Step(w.Solve, "求解");
+        }
+        try
+        {
+            f.NewProject("plate");
+            f.modeSeg.Selected = 1;
+            await Idle(f);
+            f.OpenCalibWizard(false);
+            w = f.Wizard;
+            Check(w != null && w.Width >= f.Width * 80 / 100 && w.Width <= f.Width && w.Steps.Current == 0 && WizardSteps.Names.Length == 4, "向导：约占主窗口 85 %，四步进度条");
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            await Run(null, true);
+            object id = UndtJson.Get(w.Doc, "identity"), se = UndtJson.Get(w.Doc, "scope_evidence"), mat = UndtJson.Get(w.Doc, "material"), sys = UndtJson.Get(w.Doc, "system");
+            object hold = UndtJson.Arr(se, "results")[0], refRow = UndtJson.Arr(se, "fit_results").First(x => UndtJson.Str(x, "observation_id").EndsWith("块25-hole-m0-r"));
+            double herr = UndtJson.Num(hold, "error_db"), cL = UndtJson.Num(UndtJson.Get(UndtJson.Get(mat, "velocity"), "L"), "value_used");
+            Check(UndtJson.Str(id, "status") == "validated" && Math.Abs(herr) < 1.5 && Math.Abs(UndtJson.Num(hold, "baseline_error_db")) > 3 && Math.Abs(UndtJson.Num(refRow, "error_db")) < 0.5,
+                "求解：留出盲测在门限里（已验证），远好于手册基线，参考孔自回放在 0 dB 附近：盲孔 " + herr.ToString("F2") + " dB、基线 " + UndtJson.Num(hold, "baseline_error_db").ToString("F2") + " dB、参考孔 " + UndtJson.Num(refRow, "error_db").ToString("F2") + " dB");
+            // 模拟「真机」的目标件声速是手册值的 0.99 倍、和参考块不是一批；系统体检两项都在档案里
+            Check(Math.Abs(cL / (5900 * 0.99) - 1) < 3e-3 && UndtJson.Str(UndtJson.Get(mat, "batch_comparison"), "verdict") == "different" && UndtJson.Str(mat, "material_id") == "target",
+                "材料节：目标件的声速标出来了（" + cL.ToString("F1") + " m/s，真值 5841），和参考块判为不同批");
+            Check((bool)UndtJson.Get(UndtJson.Get(UndtJson.Get(sys, "checks"), "gain_linearity"), "passed") && (bool)UndtJson.Get(UndtJson.Get(UndtJson.Get(sys, "checks"), "window_timing"), "passed")
+                && UndtJson.Arr(UndtJson.Get(sys, "noise"), "by_gain").Length >= 1, "系统节：增益线性、延迟窗对时合格，有各增益档噪底表");
+            Check(w.Overlay.Trace != null && All<Label>(w.Report).Any(l => l.Text == "system 系统") && All<Label>(w.Report).Any(l => l.Text == "material 材料") && All<Label>(w.Report).Any(l => l.Text == "✓")
+                && w.SaveButton.Visible && w.ApplyButton.Visible, "体检单：左边叠画留出盲测波形，右边 system / material 两张卡片和对照表，底部「保存」「立即应用」");
+            Application.DoEvents();
+            Shot(w, Path.Combine(bin, "ui_calib_step4.png"));
+            Console.WriteLine("标定向导（模拟源，四步 + Python 求解）：" + sw.Elapsed.TotalSeconds.ToString("F1") + " s，盲孔 " + herr.ToString("+0.00;-0.00") + " dB，参考孔自回放 " + UndtJson.Num(refRow, "error_db").ToString("+0.00;-0.00") + " dB");
+            var files = new System.Collections.Generic.Queue<string[]>(w.S.Acqs.Select(a => Directory.GetFiles(w.S.Dir, a.Group + "_*.npy").OrderBy(x => x).ToArray()));
+            string dir1 = w.S.Dir, profile = UndtJson.Str(id, "profile_id");
+
+            // 「立即应用到当前仿真」：向导关掉，主工作台按这份档案进标定模式
+            int fr = f.frames;
+            w.Apply();
+            for (int t = 0; t < 40 && !f.calChip.Visible; t++) await Task.Delay(50);
+            Check(f.Wizard == null && f.setup.Cal != null && f.setup.Cal.Id == profile && f.calChip.Visible && f.calChip.Text.StartsWith("已验证") && f.setup.Elements == 16 && !f.setup.HasWedge,
+                "立即应用：向导关闭，工程绑上刚求出的档案、探头换成档案的：" + f.calChip.Text + " / " + (f.Wizard == null) + " " + (f.setup.Cal == null ? "无档案" : f.setup.Cal.Id) + " " + profile + " " + f.setup.Elements + " " + f.setup.HasWedge + " " + f.stateBar.Note);
+            CalibrationProfile cp = f.setup.Cal;
+            // 回放向导的参考孔（块25：Φ3 平底孔深 25，在参考块材料上标的幅值；工件现在是目标件材料，衰减、声速不同，所以只要求落在 0 dB 附近 ±1.5 dB）
+            f.tree.Select(Piece, -1);
+            Set("厚 T", "45");
+            f.setup.Backwall = false;
+            f.Changed();
+            f.tree.Select(Probe, -1);
+            Set("探头 x", "0");
+            f.AddFlaw(Array.IndexOf(WeldFlaw.Kinds, "fbh"));
+            Set("位置 x", "0");
+            Set("直径", "3");
+            Set("倾角", "0");
+            fr = f.frames;
+            Set("位置 z", "25");
+            UndtResult r = await WeldFrame(f, "tfm", fr);
+            double self = r == null ? double.NaN : 20 * Math.Log10(r.PeakValue / r.CalRef);
+            Check(r != null && r.CalRef == cp.Amplitude && Math.Abs(self) < 1.5 && f.stateBar.Readout.StartsWith("峰值（实测参考孔） "), "应用后回放参考孔：0 dB 标尺是档案的实测参考幅值，峰值在 0 dB 附近：" + self.ToString("F2") + " dB / " + f.stateBar.Readout);
+            Check(!f.drawer.Messages.Items.Any(m => m.Text.StartsWith("外推")), "参考孔在验证域里：没有外推消息：" + string.Join(" | ", f.drawer.Messages.Items.Select(m => m.Text)));
+            fr = f.frames;
+            Set("直径", "1");                                       // 比实测过的最小孔（Φ2 留出孔）还小：照算，琥珀外推
+            r = await WeldFrame(f, "tfm", fr);
+            Check(r != null && f.drawer.Messages.Items.Any(m => m.Text.StartsWith("外推") && m.Text.Contains("最小孔径")) && f.calChip.Text.Contains("外推"), "改小孔径：外推告警（照算）：" + f.calChip.Text);
+            double peak = r == null ? 0 : r.PeakValue;
+            string proj = Path.Combine(tmp, "向导标定" + WeldSetup.Ext);
+            f.file = proj;
+            Check(f.SaveProject(false), "保存绑着向导档案的工程");
+            f.NewProject("plate");
+            fr = f.frames;
+            Check(f.OpenFile(proj) == null && f.setup.Cal != null && f.setup.Cal.Sha256 == cp.Sha256, "重新打开：工程自己带着档案快照");
+            r = await WeldFrame(f, "tfm", fr);
+            Check(r != null && Math.Abs(r.PeakValue / peak - 1) < 1e-6, "保存重开一致：峰值 " + (r == null ? 0 : r.PeakValue) + " / " + peak);
+
+            // 导入文件夹：同一批文件、同样的顺序、同一个适配器 → 同样的结论
+            f.OpenCalibWizard(false);
+            w = f.Wizard;
+            await Run(files, false);
+            double herr2 = UndtJson.Num(UndtJson.Arr(UndtJson.Get(w.Doc, "scope_evidence"), "results")[0], "error_db");
+            Check(UndtJson.Str(UndtJson.Get(w.Doc, "identity"), "status") == "validated" && Math.Abs(herr2 - herr) < 0.1 && w.LConn.Text.StartsWith("导入文件夹"),
+                "导入文件夹模式：和直连采集同一个结论（盲孔 " + herr2.ToString("F2") + " / " + herr.ToString("F2") + " dB）");
+            string dir2 = w.S.Dir;
+            w.Close();
+            await Task.Delay(300);
+            Check(f.Wizard == null && System.Diagnostics.Process.GetProcessesByName("TpacGrab").Length == 0, "向导关掉后没有残留的 TpacGrab 进程");
+            foreach (string d in new[] { dir1, dir2 }) if (Directory.Exists(d)) Directory.Delete(d, true);
+            f.UnbindCalibration();
+        }
+        finally
+        {
+            if (f.Wizard != null) f.Wizard.Close();
+            Directory.Delete(tmp, true);
+        }
     }
 }
