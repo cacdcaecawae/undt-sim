@@ -42,20 +42,53 @@ def _to_gain(d, g, warns, what):
     return 1.0 if g is None else _gain(d, g, warns, what)
 
 
+def _gate_slice(n, fs, t0, gate):
+    """时间门 gate = (t_a, t_b)（s，相对触发）→ 样点切片：留第 k 个样点当且仅当 t_a ≤ t0 + k/fs ≤ t_b（闭区间，两端的样点都算门内），
+    只给浮点舍入留 1e-9 的相对余量（t0 + 27/fs 算出来可能比门端多 1 ulp）。C# GateStats、所有门内削波 / 门内统计同一约定。"""
+    a, b = (gate[0] - t0) * fs, (gate[1] - t0) * fs
+    k0 = max(0, int(np.ceil(a - 1e-9 * max(1.0, abs(a)))))
+    k1 = min(n, int(np.floor(b + 1e-9 * max(1.0, abs(b)))) + 1)
+    return slice(k0, max(k0, k1))
+
+
+def _peak_abs(x):
+    """|x| 的最大值；int16 原始帧上 abs(−32768) 会溢出，所以比 max 和 −min。"""
+    return max(float(np.max(x)), -float(np.min(x))) if np.size(x) else 0.0
+
+
 def _clipped(fmc, ta, tb, warns, what):
-    """ta–tb（s）这段里有没有到满刻度 98 % 的采样；load_pastudio 记了 full_scale 才查（只查参与标定的回波段，激励串扰削波不算）。"""
+    """ta–tb（s，闭区间、再与帧上挂的门取交）里有没有到满刻度 98 % 的采样；load_pastudio 记了 full_scale 才查（只查参与标定的回波段，激励串扰削波不算）。"""
     fsc = fmc.meta.get("full_scale") if isinstance(fmc, FMCData) else None
-    k0, k1 = (min(fmc.rf.shape[-1], max(0, int(round((t - fmc.t0) * fmc.fs)))) for t in (ta, tb))
-    if fsc and k1 > k0 and np.abs(fmc.rf[..., k0:k1]).max() >= 0.98 * fsc:
+    n = fmc.rf.shape[-1]
+    s = _gate_slice(n, fmc.fs, fmc.t0, (ta, tb))
+    g = fmc.meta.get("gate") if isinstance(fmc, FMCData) else None
+    if g is not None:
+        sg = _gate_slice(n, fmc.fs, fmc.t0, g)
+        s = slice(max(s.start, sg.start), max(max(s.start, sg.start), min(s.stop, sg.stop)))
+    if fsc and _peak_abs(fmc.rf[..., s]) >= 0.98 * fsc:
         warns.append(f"{what}达到满刻度的 98 %（削波），幅值比和频谱不可信")
 
 
 def _gated(rf, fs, t0, gate):
-    """时间门 gate = (t_a, t_b)（s，相对触发）之外的样点置 0；gate = None 原样返回。实测和模型用同一个门（观测算子的一部分）。"""
+    """时间门 gate = (t_a, t_b)（s，相对触发，闭区间见 _gate_slice）之外的样点置 0；gate = None 原样返回。实测和模型用同一个门（观测算子的一部分）。"""
     if gate is None:
         return rf
-    t = t0 + np.arange(rf.shape[-1]) / fs
-    return np.where((t >= gate[0]) & (t <= gate[1]), rf, 0.0)
+    s = _gate_slice(rf.shape[-1], fs, t0, gate)
+    out = np.zeros(rf.shape, np.result_type(rf, 0.0))
+    out[..., s] = rf[..., s]
+    return out
+
+
+def _rf(d):
+    """一帧 → float64 RF，帧上挂的门（meta["gate"]，undtcal._prep 挂的，不复制原始帧）外置 0。原始帧是 int16（.npy 是内存映射），
+    只在用到的这一帧上转浮点：64 阵元 × 4095 点一帧 float64 是 134 MB，32 帧一起转就是 4.3 GB。"""
+    x = np.array(d.rf, float)                  # 总是复制：下面就地置零
+    g = d.meta.get("gate") if isinstance(d, FMCData) else None
+    if g is not None:
+        s = _gate_slice(x.shape[-1], d.fs, d.t0, g)
+        x[..., :s.start] = 0.0
+        x[..., s.stop:] = 0.0
+    return x
 
 
 def _span(tau, fs, pad=8e-6):
@@ -73,27 +106,58 @@ def _frames(x):
     return [x] if isinstance(x, FMCData) else list(x)
 
 
-def _stack(frames, g, warns, what):
-    """同一位置的重复帧 → 换到增益 g 的 rf (M, N, N, n_t)、fs、t0；各帧的采样率、时间窗、形状必须相同。"""
+def _dc(x):
+    """就地去直流并返回 x：x 必须是自己的副本（_mean_rf 的和、_stack 交给 fn 的逐帧副本），省一帧 float64。"""
+    x -= x.mean(-1, keepdims=True)
+    return x
+
+
+def _same(frames, what):
     d0 = frames[0]
     if any(d.fs != d0.fs or d.t0 != d0.t0 or d.rf.shape != d0.rf.shape for d in frames[1:]):
         raise ValueError(f"{what}：重复帧的采样率、时间窗或形状不一致")
-    return np.stack([np.asarray(d.rf, float) * _to_gain(d, g, warns, what) for d in frames]), d0.fs, d0.t0
+    return d0
+
+
+def _stack(frames, g, warns, what, fn=None):
+    """同一位置的重复帧 → 换到增益 g 的 fn(rf) 叠成 (M, …)、fs、t0；各帧的采样率、时间窗、形状必须相同。
+    逐帧转浮点、逐帧过 fn（裁门、成像）再叠：只叠 fn 的结果，不叠整帧（fn = None 才是整帧 (M, N, N, n_t)，只给小数据用）。"""
+    d0 = _same(frames, what)
+    out = []
+    for d in frames:
+        x = _rf(d)
+        x *= _to_gain(d, g, warns, what)
+        out.append(x if fn is None else fn(x))
+    return np.stack(out), d0.fs, d0.t0
+
+
+def _mean_rf(frames, g, warns, what):
+    """重复帧换到增益 g（None = 不换）后的逐样点平均 (N, N, n_t)：一帧一帧累加，内存里只有一份和、一份当前帧。"""
+    _same(frames, what)
+    s = None
+    for d in frames:
+        x = _rf(d)
+        x *= _to_gain(d, g, warns, what)
+        if s is None:
+            s = x
+        else:
+            s += x
+    s /= len(frames)
+    return s
 
 
 def _mean_frame(x, warns, g=None):
-    """重复帧的线性平均帧（RF 逐样点平均 = 复数图平均，不对包络平均），换到增益 g（默认第一帧的增益）；单帧且不换增益时原样返回。"""
+    """重复帧的线性平均帧（RF 逐样点平均 = 复数图平均，不对包络平均），换到增益 g（默认第一帧的增益）。
+    结果总是新的 float64 帧、门（meta["gate"]）已经加上：原始帧可能是 int16 内存映射。"""
     fr = _frames(x)
     g = fr[0].meta.get("gain_db") if g is None else g
-    if len(fr) == 1 and (g is None or g == fr[0].meta.get("gain_db")):
-        return fr[0]
-    rfs, _, _ = _stack(fr, g, warns, "重复帧")
-    return replace(fr[0], rf=rfs.mean(0), meta=dict(fr[0].meta, gain_db=g, frames=len(fr)))
+    meta = {k: v for k, v in fr[0].meta.items() if k != "gate"}
+    return replace(fr[0], rf=_mean_rf(fr, g, warns, "重复帧"), meta=dict(meta, gain_db=g, frames=len(fr)))
 
 
 def _complex_tfm(rf, fs, t0, tau, fc):
     """imaging.tfm 取包络前的复数像素 Σ_ij v_ij。各帧用同一个 fc 做相位校正插值：算子逐位相同，帧间差分才是线性的。"""
-    a = sfft.ifft(im._hilbert_spec(rf), axis=-1, workers=-1)
+    a = sfft.ifft(im._hilbert_spec(rf), axis=-1, workers=-1, overwrite_x=True)   # 谱是临时的：就地逆变换，少一份两帧大的 complex
     n = rf.shape[0]
     return im._das(a, fs, tau, tau, [(i, j) for i in range(n) for j in range(n)], t0, fc)[0]
 
@@ -458,7 +522,8 @@ def fit_attenuation_backwall(fmc, probe, wedge, part0, T, mode="L", orders=(1, 2
         （1 dB 的耦合差在 2T = 800 mm 上是 0.00125 dB/mm）；用于「系统已冻结、换一批材料」：重耦合几次、各解一次再平均（undtcal.fit）。
     每个 fmc 可以是同一位置的重复帧（线性平均后用）。
 
-    第 m 个回波窗内（各窗等长 n_w、矩形）：实测 E_m,ij(f)，α = 0 的同几何正演 B_m,ij(f)（backwall_fmc，同一窗裁剪），收发对功率和
+    第 m 个回波窗内（矩形、闭区间，实测和模型取同一组样点，再补零到各窗里最长的那个长度）：实测 E_m,ij(f)，α = 0 的同几何正演 B_m,ij(f)
+    （backwall_fmc，同一窗裁剪），收发对功率和
     P_m = Σ_ij |·|²。模型 E = G·S(f)·B·e^{−α(f) L_m,ij}，L 为该收发对在工件里的声程（离轴对的声程差不是常数 2T，逐对按实际声程）：
       z_m(f) = ½ ln(P_m^exp / P_m^sim) = c(f) − α(f) L̄_m(f)，L̄_m = Σ|B_m|² L_m / Σ|B_m|²
     （e^{−2αL} 的功率加权平均取一阶：16 阵元、T = 25 mm 时各对声程散布约 ±1 %，二阶项 < 1e-4 Np）。
@@ -483,7 +548,7 @@ def fit_attenuation_backwall(fmc, probe, wedge, part0, T, mode="L", orders=(1, 2
         if len(echoes) < 2 and not absolute:
             raise ValueError("单板只有一次底面回波：没有第二个声程可比，要么给多次回波 / 阶梯，要么用标定过的整链谱按绝对幅值解（absolute=True）")
     nz = list(noise_rms) if np.ndim(noise_rms) else [noise_rms] * len(echoes)
-    data = [_mean_frame(fr, warns) for fr, _, _ in echoes]
+    data = [_mean_frame(fr, warns) for fr, _, _ in echoes] if stepped else [_mean_frame(echoes[0][0], warns)] * len(echoes)
     fs = data[0].fs
     if any(d.fs != fs for d in data):
         raise ValueError("各次底面回波采集的采样率不同")
@@ -493,21 +558,27 @@ def fit_attenuation_backwall(fmc, probe, wedge, part0, T, mode="L", orders=(1, 2
         nxt = [_bounce(probe, wedge, part0, (n + 1) * t, mode)[0] for _, t, n in echoes]
         pad = min([3 / (probe.bw * probe.f0)] + [0.5 * (q.min() - p[0].max()) for p, q in zip(path, nxt)])
         windows = [(p[0].min() - pad, p[0].max() + pad) for p in path]
-    n_w = max(int(round((b - a) * fs)) for a, b in windows)
+    cuts = []
+    for (_, t, n), d, (a, b) in zip(echoes, data, windows):
+        c = _gate_slice(d.rf.shape[-1], fs, d.t0, (a, b))
+        if (a - d.t0) * fs < -1e-6 or (b - d.t0) * fs > d.rf.shape[-1] - 1 + 1e-6 or c.stop - c.start < 2:
+            raise ValueError(f"T = {t * 1e3:g} mm 第 {n} 次底面回波窗 {a * 1e6:.2f}–{b * 1e6:.2f} µs 超出采集时间窗")
+        cuts.append(c)
+    # 每个回波按它自己的窗（闭区间，同 _gate_slice）在实测和模型上取同一组样点，再都补零到同一 FFT 长度：各窗长短不同时，
+    # 按最长的窗统一截会让短门那一路的模型多出门外的拖尾（实测在门外已置 0），两边就不是同一个观测算子
+    n_w = max(c.stop - c.start for c in cuts)
     P_e, P_s, Lb = [], [], []
-    for (fr, t, n), d, (_, L, _), (a, _), s in zip(echoes, data, path, windows, nz):
-        rf = np.asarray(d.rf, float)
-        k = int(round((a - d.t0) * fs))
-        if k < 0 or k + n_w > rf.shape[-1]:
-            raise ValueError(f"T = {t * 1e3:g} mm 第 {n} 次底面回波窗 {a * 1e6:.2f} µs 起、{n_w} 点超出采集时间窗")
-        _clipped(fr[0], a, a + n_w / fs, warns, f"T = {t * 1e3:g} mm 第 {n} 次底面回波")
-        E = np.fft.rfft(rf[..., k:k + n_w])
-        # 模型只算这一次回波、只算窗前后各一个窗长：回波整个在窗里，不会绕回；频点少几倍
-        m = backwall_fmc(probe, wedge, part_0, t, mode, fs, sfft.next_fast_len(3 * n_w), d.t0 + (k - n_w) / fs, (n,), top_load,
-                         interface)
-        B = np.abs(np.fft.rfft(m[..., n_w:2 * n_w])) ** 2
+    for (fr, t, n), d, (_, L, _), w, c, s in zip(echoes, data, path, windows, cuts, nz):
+        m_ = c.stop - c.start
+        _clipped(fr[0], *w, warns, f"T = {t * 1e3:g} mm 第 {n} 次底面回波")
+        E = np.fft.rfft(np.asarray(d.rf, float)[..., c], n=n_w)
+        # 模型只算这一次回波、只算窗前后各一个窗长（至少 4 个脉宽）：回波整个在算的这段里，不会绕回；频点少几倍
+        pad = max(m_, int(np.ceil(4 * fs / (probe.bw * probe.f0))))
+        m = backwall_fmc(probe, wedge, part_0, t, mode, fs, sfft.next_fast_len(m_ + 2 * pad), d.t0 + (c.start - pad) / fs, (n,),
+                         top_load, interface)
+        B = np.abs(np.fft.rfft(m[..., pad:pad + m_], n=n_w)) ** 2
         g2 = _gain(d, ref_gain_db, warns, f"T = {t * 1e3:g} mm 的采集") ** 2 if stepped or absolute else 1.0
-        noise = 0 if s is None else rf.shape[0] * rf.shape[1] * n_w * s ** 2 / len(fr)   # 平均帧里噪声功率 1/M
+        noise = 0 if s is None else d.rf.shape[0] * d.rf.shape[1] * m_ * s ** 2 / len(fr)   # 平均帧里噪声功率 1/M
         P_e.append(((np.abs(E) ** 2).sum((0, 1)) - noise) * g2)
         P_s.append(B.sum((0, 1)))
         Lb.append((B * L[..., None]).sum((0, 1)) / np.maximum(P_s[-1], 1e-300))
@@ -706,7 +777,7 @@ def _flaw_spectra(shots, means, models, part0, mode, band_db, fix_n, gate=1.0, n
         E = np.abs(np.fft.rfft(_gate(np.asarray(fm.rf, float), fs, fm.t0, t_ij, n_w))) ** 2
         fr = _frames(s.fmc)
         if len(fr) >= 2:      # 重复帧：平均帧里还剩 1/M 份噪声功率，由帧间差分估出来扣掉（低信噪比的深孔不再被噪声抬高、α 不偏低）
-            Am = np.fft.rfft(_gate(_stack(fr, fm.meta.get("gain_db"), [], "重复帧")[0], fs, fm.t0, t_ij, n_w))
+            Am = np.fft.rfft(_stack(fr, fm.meta.get("gain_db"), [], "重复帧", lambda x: _gate(x, fs, fm.t0, t_ij, n_w))[0])
             E = E - (np.abs(Am - Am.mean(0)) ** 2).sum(0) / (len(fr) - 1) / len(fr)
         E = E * m["scale"] ** 2
         B = np.abs(np.fft.rfft(_gate(m["rf0"], fs, m["t0"], t_ij, n_w))) ** 2
@@ -1196,28 +1267,25 @@ def fit_grain_noise(fmc, probe, wedge, part, T, ref_flaw, noise_roi, electronic_
         groups = ([ref] if ref_background else []) + groups
         if not groups:
             raise ValueError("没有母材背景位置")
-        rf_ref, fs, t0 = _stack(ref, g0, warns, "参考位置")
-        rf_ref = rf_ref - rf_ref.mean(-1, keepdims=True)
+        fs = ref[0].fs
+        m_ref = _dc(_mean_rf(ref, g0, warns, "参考位置"))   # 各帧去直流后的平均 = 平均帧去直流（线性）
         _clipped(ref[0], *reader.t_range, warns, "参考缺陷 / ROI 段")
-        a_exp = reader.peak(rf_ref.mean(0), fs, t0)
+        a_exp = reader.peak(m_ref, fs, ref[0].t0)
     n = np.array(reader.n, float)
     pos = []
     for l, frames in enumerate(groups):
-        if ref_background and l == 0:
-            rfs, fs_l, t0_l = rf_ref, fs, t0
-        else:
-            rfs, fs_l, t0_l = _stack(frames, g0, warns, f"背景位置 {l}")
-            rfs = rfs - rfs.mean(-1, keepdims=True)
-        n_t = rfs.shape[-1]
+        # 一个位置一个位置、一帧一帧地流过：内存里只有平均帧、当前帧和各帧的 ROI 复数像素，不叠整组原始帧
+        mean = m_ref if ref_background and l == 0 else _dc(_mean_rf(frames, g0, warns, f"背景位置 {l}"))
+        fs_l, t0_l, n_t, M = frames[0].fs, frames[0].t0, mean.shape[-1], len(frames)
         if reader.t_range[0] < t0_l or reader.t_range[1] > t0_l + (n_t - 1) / fs_l:
             warns.append(f"背景位置 {l}：ROI / 缺陷框的回波时刻超出时间窗，窗外按 0 成像，背景会偏低")
-        fc = im._fc(im._hilbert_spec(rfs.mean(0)), fs_l)
-        Z = np.stack([reader.complex_rois(r, fs_l, t0_l, fc) for r in rfs])
-        if len(rfs) >= 2:
+        fc = im._fc(im._hilbert_spec(mean), fs_l)
+        Z = _stack(frames, g0, [], f"背景位置 {l}", lambda x: reader.complex_rois(_dc(x), fs_l, t0_l, fc))[0]
+        if M >= 2:
             p_w = reader.noise(n_t, fs_l, t0_l, fc, 1.0)        # 单位白噪声经同一算子的图像功率：式 (7) 的分母
             rn = estimate_random_noise(Z, regions=reader.slices, p_white=p_w)
             warns += [f"背景位置 {l}：{w}" for w in rn.warnings]
-            pos.append(dict(frames=len(rfs), p_tot=rn.p_frames, p_noise=rn.p_rand_img_single, p_white=p_w,
+            pos.append(dict(frames=M, p_tot=rn.p_frames, p_noise=rn.p_rand_img_single, p_white=p_w,
                             p_stable=rn.p_stable, noise_source="repeat_frames", independent=rn.independent, image=rn.mean_image))
         else:
             z2 = np.abs(Z[0]) ** 2
@@ -1307,17 +1375,32 @@ def _grain_model(reader, probe, wedge, part, mode, rois, ref_flaw, eta0, seeds, 
 
 # ---------------------------------------------------------------- 系统体检：RF 噪底表、声速与零点、增益线性、延迟窗对时
 
-def estimate_rf_noise(frames):
+def estimate_rf_noise(frames, gate=None):
     """同一位置、同一增益原地连采的 M ≥ 2 帧 → 这档增益下的单帧 RF 随机噪声 rms（ADC 计数，不换增益）。
     帧间差分把回波、晶粒、固定串扰全部消掉，整条记录都能用：σ² = Σ_m ⟨(r_m − r̄)²⟩ / (M − 1)；任何一帧削波（≥ 98 % 满刻度）的样点不算
-    （削波处噪声被压掉）。输入端噪声随增益同比例变、ADC 量化噪声不变，所以按增益档分开存，用 noise_at 查表，不按一个值外推。"""
+    （削波处噪声被压掉）。输入端噪声随增益同比例变、ADC 量化噪声不变，所以按增益档分开存，用 noise_at 查表，不按一个值外推。
+    gate = (t_a, t_b)：只用门里（闭区间，_gate_slice）的样点——门外的激励串扰、台阶面、别的回波不进噪底。
+    两遍流式（先和、再离差平方和，求和顺序同整组叠起来算），内存里只有一份均值、一份离差和、当前一帧，原始帧保持 int16。"""
     fr = _frames(frames)
     if len(fr) < 2 or len({f.meta.get("gain_db") for f in fr}) > 1:
         raise ValueError("RF 噪底要同一增益下原地连采的 ≥ 2 帧")
-    x = np.stack([np.asarray(f.rf, float) for f in fr])
+    d0 = _same(fr, "RF 噪底")
+    s = slice(None) if gate is None else _gate_slice(d0.rf.shape[-1], d0.fs, d0.t0, gate)
     fsc = fr[0].meta.get("full_scale")
-    ok = np.all(np.abs(x) < 0.98 * fsc, 0) if fsc else np.ones(x.shape[1:], bool)
-    d2 = ((x - x.mean(0)) ** 2).sum(0) / (len(fr) - 1)
+    mean, ok = 0.0, True
+    for f in fr:
+        x = np.asarray(f.rf[..., s], float)
+        mean = mean + x
+        if fsc:
+            ok = ok & (np.abs(x) < 0.98 * fsc)
+    mean = mean / len(fr)
+    ok = np.broadcast_to(ok, mean.shape)
+    if not ok.any():
+        raise ValueError(f"RF 噪底：门 {gate} 里没有可用样点（门不在采集窗里，或全部削波）")
+    d2 = 0.0
+    for f in fr:
+        d2 = d2 + (np.asarray(f.rf[..., s], float) - mean) ** 2
+    d2 = d2 / (len(fr) - 1)
     return dict(gain_db=fr[0].meta.get("gain_db"), rms=float(np.sqrt(d2[ok].mean())), frames=len(fr), n_samples=int(ok.sum()))
 
 
@@ -1405,7 +1488,7 @@ def check_gain_linearity(shots, gate=None, tol_db=0.5, max_lag=1.0):
         d = _mean_frame(fr, [])
         seg.append(_gated(np.asarray(d.rf, float) - np.asarray(d.rf, float).mean(-1, keepdims=True), d.fs, d.t0, gate))
         fsc = d.meta.get("full_scale")
-        clip.append(bool(fsc and any(np.abs(_gated(np.asarray(f.rf, float), f.fs, f.t0, gate)).max() >= 0.98 * fsc for f in _frames(fr))))
+        clip.append(bool(fsc and any(np.abs(_gated(_rf(f), f.fs, f.t0, gate)).max() >= 0.98 * fsc for f in _frames(fr))))
     steps = []
     for k in range(len(shots) - 1):
         lo, hi, dg = seg[k], seg[k + 1], shots[k + 1][1] - shots[k][1]
@@ -1510,14 +1593,15 @@ def _calibrate_ref(ref, probe, wedge, part, mode, rep, ref_gain_db, box=4e-3):
     x, flaw, gate = (tuple(ref) + (None,))[:3]
     fr = _frames(x)
     g = fr[0].meta.get("gain_db")
-    rfs, fs, t0 = _stack(fr, g, rep.warnings, "参考反射体")
+    d0 = _same(fr, "参考反射体")
+    fs, t0 = d0.fs, d0.t0
     cx, cz = flaw.center
     tb = im.tof(probe, wedge, part, _grid(cx - box, cx + box, cz - box, cz + box, 1e-3), mode)
     pad = 5 / (probe.bw * probe.f0)
     ta, tb_ = (2 * tb.min() - pad, 2 * tb.max() + pad) if gate is None else (max(gate[0], 2 * tb.min() - pad), min(gate[1], 2 * tb.max() + pad))
-    k0 = max(0, int(np.floor((ta - t0) * fs)))    # 模型只算这一段：门就是这段的两端，实测和模型同一个
-    k1 = min(rfs.shape[-1], int(np.ceil((tb_ - t0) * fs)))
-    seg = rfs[..., k0:k1]
+    s = _gate_slice(d0.rf.shape[-1], fs, t0, (ta, tb_))   # 模型只算这一段：门（闭区间）就是这段的两端，实测和模型同一个
+    k0, k1 = s.start, s.stop
+    seg = _stack(fr, g, rep.warnings, "参考反射体", lambda x: x[..., s])[0]     # 逐帧只留门里这一段
     crop = FMCData(seg.mean(0), fs, t0 + k0 / fs, meta=dict(gain_db=g))
     kw = {}
     A = (np.abs(np.fft.rfft(crop.rf)) ** 2).sum((0, 1))

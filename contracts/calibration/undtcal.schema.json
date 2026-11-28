@@ -44,6 +44,7 @@
             "probe_id": {"type": "string", "minLength": 1},
             "probe": {"type": "object", "required": ["n_el", "pitch", "width", "f0", "bw", "wedge_deg", "height", "x_center"]},
             "wedge": {"type": ["object", "null"]},
+            "first_element": {"type": "integer", "minimum": 0, "description": "探头上起始阵元号（缺省 0）：S_cal 是这一段阵元的；换一段阵元就是换 system。"},
             "excitation": {"type": "string"},
             "filter": {"type": ["string", "object"]},
             "fs_hz": {"type": "number", "exclusiveMinimum": 0},
@@ -111,6 +112,7 @@
             "feature": {"type": "object", "description": "参考反射体的几何（清单里的 feature 原样）：回放它应落在 0 dB。"},
             "amplitude": {"type": "number", "exclusiveMinimum": 0, "description": "冻结的实测参考幅值（重耦合各次的平均）：实测参考 dB = 20 lg(A / amplitude)。"},
             "reading": {"type": "object", "required": ["operator", "view", "box_m", "step_m"]},
+            "attenuation": {"type": ["object", "null"], "description": "标 S_cal 时参考材料用的衰减从哪来：method、status、alpha_np_per_m、sigma_np_per_m、参考孔往返声程 path_m、independent（有不靠 S_cal 的独立观测——≥ 3 个深度的孔谱比、≥ 2 个厚度的阶梯底波或独立表征的界面——且 identified）。independent 不是 true（或没有这一项）时，沿用这个 system 的另一批材料的单次底波绝对法衰减只能是 apparent_only。"},
             "normalization": {"type": "string"},
             "fsh_mapping": {"type": ["object", "null"], "description": "台架实测验证过的 %FSH 映射；未验证留 null，不从 ADC 位数猜。"},
             "status": {"$ref": "#/$defs/status"}

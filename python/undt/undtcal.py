@@ -29,8 +29,8 @@ import numpy as np
 
 from . import imaging as im
 from .data import FMCData
-from .expcal import (NP_M_TO_DB_MM, FlawShot, _bounce, _complex_tfm, _flaw_paths, _gated, _grid, _mean_frame, _peak, _span, _stack,
-                     _with_att, calibrate_environment, check_gain_linearity, check_window_timing, echo_delay, estimate_rf_noise,
+from .expcal import (NP_M_TO_DB_MM, FlawShot, _bounce, _complex_tfm, _dc, _flaw_paths, _gate_slice, _gated, _grid, _mean_frame, _mean_rf,
+                     _peak, _peak_abs, _span, _stack, _with_att, calibrate_environment, check_gain_linearity, check_window_timing, echo_delay, estimate_rf_noise,
                      fit_attenuation_backwall, fit_attenuation_flaws, fit_grain_noise, fit_velocity, noise_at, tfm_noise_power)
 from .forward import simulate_fmc
 from .materials import DB_PER_NP, Material
@@ -166,10 +166,37 @@ _NEED = dict(sdh=("center_m", "radius_m"), fbh=("center_m", "diameter_m"), backw
              roi=("rois_m",))
 
 
+def _boxes(fe):
+    """特征在探头坐标里的空间范围 [(x0, x1, z0, z1)]：孔 = 中心 ± 半径 / 半直径，底面 / 平面 = 那个深度的整条线，背景 = 各框；echo、air 没有几何（None）。"""
+    if fe["kind"] in HOLES:
+        (x, z), a = fe["center_m"], fe.get("radius_m", fe.get("diameter_m", 0.0) / 2)
+        return [(x - a, x + a, z - a, z + a)]
+    if fe["kind"] in PLANES:
+        d = fe.get("thickness_m", fe.get("depth_m"))
+        return [(-np.inf, np.inf, d, d)]
+    return [tuple(r) for r in fe["rois_m"]] if fe["kind"] == "roi" else None
+
+
+def _overlap(a, b):
+    """两条观测（同一份数据或同一位置上）是不是读了同一段声学数据：都有显式门时比门（背景框的门只是框回波时段的包络，不算），
+    都有几何时比几何；哪一维相交都算重叠，哪一维都比不了也算（宁可误拦）。闭区间。
+    shortcut: 没给门的孔不按预测到时比时间段——同一帧里两个空间上分开、到时却重叠的孔，参考孔的 S(f) 拟合段里会混进另一个孔的回波，
+    这里查不出来；要查时按 _arrival 的到时 ± 读数框半宽补一维。"""
+    ga, gb = (o.get("gate_s") if o["feature"]["kind"] != "roi" else None for o in (a, b))
+    ba, bb = _boxes(a["feature"]), _boxes(b["feature"])
+    if ga and gb and ga[0] <= gb[1] and gb[0] <= ga[1]:
+        return True
+    if ba and bb and any(p[0] <= q[1] and q[0] <= p[1] and p[2] <= q[3] and q[2] <= p[3] for p in ba for q in bb):
+        return True
+    return not ((ga and gb) or (ba and bb))
+
+
 def check_undtset(doc):
     """.undtset.json 的语义校验（结构由 Schema 管）：编号唯一、引用能解析（材料、采集组、记录）、观测的 role 与特征类型相符、
     拟合集至多一个参考孔特征且在参考材料上（多条 = 重耦合）、remount 观测确有另一次安装、线性度 / 对时观测成组、平底孔要阵元长度 > 0、
-    留出隔离（同一个物理特征 feature_id 不能既在 fit / qc 又在 holdout；拟合用的背景框不能盖住同一采集组里的留出孔）。"""
+    留出隔离（同一个 feature_id 不能既在 fit / qc 又在 holdout；盲测和拟合 / 质控观测共用记录、文件内容相同或在同一试块同一位置时，
+    门或几何不能相交——同一帧里互不重叠的独立 ROI 照样可以分开用，同一帧同一个门换个 feature_id 冒充盲孔不行）、采集配置的
+    element_offset 与 setup.first_element 一致。"""
     errs, st = [], doc["setup"]
     for key, items in (("record_id", doc["records"]), ("group_id", doc["acquisition_groups"]),
                        ("observation_id", doc["observations"]), ("material_id", doc["materials"])):
@@ -229,14 +256,27 @@ def check_undtset(doc):
     both = {o["feature_id"] for o in obs if o["split"] != "holdout"} & {o["feature_id"] for o in obs if o["split"] == "holdout"}
     if both:
         errs.append(f"特征 {sorted(both)} 既用于拟合又用于盲测：留出单位是物理孔 / 位置")
-    for o in obs:
-        if o["split"] == "holdout" or o["role"] != "background" or "rois_m" not in o["feature"]:
-            continue
-        for h in obs:
-            c = h["feature"].get("center_m")
-            if h["split"] == "holdout" and h["group_id"] == o["group_id"] and c is not None and any(
-                    r[0] <= c[0] <= r[1] and r[2] <= c[1] <= r[3] for r in o["feature"]["rois_m"]):
-                errs.append(f"拟合背景 {o['observation_id']} 的框盖住了同一采集组里的盲孔 {h['observation_id']}")
+    # 换个 feature_id 不算新孔：盲测和拟合 / 质控读的是同一份数据（记录或内容哈希相同）或同一试块同一位置，而且声学特征重叠，就是泄漏
+    sha = {r["record_id"]: r["sha256"] for r in doc["records"]}
+
+    def data(o):                                       # 悬空的记录、采集组上面已经报错，这里不算「同一份数据 / 同一位置」
+        return {sha[i] for i in (o.get("records") or [r["record_id"] for r in doc["records"] if r["group_id"] == o["group_id"]])
+                if i in sha}
+
+    def place(o):
+        g = groups.get(o["group_id"])
+        return None if g is None else (g["specimen_id"], g["position_id"])
+
+    for h in (o for o in obs if o["split"] == "holdout"):
+        for o in (o for o in obs if o["split"] != "holdout"):
+            same = data(h) & data(o)
+            if (same or place(h) is not None and place(h) == place(o)) and _overlap(o, h):
+                errs.append(f"盲测 {h['observation_id']} 和拟合 / 质控 {o['observation_id']} 读的是"
+                            f"{'同一份数据' if same else '同一试块同一位置'}里重叠的声学特征（门相交或几何相交）：留出单位是物理特征")
+    for r in doc["records"]:
+        off = (r.get("config") or {}).get("element_offset")
+        if off is not None and off != st.get("first_element", 0):
+            errs.append(f"记录 {r['record_id']}：采集配置的起始阵元 element_offset = {off}，setup.first_element = {st.get('first_element', 0)}")
     refs = {o["feature_id"] for o in obs if o["role"] == "reference" and o["split"] == "fit"}
     if len(refs) > 1:
         errs.append(f"拟合集至多一个参考孔特征（同一特征的多条观测是重耦合），现在 {sorted(refs)}")
@@ -264,14 +304,15 @@ def read_manifest(path):
     return doc, path.parent, _sha256_file(path)
 
 
-def _load_record(rec, base, cache):
-    """一个记录 → FMCData（参考增益之前，gain_db = 模拟 + 数字）。文件 SHA-256、采样率、首样本时刻、编码与清单逐项核对，冲突报错不静默覆盖。"""
-    if rec["record_id"] in cache:
-        return cache[rec["record_id"]]
+def _load_record(rec, base, cache, first_element=0):
+    """一个记录 → FMCData（参考增益之前，gain_db = 模拟 + 数字；rf 是原始 int16，.npy / .bin 是内存映射）。文件 SHA-256、采样率、
+    首样本时刻、编码、探头上的起始阵元（文件头 element_offset + 子孔径起点 = setup.first_element）与清单逐项核对，冲突报错不静默覆盖。
+    cache 只记「这个记录核对过了」：不缓存原始帧（现场 64 阵元 × 4095 点 × 32 帧 × 8 个位置 int16 就有 8 GiB），每次用到重新映射，
+    用完随这一组的计算一起释放。shortcut: .mat 不能内存映射，一帧 int16 整个读进内存；大数据集先用 python -m undt.pastudio to-npy 转。"""
     path = base / rec["path"]
     if rec["format"] == "tpacrec":
         raise NotImplementedError(f"{rec['path']}：.tpacrec 录播解码还没做（要先与 PaStudio 官方读回逐帧对拍）")
-    if _sha256_file(path) != rec["sha256"]:
+    if rec["record_id"] not in cache and _sha256_file(path) != rec["sha256"]:
         raise ValueError(f"{rec['path']}：SHA-256 与清单不符")
     if rec["tcg_on_rf"]:
         raise ValueError(f"{rec['path']}：TCG / TVG 作用在原始 RF 上，不能用于标定")
@@ -292,10 +333,13 @@ def _load_record(rec, base, cache):
         errs.append("uint16 要先用能区分 Tx/Rx 的已知样本核实偏移二进制（encoding.offset_verified），不默认减 2^(B−1)")
     if rec["frames"] != [0, 0]:
         errs.append(f"单帧导出的有效帧范围只能是 [0, 0]，清单是 {rec['frames']}")
+    e0 = int(d.meta["header"].get("element_offset", 0)) + d.meta["elements"][0]
+    if e0 != first_element:
+        errs.append(f"起始阵元 文件 {e0} / 清单 setup.first_element {first_element}（探头上的另一段阵元，几何对不上）")
     if errs:
         raise ValueError(f"{rec['path']}：文件头与清单冲突：" + "；".join(errs))
     d.meta.update(record_id=rec["record_id"], averaging=rec["averaging"])
-    cache[rec["record_id"]] = d
+    cache[rec["record_id"]] = True
     return d
 
 
@@ -303,7 +347,7 @@ def _frames_of(man, base, o, cache):
     """观测引用的帧（默认它所在采集组的全部记录，按清单顺序）：同一组 = 同一安装、同一位置的原地重复帧。"""
     ids = o.get("records") or [r["record_id"] for r in man["records"] if r["group_id"] == o["group_id"]]
     recs = {r["record_id"]: r for r in man["records"]}
-    return [_load_record(recs[i], base, cache) for i in ids]
+    return [_load_record(recs[i], base, cache, man["setup"].get("first_element", 0)) for i in ids]
 
 
 def _flaw(fe):
@@ -344,7 +388,8 @@ def _half_t(probe, rd, vel, L, c):
 def _prep(o, fr, probe, wedge, part, mode, rd, vel, warns, reject=True):
     """一条观测 → 时间门、读数框、缺陷对象、预测到时。gate：要同时加在实测和模型上的门（显式 gate_s，或被侧壁护栏线收紧了的自动门；
     None = 不加，各算法按预测到时 + 脉宽自己开窗）；window：削波检查用的时段（显式门、自动门、背景框的回波时段）。
-    reject：window 里任何一帧削波（≥ 98 % 满刻度）就拒收——只查门内，门外后方的台阶面 / 底波削波是正常的。要加门的把各帧门外置 0。"""
+    reject：window 里任何一帧削波（≥ 98 % 满刻度）就拒收——只查门内（闭区间，expcal._gate_slice），门外后方的台阶面 / 底波削波是正常的。
+    要加门的把门挂在各帧的 meta["gate"] 上（expcal._rf 转浮点时门外置 0），不复制原始帧。"""
     fe, oid, c = o["feature"], o["observation_id"], part.c(mode)
     p = dict(o=o, fe=fe, flaw=None, box=None, t_ij=None, path=None, half=None)
     gate = tuple(o["gate_s"]) if "gate_s" in o else None
@@ -374,11 +419,11 @@ def _prep(o, fr, probe, wedge, part, mode, rd, vel, warns, reject=True):
     if reject and win is not None:
         for d in fr:
             fsc = d.meta.get("full_scale")
-            if fsc and np.abs(_gated(np.asarray(d.rf, float), d.fs, d.t0, win)).max() >= 0.98 * fsc:
+            if fsc and _peak_abs(d.rf[..., _gate_slice(d.rf.shape[-1], d.fs, d.t0, win)]) >= 0.98 * fsc:
                 raise ValueError(f"观测 {oid}：门内（{win[0] * 1e6:.1f}–{win[1] * 1e6:.1f} µs）削波（≥ 98 % 满刻度），幅值和频谱不可信，"
                                  f"降增益重采（记录 {d.meta.get('record_id')}）")
-    if gate is not None:
-        fr = [replace(d, rf=_gated(np.asarray(d.rf, float), d.fs, d.t0, gate)) for d in fr]
+    if gate is not None:                               # 门只挂在帧上（expcal._rf 用到时才置 0），不复制原始帧
+        fr = [replace(d, meta=dict(d.meta, gate=gate)) for d in fr]
     p.update(frames=fr, gate=gate, window=win)
     return p
 
@@ -418,19 +463,62 @@ def _paths(probe, wedge, part, mode, pts):
     return 2 * ray["r2"], np.degrees(np.arcsin(np.clip(ray["sin2"], -1, 1)))
 
 
-def _noise_table(obs, frames, strict):
+def _extent(fe, probe, wedge, part, mode):
+    """一个特征 → (往返声程, 折射角, 类型, 孔径)：验证域用。孔给中心的声程、角度和类型；底面 / 平面只给声程（底面另记类型）；背景框给四角。"""
+    if fe["kind"] in HOLES:
+        pa = _paths(probe, wedge, part, mode, np.array([fe["center_m"]], float))
+        return [pa[0][0]], [pa[1][0]], fe["kind"], fe.get("diameter_m", 2 * fe.get("radius_m", 0))
+    if fe["kind"] in PLANES:
+        return [_arrival(fe, probe, wedge, part, mode)[1]], [], "backwall" if fe["kind"] == "backwall" else None, None
+    if fe["kind"] == "roi":
+        pa = _paths(probe, wedge, part, mode, np.array([[x, z] for q in fe["rois_m"] for x in q[:2] for z in q[2:]]))
+        return list(pa[0]), list(pa[1]), None, None
+    return [], [], None, None
+
+
+def _scope(items, *bases):
+    """[_extent(…)]，并上已有的验证域 bases → path_m、angles_deg、flaw_types、flaw_size_m（各取最小到最大）。"""
+    path = [x for e in items for x in e[0]] + [x for b in bases for x in b["path_m"]]
+    ang = [x for e in items for x in e[1]] + [x for b in bases for x in b["angles_deg"]]
+    sizes = [e[3] for e in items if e[3] is not None] + [x for b in bases for x in b["flaw_size_m"] or []]
+    return dict(path_m=[min(path), max(path)] if path else [0.0, 0.0], angles_deg=[min(ang), max(ang)] if ang else [0.0, 0.0],
+                flaw_types=sorted({e[2] for e in items if e[2]} | {k for b in bases for k in b["flaw_types"]}),
+                flaw_size_m=[min(sizes), max(sizes)] if sizes else None)
+
+
+# 不依赖 S_cal 的衰减口径：跨深度谱比、阶梯首次底波、独立表征界面的多次底波（c(f) 吸收系统函数）
+_INDEPENDENT = ("spectral_ratio", "stepped_first_echo", "known_interface")
+
+
+def _ref_attenuation(rep, part, mode, path):
+    """标 S_cal 时参考材料用的 mode 波衰减从哪来、多准：method / status / α、σ（Np/m）、参考孔往返声程 path_m、independent
+    （有不靠 S_cal 的独立观测且 identified）。没有衰减观测时是手册值：S_cal 会把手册值的误差吃进去，换批次的单次底波绝对法就只是表观值。"""
+    a = next((x for x in reversed(rep.attenuation) if x.mode == mode), None)
+    return dict(method=a.method if a else "handbook", status=a.status if a else "fixed_prior",
+                alpha_np_per_m=(part.att_l if mode == "L" else part.att_t) / NP_M_TO_DB_MM,
+                sigma_np_per_m=a.sigma_alpha / NP_M_TO_DB_MM if a else None, path_m=float(path),
+                independent=bool(a is not None and a.status == "identified" and a.method in _INDEPENDENT))
+
+
+def _noise_table(obs, frames, strict, warns):
     """各增益档的单帧 RF 噪底表 [{gain_db, rms, frames, n_samples}]（estimate_rf_noise）。strict：role = noise 的观测，必须是原地重复帧；
-    否则（清单里没有 noise 观测）退而用拟合集里所有原地连采 ≥ 2 帧的采集组——强回波处的触发抖动会把它抬高，所以只是兜底。"""
+    否则（清单里没有 noise 观测）退而用拟合集里所有原地连采 ≥ 2 帧的采集组——强回波处的触发抖动会把它抬高，所以只是兜底。
+    观测带显式门 gate_s 时只累加门里的样点（门外的激励串扰、台阶面、别的回波不进噪底）。门里帧间差分全是 0 的（噪声不到 1 LSB，
+    量化分辨不了）这档估不了，不进表、消息里写原因——0 进了表，查表外推（对数）就坏了。"""
     by, seen = {}, set()
     for o in obs:
         if o["group_id"] in seen:
             continue
         seen.add(o["group_id"])
         try:
-            e = estimate_rf_noise(frames(o))
-        except ValueError:
+            e = estimate_rf_noise(frames(o), o.get("gate_s"))
+        except ValueError as err:
             if strict:
-                raise ValueError(f"观测 {o['observation_id']}（role = noise）要同一增益下原地连采的 ≥ 2 帧") from None
+                raise ValueError(f"观测 {o['observation_id']}（role = noise）：{err}") from None
+            continue
+        if not e["rms"] > 0:
+            warns.append(f"观测 {o['observation_id']}：{e['gain_db']:g} dB 档门里的帧间差分全是 0（噪声不到 1 LSB），这档噪底估不了，"
+                         "不进噪底表；要这档的噪底就加增益重采，或把门放到有回波、能抖动量化的地方")
             continue
         by.setdefault(e["gain_db"], []).append(e)
     return [dict(gain_db=g, rms=float(np.sqrt(sum(e["rms"] ** 2 * e["n_samples"] for e in v) / sum(e["n_samples"] for e in v))),
@@ -496,8 +584,8 @@ def _level_db(p, probe, wedge, part, mode, rd, G):
 
 
 def _import_system(path, st, probe):
-    """已发布档案的 system 节 → 快照里的系统（原样带着，publish 时一字不改地写回去，哈希不变）。探头、楔块、参考增益必须和清单一致：
-    换探头 / 楔块 / 激励就是换 system，要重新标，不把旧实测谱挪到新探头上。"""
+    """已发布档案的 system 节 → 快照里的系统（原样带着，publish 时一字不改地写回去，哈希不变）。探头（几何 + 探头上的起始阵元段
+    first_element）、楔块（有无和材料）、仪器、激励、参考增益必须和清单一致：换任何一样就是换 system，要重新标，不把旧实测谱挪过去。"""
     doc = _load(path)
     errs = schema_errors(doc, load_schema("undtcal")) + check_undtcal(doc)
     if errs:
@@ -506,13 +594,20 @@ def _import_system(path, st, probe):
     a, ch, ar, nz = s["acquisition"], s["chain_response"], s["amplitude_reference"], s["noise"]
     diff = [k for k in ("n_el", "pitch", "width", "f0", "bw", "wedge_deg", "height", "elevation")
             if abs(a["probe"].get(k, 0) - getattr(probe, k)) > 1e-9 * max(1.0, abs(getattr(probe, k)))]
-    if diff or (a["wedge"] is None) != (st["wedge"] is None) or a["ref_gain_db"] != st["ref_gain_db"]:
-        raise ValueError(f"清单的探头 / 楔块 / 参考增益和档案的 system 不一致（{'、'.join(diff) or 'wedge / ref_gain_db'}）：这是另一套系统，要重新标")
+    wa, wb = _material(a["wedge"]), _material(st["wedge"])
+    if (wa is None) != (wb is None) or (wa is not None and replace(wa, name="") != replace(wb, name="")):
+        diff.append("楔块材料")
+    diff += [what for what, x, y in (("起始阵元 first_element", a.get("first_element", 0), st.get("first_element", 0)),
+                                     ("仪器 instrument", a["instrument"], st.get("instrument", "unknown")),
+                                     ("激励 excitation", a["excitation"], st.get("excitation", "unknown")),
+                                     ("参考增益 ref_gain_db", a["ref_gain_db"], st["ref_gain_db"])) if x != y]
+    if diff:
+        raise ValueError(f"清单和档案的 system 不一致（{'、'.join(diff)}）：这是另一套系统，要重新标")
     return dict(source="imported", system_id=s["system_id"], published=s,
                 probe=dict(f_hz=ch["f_hz"], re=ch["re"], im=ch["im"], interp_delay=ch["interp_delay_s"], fs_hz=ch["fs_hz"], n_t=ch["n_t"]),
                 t_zero=dict(value=a["t_zero_s"].get("by_kind"), sigma=a["t_zero_s"]["sigma"], status=a["t_zero_s"]["status"]),
                 reference=dict(observation_id=ar["reference_id"], feature=ar.get("feature"), amplitude=ar["amplitude"],
-                               material_id=ar.get("material_id"), box_m=ar["reading"]["box_m"]),
+                               material_id=ar.get("material_id"), box_m=ar["reading"]["box_m"], attenuation=ar.get("attenuation")),
                 acquisition={k: a[k] for k in ("fs_hz", "gain_analog_db", "gain_digital_db", "filter", "averaging", "channel_mask")},
                 noise=dict(by_gain=nz["by_gain"], equiv_gain_db=nz.get("equiv_gain_db"), noise_rms_rf_equiv=nz["noise_rms_rf_equiv"]["value"],
                            noise_rms_air=None, p_rand_img_single=nz["p_rand_img_single"]["value"], rois=nz["noise_rms_rf_equiv"]["roi_m"]),
@@ -564,7 +659,7 @@ def fit(manifest, out=None, system=None, fix_n="manifest"):
         return _prep(o, frames(o), probe, wedge, part, mode, rd, vel, warns, reject)
 
     # ---- ① 系统体检
-    table = _noise_table(sel("noise") or [o for o in use if o["role"] != "air"], frames, bool(sel("noise")))
+    table = _noise_table(sel("noise") or [o for o in use if o["role"] != "air"], frames, bool(sel("noise")), warns)
     checks = dict(gain_linearity=None, window_timing=None)
     for role in ("linearity", "timing"):
         obs = [o for o in sel(role) if o["feature_id"] == sel(role)[0]["feature_id"]] if sel(role) else []
@@ -587,8 +682,9 @@ def fit(manifest, out=None, system=None, fix_n="manifest"):
     air = frames(air[0])[0] if air else None
     gkw = dict(T=st.get("thickness_m"), seeds=tuple(gr["seeds"]), step=gr["step_m"], per_cell=gr["per_cell"], eta0=gr["eta0_per_m"])
 
-    def fit_material(mid, cal, tz):
-        """一种材料。cal = None：同时标系统（这种材料上有参考孔）；否则系统已冻结（cal 是标过的探头，tz 是系统零点），只标材料。"""
+    def fit_material(mid, cal, tz, ref_att=None):
+        """一种材料。cal = None：同时标系统（这种材料上有参考孔）；否则系统已冻结（cal 是标过的探头，tz 是系统零点，ref_att 是系统里记的
+        参考材料衰减的辨识来源），只标材料。"""
         nom = nominal(mid)
         vel = _velocity([prep(o, nom, None) for o in sel("velocity", mid)], probe, nom, mode,
                         None if tz is None else tz["value"], None if tz is None else tz["sigma"], warns)
@@ -643,7 +739,7 @@ def fit(manifest, out=None, system=None, fix_n="manifest"):
                         t_zero=dict(value=vel["t_zero"], sigma=vel["sigma_t0"], status=vel["status"] if vel["t_zero"] is not None
                                     else "not_identified"),
                         reference=dict(observation_id=r0["o"]["observation_id"], feature=r0["fe"], amplitude=a_ref, material_id=mid,
-                                       box_m=r0["box"], remounts=len(refs)),
+                                       box_m=r0["box"], remounts=len(refs), attenuation=_ref_attenuation(rep, part, mode, r0["path"])),
                         acquisition=dict(fs_hz=rec0["fs_hz"], gain_analog_db=rec0["gain_analog_db"]["value_db"],
                                          gain_digital_db=rec0["gain_digital_db"]["value_db"], filter=rec0["filter"],
                                          averaging=rec0["averaging"],
@@ -655,15 +751,28 @@ def fit(manifest, out=None, system=None, fix_n="manifest"):
             rep, part, a = EnvironmentReport(), part0, None
             if shots:
                 a = fit_attenuation_flaws(shots, cal, wedge, part0, mode, fix_n, ref_gain_db=G)
-            elif len(Ts) > 1:
-                a = fit_attenuation_backwall([p["frames"] for p in one], cal, wedge, part0, Ts, mode, fix_n=fix_n, ref_gain_db=G)
+            elif len(Ts) > 1:                          # 有门的台阶：实测已在门外置 0，模型按同一个门裁（不加 windows 就是按预测到时另开窗）
+                a = fit_attenuation_backwall([p["frames"] for p in one], cal, wedge, part0, Ts, mode, fix_n=fix_n, ref_gain_db=G,
+                                             windows=[p["window"] for p in one] if any(p["gate"] is not None for p in one) else None)
             elif bws and len(bws[0]["fe"].get("orders", (1,))) > 1:
+                if one[0]["gate"] is not None:
+                    raise ValueError(f"观测 {one[0]['o']['observation_id']}：多次底面回波不能只给一个门；去掉 gate_s，或改用阶梯 / 孔")
                 a = fit_attenuation_backwall(one[0]["frames"], cal, wedge, part0, Ts[0], mode, tuple(one[0]["fe"]["orders"]),
                                              fix_n=fix_n, ref_gain_db=G)
             elif bws:
                 a = _combine([fit_attenuation_backwall(p["frames"], cal, wedge, part0, Ts[0], mode, (1,), fix_n=fix_n, ref_gain_db=G,
                                                        windows=[p["window"]] if p["gate"] is not None else None, absolute=True)
                               for p in bws], warns)
+                # 绝对法靠 S_cal：参考孔标 S_cal 时用的参考材料衰减若有误差 δα_ref，S_cal 就带着参考孔声程 L_ref 上的 δα_ref·L_ref，
+                # 换到这里的底波声程 L_t 上是 δα_ref·L_ref / L_t。参考材料的衰减没有独立观测时这个误差没有界，只能算表观值
+                ra = ref_att or {}
+                if not ra.get("independent"):
+                    a.status = _worst([a.status, "apparent_only"])
+                    a.warnings.append(f"参考材料的衰减没有独立观测（{ra.get('method', '档案里没记')}；要 ≥ 3 个深度的孔谱比、≥ 2 个厚度的阶梯底波或"
+                                      "独立表征的界面）：S_cal 吸收了参考材料衰减的误差，单次底波绝对法只是表观值，不入材料库")
+                elif ra.get("sigma_np_per_m") is not None:
+                    a.sigma_alpha = float(np.hypot(a.sigma_alpha, ra["sigma_np_per_m"] * NP_M_TO_DB_MM * ra["path_m"]
+                                                   / np.mean([p["path"] for p in bws])))
             if a is not None:
                 part = _with_att(part, mode, a.alpha_db_per_mm, a.att_n)
                 rep.attenuation.append(a)
@@ -706,7 +815,8 @@ def fit(manifest, out=None, system=None, fix_n="manifest"):
                           s_cal=np.asarray(sysd["probe"]["re"]) + 1j * np.asarray(sysd["probe"]["im"]))
     # ---- ③ 目标材料
     if tgt_id not in res:
-        res[tgt_id] = fit_material(tgt_id, cal, sysd["t_zero"] if sysd["t_zero"]["status"] == "identified" else None)
+        res[tgt_id] = fit_material(tgt_id, cal, sysd["t_zero"] if sysd["t_zero"]["status"] == "identified" else None,
+                                   sysd["reference"].get("attenuation"))
     tgt = res[tgt_id]
     if sysd["source"] == "fit":
         src = next((r for r in res.values() if r["entry"]["grain"] and r["entry"]["grain"]["noise_rms_rf_equiv"] is not None), None)
@@ -749,21 +859,9 @@ def fit(manifest, out=None, system=None, fix_n="manifest"):
     if rf_.get("feature"):
         gain0 = rf_["amplitude"] / _predict(probe, wedge, nominal(rf_["material_id"]) if rf_.get("material_id") in mats else nomt, mode,
                                             _flaw(rf_["feature"]), rf_["box_m"], rd["step_m"], sysd["acquisition"]["fs_hz"])
-    path, ang, kinds, sizes = [], [], set(), []
-    for o in man["observations"]:
-        fe, r = o["feature"], res.get(mat_of(o))
-        if r is None:
-            continue
-        if fe["kind"] in HOLES:
-            pa = _paths(probe, wedge, r["part"], mode, np.array([fe["center_m"]], float))
-            path.append(pa[0][0]), ang.append(pa[1][0]), kinds.add(fe["kind"]), sizes.append(fe.get("diameter_m", 2 * fe.get("radius_m", 0)))
-        elif fe["kind"] in PLANES:
-            path.append(_arrival(fe, probe, wedge, r["part"], mode)[1])
-            kinds.update({"backwall"} if fe["kind"] == "backwall" else ())
-        elif fe["kind"] == "roi" and o["split"] != "holdout":
-            pa = _paths(probe, wedge, r["part"], mode, np.array([[x, z] for q in fe["rois_m"] for x in q[:2] for z in q[2:]]))
-            path += list(pa[0])
-            ang += list(pa[1])
+    # 验证域只由训练集（split = fit）定：盲测通过后的扩展由 validate 算、publish 合并，fit 不看留出集
+    scope = _scope([_extent(o["feature"], probe, wedge, res[mat_of(o)]["part"], mode) for o in use
+                    if o["split"] == "fit" and mat_of(o) in res])
     snap = dict(
         kind="undt_frozen_snapshot", version=2, tool_version=TOOL, created_utc=datetime.now(timezone.utc).isoformat(),
         manifest_sha256=man_sha, dataset_id=man["dataset_id"], profile_id=st.get("profile_id", man["dataset_id"]),
@@ -771,12 +869,10 @@ def fit(manifest, out=None, system=None, fix_n="manifest"):
         qc_observations=[o["observation_id"] for o in use if o["split"] == "qc"],
         setup=dict(mode=mode, ref_gain_db=G, probe=_geom(probe), probe_id=st.get("probe_id", "probe"), wedge=st["wedge"],
                    instrument=st.get("instrument", "unknown"), excitation=st.get("excitation", "unknown"), reading=rd, grain=gr,
-                   fix_n=fix_n),
+                   fix_n=fix_n, first_element=st.get("first_element", 0)),
         system=sysd, materials={mid: r["entry"] for mid, r in res.items()}, reference_material_id=ref_id, target_material_id=tgt_id,
         baseline=dict(material=asdict(nomt), gain=gain0, background_power=tgt["entry"]["background_power"]),
-        scope=dict(path_m=[min(path), max(path)] if path else [0.0, 0.0], angles_deg=[min(ang), max(ang)] if ang else [0.0, 0.0],
-                   flaw_types=sorted(kinds), flaw_size_m=[min(sizes), max(sizes)] if sizes else None),
-        acceptance=acc, fit_results=fit_rows, warnings=warns + [w for r in res.values() for w in r["rep"].warnings])
+        scope=scope, acceptance=acc, fit_results=fit_rows, warnings=warns + [w for r in res.values() for w in r["rep"].warnings])
     snap = _seal(snap)
     _write(snap, out)
     return snap, (tgt["part"], tgt["cal"], tgt["noise_rms"] if tgt["noise_rms"] is not None else sysd["noise"]["noise_rms_rf_equiv"],
@@ -801,6 +897,7 @@ def validate(snapshot, manifest, out=None):
       盲背景：实测单帧背景功率 P_meas = (1/M) Σ_m ⟨|Z_m|²⟩（同一算子、同一 ROI），本方案 P_pred = (η_eff/η0)·P̄_sim + σ²·P_white
             （σ：参考增益下的等效噪底，按噪底表换到这次采集的增益档），基线 = 训练区常数背景，误差 10 lg(P_pred / P_meas)。
       两者都有时另给合成 SNR 误差 = 孔误差 − 背景误差。passed：孔、背景每项都在解盲前定下的门限里。
+      scope：通过了的那些盲测的声程、折射角、类型、孔径（没有通过的为 None）；fit 冻结的验证域只由训练集定，publish 把它并进去。
     shortcut: 盲背景的 ROI 要与拟合背景同几何（相对探头），新几何需补算晶粒模型，这里直接报错。"""
     snap = _load(snapshot)
     _check_seal(snap)
@@ -816,7 +913,7 @@ def validate(snapshot, manifest, out=None):
     hold = [o for o in man["observations"] if o["split"] == "holdout"]
     if not hold:
         raise ValueError("清单里没有 holdout 观测：没有盲测")
-    cache, rows, warns = {}, [], []
+    cache, rows, warns, ext = {}, [], [], []
     for o in hold:
         mid = groups[o["group_id"]]["material_id"]
         M = snap["materials"].get(mid)
@@ -845,19 +942,24 @@ def validate(snapshot, manifest, out=None):
             rois = [tuple(r) for r in fe["rois_m"]]
             if any(r not in known for r in rois):
                 raise ValueError(f"盲背景 {o['observation_id']} 的 ROI 不在拟合背景的几何里（shortcut：新几何要补算晶粒模型）")
-            rfs, fs, t0 = _stack(fr, G, [], o["observation_id"])
-            rfs = rfs - rfs.mean(-1, keepdims=True)
-            n_t = rfs.shape[-1]
-            fc = im._fc(im._hilbert_spec(rfs.mean(0)), fs)
+            fs, t0 = fr[0].fs, fr[0].t0
+            mean = _dc(_mean_rf(fr, G, [], o["observation_id"]))          # 一帧一帧流过：不叠整组原始帧
+            n_t = mean.shape[-1]
+            fc = im._fc(im._hilbert_spec(mean), fs)
             taus = [im.tof(nominal_probe, wedge, part, _grid(*r, S["grain"]["step_m"]), mode) for r in rois]
             n = np.array([t.shape[1] for t in taus], float)
-            p_meas = np.array([np.mean([np.mean(np.abs(_complex_tfm(rf, fs, t0, t, fc)) ** 2) for rf in rfs]) for t in taus])
+            # 各 ROI 拼成一组像素、每帧只算一次解析信号（_dc 就地，一帧只能调一次）
+            tau_all, cut = np.hstack(taus), np.cumsum([t.shape[1] for t in taus])[:-1]
+            p_meas = _stack(fr, G, [], o["observation_id"], lambda x: [b.mean() for b in np.split(
+                np.abs(_complex_tfm(_dc(x), fs, t0, tau_all, fc)) ** 2, cut)])[0].mean(0)
             eta = gm["eta"] if gm["status"] == "identified" else 0.0
             sig = _noise_equiv(Y["noise"], fr[0].meta.get("gain_db"))
             p_pred = np.array([eta / gm["eta0"] * gm["p_sim"][known.index(r)] + sig ** 2 * tfm_noise_power(t, n_t, fs, t0, fc).mean()
                                for r, t in zip(rois, taus)])
             rows.append(_row(o, "background_power", float((n * p_meas).sum() / n.sum()), float((n * p_pred).sum() / n.sum()),
                              M["background_power"], 10, acc["background_power_db"]))
+        if rows and rows[-1]["observation_id"] == o["observation_id"] and rows[-1]["passed"]:
+            ext.append(_extent(fe, nominal_probe, wedge, part, mode))     # 通过的盲测才把验证域往外扩（publish 合并）
     for h in [r for r in rows if r["quantity"] == "hole_amplitude"]:
         for b in [r for r in rows if r["quantity"] == "background_power"]:
             rows.append(dict(observation_id=f"{h['observation_id']}|{b['observation_id']}", feature_id=None, quantity="snr",
@@ -868,7 +970,7 @@ def validate(snapshot, manifest, out=None):
     base_ok = [r for r in main if r["baseline_error_db"] is not None]
     report = _jsonable(dict(kind="undt_validation", tool_version=TOOL, snapshot_sha256=snap["sha256"], manifest_sha256=man_sha,
                             holdout_observations=[o["observation_id"] for o in hold], rows=rows, warnings=warns,
-                            passed=bool(main) and all(r["passed"] for r in main),
+                            scope=_scope(ext) if ext else None, passed=bool(main) and all(r["passed"] for r in main),
                             beats_baseline=bool(base_ok) and all(abs(r["error_db"]) <= abs(r["baseline_error_db"]) for r in base_ok)))
     _write(report, out)
     return report
@@ -943,7 +1045,7 @@ def publish(snapshot, validation=None, out=None):
         system = _seal(dict(
             system_id=Y["system_id"],
             acquisition=dict(instrument=S["instrument"], probe_id=S["probe_id"], probe=S["probe"], wedge=S["wedge"],
-                             excitation=S["excitation"], filter=acq["filter"], fs_hz=acq["fs_hz"],
+                             first_element=S.get("first_element", 0), excitation=S["excitation"], filter=acq["filter"], fs_hz=acq["fs_hz"],
                              time_zero="t = 首样本相对触发时刻 + k/fs（首样本时刻 = A 扫起点 Start + 时间零点）",
                              t_zero_s=_param(_tz(tz["value"]), _tz(tz["value"]), "fit", "identified", tz["sigma"], by_kind=tz["value"])
                              if tz["status"] == "identified" else _param(None, None, "none", "not_identified", by_kind=None),
@@ -959,7 +1061,7 @@ def publish(snapshot, validation=None, out=None):
                                      feature=rf_["feature"], amplitude=rf_["amplitude"],
                                      reading=dict(operator="tfm_envelope_box_max", view=f"{mode}-{mode}", box_m=rf_["box_m"],
                                                   step_m=S["reading"]["step_m"], fine_read="峰附近 ±0.6 mm、0.1 mm 网格"),
-                                     normalization="none", fsh_mapping=None, status="identified"),
+                                     attenuation=rf_.get("attenuation"), normalization="none", fsh_mapping=None, status="identified"),
             checks=Y["checks"], status=_worst(["identified", equiv["status"]])))
     band = system["chain_response"]["band_hz"]
     vel = M["velocity"]
@@ -997,14 +1099,14 @@ def publish(snapshot, validation=None, out=None):
                       + [eta["status"], velocity[mode]["status"]])))
     rows = [] if v is None else [{k: x for k, x in r.items() if k != "waveform"} for r in v["rows"]]
     hold = [r for r in rows if r["quantity"] != "snr"]
+    sc = _scope([], snap["scope"], v["scope"]) if v is not None and v.get("scope") else snap["scope"]   # 训练集 ∪ 通过的盲测
     doc = dict(
         identity=dict(schema_version=FILE, profile_id=snap["profile_id"], tool_version=TOOL, model_contract_id=MODEL_CONTRACT,
                       required_features=dict(file=FILE, physics=MODEL_CONTRACT, abi=4),
                       created_utc=datetime.now(timezone.utc).isoformat(), status=status),
         system=system, material=material,
-        scope_evidence=dict(probe_id=S["probe_id"], mode=mode, band_hz=band, path_m=snap["scope"]["path_m"],
-                            angles_deg=snap["scope"]["angles_deg"], flaw_types=snap["scope"]["flaw_types"],
-                            flaw_size_m=snap["scope"]["flaw_size_m"], imaging=op,
+        scope_evidence=dict(probe_id=S["probe_id"], mode=mode, band_hz=band, path_m=sc["path_m"], angles_deg=sc["angles_deg"],
+                            flaw_types=sc["flaw_types"], flaw_size_m=sc["flaw_size_m"], imaging=op,
                             fit_ids=snap["fit_observations"], holdout_ids=[] if v is None else v["holdout_observations"],
                             results=rows, fit_results=snap["fit_results"], baseline=snap["baseline"], acceptance=snap["acceptance"],
                             n_samples=dict(holdout=len(hold), positions=None if gm is None else gm["positions"],
