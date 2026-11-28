@@ -196,6 +196,23 @@ def sample_rate(probe, fs=None):
     return fs, sig, f_hi
 
 
+def cal_late(probe):
+    """标定复谱 S_cal 冲激响应的晚端 τ + t̄ + 3σ（SPEC §12.6），名义探头为 0。t̄、σ 是去线性相位的残余 d 分段线性插值后
+    |h(t)|² 的质心与均方根宽度，按格点闭式求和（不 unwrap）：∫|d|² = Σ Δf(|a|² + Re a*b + |b|²)/3、t̄ = Σ Im(a*b) / (2π∫|d|²)、
+    t̄² + σ² = Σ |b − a|²/Δf / ((2π)²∫|d|²)（带边的跳变不计）。回波比几何走时晚这么多，窗不加长就从窗尾折返到窗头。"""
+    if not isinstance(probe, CalibratedProbe):
+        return 0.0
+    f, tau = probe.f_cal, probe.interp_delay
+    d = probe.s_cal * np.exp(-2j * np.pi * f * tau)
+    a, b, w = d[:-1], d[1:], np.diff(f)
+    ab = a.conj() * b
+    e = (w * (np.abs(a) ** 2 + ab.real + np.abs(b) ** 2)).sum() / 3
+    if not e > 0:
+        return max(0.0, tau)
+    m1, m2 = ab.imag.sum() / (2 * np.pi * e), (np.abs(b - a) ** 2 / w).sum() / ((2 * np.pi) ** 2 * e)
+    return max(0.0, tau + m1 + 3 * math.sqrt(max(0.0, m2 - m1 * m1)))
+
+
 def window_points(probe, wedge, part, T, wave, fs, sig, f_hi, xg, zg, flaws, views, combos, grain_z, angles, depth, t0=0.0,
                   y=0.0, reverb=False):
     """采集窗 [t0_eff, t0_eff + n_t/fs)，返回 (t0_eff, n_t)，n_t = 512·ceil((t_max − t0_eff)·fs / 512)。
@@ -204,7 +221,7 @@ def window_points(probe, wedge, part, T, wave, fs, sig, f_hi, xg, zg, flaws, vie
     点状缺陷（气孔、平底孔，阵元长度 H > 0）的每个阵元走时再加出平面延时 (|y − y_c| + H/2)² / (2·Σ r_m c_m)：forward 的点目标因子
     E(Δy) 是阵元长度上 e^{ik(y' − Δy)²/(2R)} = e^{iω(y' − Δy)²/(2Σ r_m c_m)} 的积分，这是其中最晚的一份（600 mm 板、离面 200 mm 约 11 μs）；
     底面回波各波型组合、各收发对的 Fermat 走时；散斑区四角（grain_z = 晶粒区真实深度 (z_lo, z_hi)，无散斑为 None）的直射与经底面同型双程走时。
-    δ_max 为扇扫全部角度与 A 扫角度的聚焦法则最大延时（与成像模式无关，换模式时 FMC 缓存仍有效），尾长 2 μs + 6/(2πσ_f)。
+    δ_max 为扇扫全部角度与 A 扫角度的聚焦法则最大延时（与成像模式无关，换模式时 FMC 缓存仍有效），尾长 2 μs + 6/(2πσ_f)，标定探头再加 cal_late。
     窗太短时深处的回波（如厚板底面）在频域合成里循环折返到浅层，成为不存在的缺陷指示。
     分块用 f_hi 代替正演频带的最高频点（二者差不到一个频率格；这里只需上界，避免 n_t ↔ 频带的循环依赖）。
     起点 t0：0 → 0；< 0 → t_safe；> 0 → min(t0, t_safe)，再向下落到采样格。t_safe = max(0, t_first − 尾长)，
@@ -240,7 +257,7 @@ def window_points(probe, wedge, part, T, wave, fs, sig, f_hi, xg, zg, flaws, vie
         t.append(2 * max(tt(g).max(), tt(g, wave * 2).max()))
         z_first.append(z_lo)
     dmax = max(focal_law(probe, wedge, part, a, wave, depth).max() for a in angles)
-    t_max = max(t) + 2 * dmax + 2e-6 + 6 / (2 * np.pi * sig)
+    t_max = max(t) + 2 * dmax + 2e-6 + 6 / (2 * np.pi * sig) + cal_late(probe)   # 名义探头加 0.0，逐位不变
     if t0:
         h = 0.0 if wedge is None else np.maximum(0.0, -probe.segments()[..., 1]).min() / wedge.cl
         lead = 2e-6 + 6 / (2 * np.pi * sig)

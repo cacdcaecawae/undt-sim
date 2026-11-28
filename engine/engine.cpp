@@ -44,6 +44,7 @@ std::atomic<uint64_t> spec_ids{0};   // 标定复谱句柄编号：FMC 缓存键
 struct undt_spectrum_handle {
     uint64_t id = 0;
     double tau = 0;                  // interp_delay_s
+    double late = 0;                 // 冲激响应晚端 τ + t̄ + 3σ，采集窗尾加长这么多（SPEC §12.6）
     std::vector<double> f;
     std::vector<cd> d;               // S_k·e^{−i2π f_k τ}
     // 同 Python CalibratedProbe.spectrum：实部、虚部按 np.interp（left = right = 0，f 等于末点取末点）插，再乘回 e^{+i2π f τ}。
@@ -724,6 +725,7 @@ int32_t run(undt_ctx& C, const undt_job& job, int32_t amp, const undt_spectrum_h
         for (double a : angs)
             for (double d : focal_law(S, a, wave, has_depth, depth)) dmax = std::max(dmax, d);
         double lead = 2e-6 + 6 / (2 * PI * sg), t_max = tmax + 2 * dmax + 2e-6 + 6 / (2 * PI * sg);   // 同 Python 的加法顺序
+        if (cal) t_max += cal->late;                           // 标定复谱的整体延时与拖尾（SPEC §12.6），名义谱不碰
         // 采集窗起点 t0（SPEC §10.3）：竖直距离是楔块段、工件段长度的下界，part.cl 是工件里最快的声速
         double t_safe = 0;
         if (z_first < HUGE_VAL) {
@@ -1141,6 +1143,23 @@ UNDT_API int32_t UNDT_CALL undt_spectrum_create_v4(const undt_spectrum_desc_v4* 
         h->f.assign(d->f_hz, d->f_hz + d->count);
         h->d.resize(h->f.size());
         for (size_t k = 0; k < h->f.size(); ++k) h->d[k] = cd(d->re[k], d->im[k]) * std::polar(1.0, -2 * PI * h->f[k] * h->tau);
+        // 同 Python cal_late：d 分段线性插值后 |h(t)|² 的质心 t̄ 与均方根宽度 σ，按格点闭式求和（带边跳变不计）
+        double e = 0, m1 = 0, m2 = 0;
+        for (size_t k = 0; k + 1 < h->f.size(); ++k) {
+            cd a = h->d[k], b = h->d[k + 1], ab = std::conj(a) * b;
+            double w = h->f[k + 1] - h->f[k];
+            e += w * (std::norm(a) + ab.real() + std::norm(b));
+            m1 += ab.imag();
+            m2 += std::norm(b - a) / w;
+        }
+        e /= 3;
+        if (e > 0) {
+            m1 /= 2 * PI * e;
+            m2 /= (2 * PI) * (2 * PI) * e;
+            h->late = std::max(0.0, h->tau + m1 + 3 * std::sqrt(std::max(0.0, m2 - m1 * m1)));
+        } else {
+            h->late = std::max(0.0, h->tau);
+        }
         h->id = ++spec_ids;
         *out = h.release();
         return UNDT_OK;

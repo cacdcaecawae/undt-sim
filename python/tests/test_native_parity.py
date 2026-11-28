@@ -928,6 +928,48 @@ def test_calibrated_delay_and_scale_are_exact(lib, backends):
             lib.undt_spectrum_release_v4(h)
 
 
+def test_calibrated_delay_extends_the_window(lib, backends, monkeypatch):
+    """#11（SPEC §12.6）：S_cal 带 13.96 μs（349 个样点）整体延时、深 25 mm 横通孔、fs = 25 MHz。只按几何定窗是 n_t = 512，
+    22.72 μs 的回波折返到 2.24 μs；Python / CPU / GPU 都按 cal_late 加长到 1024：t0、n_t 相同，FMC 对本库 < 1e-4、GPU 对 CPU < 1e-4，
+    回波峰正好比 τ = 0 晚 349 点；本库同一调用强制 4096 点长窗，前 1024 点与自动窗一致（只差带边跳变的泄漏）。"""
+    import undt.engine as E
+    seen, real = {}, E.simulate_fmc
+    monkeypatch.setattr(E, "simulate_fmc", lambda *a, **k: seen.update(a=a, k=k) or real(*a, **k))
+    tau = 13.96e-6
+    job = _contact(mode="tfm", fs=FS, backwall=False, all_modes=False, probe=dict(CONTACT["probe"], n_el=8, f0=5e6, elevation=0.0),
+                   part=dict(T=26e-3), grid=dict(x=[-1e-3, 1e-3], z=[24e-3, 26e-3], step=1e-3),
+                   flaws=[dict(type="sdh", center=[0.0, 25e-3], radius=1e-3, y=[0, 1])])
+    peak = lambda rf: int(np.abs(rf).max((0, 1)).argmax())
+    eng = Engine()
+    r0 = eng.compute(dict(job, **_cal(*_s_cal(0.0), 0.0)))
+    k0 = peak(eng._fmc[1])
+    r1 = eng.compute(dict(job, **_cal(*_s_cal(tau), tau)))
+    fmc = eng._fmc[1]
+    a = list(seen["a"])
+    a[7] = 4096
+    long = real(*a, **seen["k"])
+    assert (r0["n_t"], r1["n_t"], r1["t0"]) == (512, 1024, 0.0) and peak(fmc) == k0 + 349
+    assert _relerr(long[..., :1024], fmc) < 1e-3, _relerr(long[..., :1024], fmc)
+    st, h = _handle(lib, *_s_cal(tau), tau)
+    assert st == 0
+    got = {}
+    try:
+        for be in backends:
+            ctx, _ = _ctx(lib, be)
+            try:
+                nat = _native(lib, ctx, job, amp=1, spec=h)
+                res = nat["res"]
+                assert (res.n_t, res.t0) == (1024, 0.0) and peak(nat["fmc"]) == k0 + 349, be
+                assert _relerr(nat["fmc"], fmc) < TOL, (be, _relerr(nat["fmc"], fmc))
+                got[be] = nat["fmc"]
+            finally:
+                lib.undt_destroy(ctx)
+    finally:
+        lib.undt_spectrum_release_v4(h)
+    if "gpu" in got:
+        assert _relerr(got["gpu"], got["cpu"]) < TOL, _relerr(got["gpu"], got["cpu"])
+
+
 def test_calibrated_noise_is_absolute(lib, backends):
     """标定模式的电子噪声：job.noise_rms 的绝对值，整链响应之后注入一次，不按 fmc_peak 缩放。(加噪 − 不加噪) 换一组缺陷、没有缺陷
     都相同（差在舍入级），rms = noise_rms（±3 %）。"""
