@@ -822,8 +822,10 @@ std::vector<double> wedge_reverb(const Setup& S, const std::vector<double>& fban
     return out;
 }
 
-// 频域 → 时域：spec[band] = conj(X·S(f))，irfft。两路实信号拼成一次复 IFFT（z = x1 + i·x2）
-void to_time(const cd* X, int N, const std::vector<double>& spec, int k0, int n_t, double* rf, cd* analytic_spec, CancelFlag cancel) {
+// 频域 → 时域：spec[band] = conj(X·S(f))，irfft。两路实信号拼成一次复 IFFT（z = x1 + i·x2）。
+// 全库唯一的共轭出口：S 为复数（标定谱）时也只在这里乘一次、共轭一次
+template <class S>
+void to_time(const cd* X, int N, const std::vector<S>& spec, int k0, int n_t, double* rf, cd* analytic_spec, CancelFlag cancel) {
     size_t nF = spec.size();
     int64_t C = (int64_t)N * N, nh = n_t / 2 + 1;
     parallel_for((C + 1) / 2, [&](int64_t p0, int64_t p1) {
@@ -861,5 +863,7 @@ void to_time(const cd* X, int N, const std::vector<double>& spec, int k0, int n_
         }
     }, cancel);
 }
+template void to_time(const cd*, int, const std::vector<double>&, int, int, double*, cd*, CancelFlag);
+template void to_time(const cd*, int, const std::vector<cd>&, int, int, double*, cd*, CancelFlag);
 
 }  // namespace undt

@@ -49,11 +49,17 @@ class WedgeArray:
 
 @dataclass(eq=False)
 class CalibratedProbe(WedgeArray):
-    """系统函数经实测参考回波标定过的探头（calibrate_system_spectrum 生成）。几何同 WedgeArray；
-    spectrum(f) 对 (f_cal, s_cal) 做复数线性插值，标定频带外为 0。s_cal 为 e^{-iωt} 约定。"""
+    """系统函数经实测参考回波标定过的探头（calibrate_system_spectrum 生成）。几何同 WedgeArray；s_cal 为 e^{-iωt} 约定。
+    spectrum(f)（SPEC §12，C ABI 4 的复谱句柄同一公式）：去掉线性相位 e^{+i2πf·interp_delay} 后实部、虚部各自线性插值
+    （np.interp，f 等于末点取末点），再乘回；f 在 [f_cal[0], f_cal[-1]] 外为 0，不外推、不退回高斯谱。
+    interp_delay 只让插值走在慢变的残余相位上（粗网格上 e^{iωτ} 每格转好几圈时直接插实虚部会塌幅），不额外叠加延时。
+    为 0 时不乘 e^0：乘 (1 − 0i) 会翻转零的符号（实负样点的 np.angle 由 π 变 −π），与旧版逐位相同要靠不乘。"""
     f_cal: np.ndarray = None
     s_cal: np.ndarray = None
+    interp_delay: float = 0.0
 
     def spectrum(self, f):
-        f = np.asarray(f, float)
-        return np.interp(f, self.f_cal, self.s_cal.real, 0, 0) + 1j * np.interp(f, self.f_cal, self.s_cal.imag, 0, 0)
+        f, tau = np.asarray(f, float), self.interp_delay
+        d = self.s_cal * np.exp(-2j * np.pi * self.f_cal * tau) if tau else self.s_cal
+        s = np.interp(f, self.f_cal, d.real, 0, 0) + 1j * np.interp(f, self.f_cal, d.imag, 0, 0)
+        return s * np.exp(2j * np.pi * f * tau) if tau else s

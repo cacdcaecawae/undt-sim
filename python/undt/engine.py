@@ -10,7 +10,7 @@ import os
 import shutil
 import tempfile
 import time
-from dataclasses import fields, replace
+from dataclasses import fields
 from pathlib import Path
 
 import numpy as np
@@ -19,7 +19,7 @@ from .forward import _bilinear, _clutter, cache_key, simulate_fmc, split_flaw
 from .imaging import ascan, sscan, sscan_grid, tfm, tfm_views, tof, tof_path
 from .materials import MATERIALS, SPECKLE, TYPICAL_SPECKLE, Material, section_grains
 from .physics import beam_field, beam_pulse, exit_point, fermat_bounce, focal_law, oop_distance, travel_time
-from .probe import WedgeArray
+from .probe import CalibratedProbe, WedgeArray
 from .scatter import SDH, Crack, DiscFBH, Hole, Notch, PolygonFlaw, PolylineCrack, Pore
 
 EXTRUDED = {"sdh": SDH, "hole": Hole, "crack": Crack, "polyline": PolylineCrack, "notch": Notch, "polygon": PolygonFlaw}
@@ -74,7 +74,8 @@ def _material(spec, what):
 
 
 JOB_KEYS = {"id", "mode", "display", "probe", "wedge", "part", "wave", "all_modes", "backwall", "wedge_reverb_db", "noise_rms",
-            "fs", "t0", "flaws", "grid", "sscan", "ascan_angle", "point", "time", "out_dir", "views"}
+            "fs", "t0", "flaws", "grid", "sscan", "ascan_angle", "point", "time", "out_dir", "views", "amplitude_mode", "spectrum"}
+AMPLITUDE_MODES = ("legacy_virtual_ref", "calibrated_linear_rf")   # C ABI 4 的 UNDT_AMP_*（SPEC §12）
 SUB_KEYS = {"part": {"material", "T", "roughness", "speckle", "weld"}, "grid": {"x", "z", "step"},
             "sscan": {"angles", "focus_depth"}}
 
@@ -102,6 +103,18 @@ def _nonfinite(o, path="作业"):
         if bad:
             return bad
     return None
+
+
+def _cal_spectrum(spec):
+    """作业的 spectrum（发布的标定复谱 S_cal）→ (f, s, τ)。规则同 C ABI 4 的 undt_spectrum_create_v4（SPEC §12）；有限值由 _nonfinite 先查过。"""
+    if not isinstance(spec, dict) or set(spec) != {"f_hz", "re", "im", "interp_delay_s"}:
+        raise ValueError("spectrum 须为 {f_hz, re, im, interp_delay_s}")
+    f, re, im = (np.asarray(spec[k], float) for k in ("f_hz", "re", "im"))
+    if f.ndim != 1 or not 2 <= len(f) <= 1_000_000 or re.shape != f.shape or im.shape != f.shape:
+        raise ValueError("spectrum：f_hz、re、im 须为等长一维数组，2..1000000 个频点")
+    if not (f[0] >= 0 and np.all(np.diff(f) > 0)):
+        raise ValueError("spectrum.f_hz 须 ≥ 0 且严格递增")
+    return f, re + 1j * im, float(spec["interp_delay_s"])
 
 
 def _kw(cls, spec, what, drop=()):
@@ -255,7 +268,7 @@ class Engine:
     def _tau(self, probe, wedge, part, path, T, pts, H=0.25e-3):
         """阵元 → pts 沿声路 path 的走时 (N, P)。平板：探头平移 Δx 等于像素平移 −Δx，所以走时表在相对探头的网格（步长 H）上
         算一次缓存，之后各探头位置双线性插值（走时光滑，插值误差 < 1 ns，采样间隔是 40 ns）。表不够大时连同 ±30 mm 余量重算。"""
-        base = replace(probe, x_center=0.0)
+        base = WedgeArray(**{f.name: getattr(probe, f.name) for f in fields(WedgeArray)} | {"x_center": 0.0})   # 只按几何进键（同 C++）
         key = cache_key((base, wedge, part.cl, part.ct, path, T, H))
         rel = pts - [probe.x_center, 0.0]
         lo, hi = rel.min(0), rel.max(0)
@@ -287,9 +300,26 @@ class Engine:
             raise ValueError(f"display 须为 'envelope' 或 'rf'，收到 {display!r}")
         if display == "rf" and mode != "sscan":
             raise ValueError("display = 'rf' 只支持 sscan（TFM 输出包络）")
+        amp, cal = job.get("amplitude_mode", AMPLITUDE_MODES[0]), None
+        if amp not in AMPLITUDE_MODES:
+            raise ValueError(f"amplitude_mode 须为 {AMPLITUDE_MODES} 之一，收到 {amp!r}")
+        if amp == AMPLITUDE_MODES[0]:
+            if "spectrum" in job:
+                raise ValueError("LEGACY 模式不带复谱：spectrum 只用于 amplitude_mode = calibrated_linear_rf")
+        else:                                     # 拒收规则与报错同 C ABI 4 的 undt_compute_v4（SPEC §12）
+            if "spectrum" not in job:
+                raise ValueError("标定模式要给复谱 spectrum（发布的 S_cal）")
+            if mode == "beam_field":
+                raise ValueError("标定模式不支持声场：S_cal 是双程整链响应，没有单程发射谱")
+            if job.get("wedge_reverb_db") is not None:
+                raise ValueError("标定模式不加楔块混响：混响电平按 fmc_peak 的相对量定，会随缺陷变，档案也没有标定混响")
+            if not (job.get("fs") or 0) > 0:
+                raise ValueError("标定模式要给标定采样率 fs（不按名义频带自动选）")
+            cal = _cal_spectrum(job["spectrum"])
         pj = dict(job["probe"])
         y = float(pj.pop("y", 0.0))
-        probe = WedgeArray(**_kw(WedgeArray, pj, "probe"))
+        kw = _kw(WedgeArray, pj, "probe")         # 标定探头的 f0 / bw 仍是名义值：只定采样率检查、采集窗尾长与裂纹面元间距
+        probe = WedgeArray(**kw) if cal is None else CalibratedProbe(**kw, f_cal=cal[0], s_cal=cal[1], interp_delay=cal[2])
         wedge = _material(job.get("wedge", "rexolite"), "wedge")
         partj = dict(job["part"])
         part = _material(partj.get("material", "carbon_steel"), "part.material")

@@ -5,6 +5,7 @@ DLL 由仓库根 build.bat 从 engine\\ 构建，ABI 见 engine\\undt_api.h、�
 DLL 有 CPU、CUDA 两个后端（建 ctx 时按环境变量 UNDT_BACKEND = cpu | gpu | auto 选）：整机对拍两个后端都和本库比；
 有 NVIDIA 显卡时另比 GPU 与 CPU（16 / 64 阵元，同一组晶粒，散斑也能逐样点比）。没有显卡时 GPU 部分跳过。
 ABI 3（SPEC §10）：want_views 逐视图分图、接触式全模式、采集窗起点 t0、走时表步长自适应、大厚度、内存守卫。
+ABI 4 增量（SPEC §12）：标定复谱句柄 + undt_compute_v4 的线性幅值模式；LEGACY 模式与 undt_compute 逐位相同。
 """
 import ctypes as C
 import math
@@ -18,9 +19,10 @@ import numpy as np
 import pytest
 
 from undt.engine import Engine
+from undt.forward import _band
 from undt.materials import MATERIALS, SPECKLE, TYPICAL_SPECKLE, Material
 from undt.physics import fermat_bounce, r_free_matrix, t_fluid_solid
-from undt.probe import WedgeArray
+from undt.probe import CalibratedProbe, WedgeArray
 
 DLL = Path(os.environ.get("UNDT_DLL", Path(__file__).resolve().parents[2] / "bin" / "undt.dll"))
 pytestmark = [pytest.mark.parity, pytest.mark.skipif(not DLL.exists(), reason=f"没有原生内核 {DLL}")]
@@ -69,6 +71,14 @@ class Result(C.Structure):
                 ("t0", D), ("n_views", I), ("view_bits", C.c_uint32), ("view_images", C.POINTER(C.c_float))]
 
 
+class SpecDesc(C.Structure):
+    _fields_ = [("struct_size", I), ("kind", I), ("count", I), ("flags", I), ("f_hz", C.POINTER(D)), ("re", C.POINTER(D)),
+                ("im", C.POINTER(D)), ("interp_delay_s", D)]
+
+
+V4 = ("undt_spectrum_create_v4", "undt_spectrum_release_v4", "undt_compute_v4")
+
+
 def _load(path):
     L = C.CDLL(str(path))
     L.undt_create.restype = P
@@ -88,6 +98,14 @@ def _load(path):
     assert L.undt_abi_version() == 3 and Job.view_mask.offset == 52 and (Job.want_views.offset, Job.t0.offset) == (440, 448)
     assert (Result.t0.offset, Result.n_views.offset, Result.view_bits.offset, Result.view_images.offset) == (832, 840, 844, 848)
     assert [C.sizeof(s) for s in (Mat, Probe, Flaw, Job, Peak, Result)] == [64, 88, 112, 456, 48, 856]
+    # ABI 4 增量：版本号仍是 3，入口按名字运行时探测（C# 用 GetProcAddress，缺了不许进标定模式）
+    assert all(hasattr(L, n) for n in V4), f"{path} 缺 ABI 4 增量入口"
+    L.undt_spectrum_create_v4.argtypes = [C.POINTER(SpecDesc), C.POINTER(P)]
+    L.undt_spectrum_release_v4.argtypes = [P]
+    L.undt_spectrum_release_v4.restype = None
+    L.undt_compute_v4.argtypes = [P, C.POINTER(Job), I, P, C.POINTER(Result)]
+    assert C.sizeof(SpecDesc) == 48
+    assert [getattr(SpecDesc, n).offset for n in ("flags", "f_hz", "re", "im", "interp_delay_s")] == [12, 16, 24, 32, 40]
     return L
 
 
@@ -290,13 +308,15 @@ def _cjob(job, keep):
     return cj
 
 
-def _native(lib, ctx, job, want_views=0):
+def _native(lib, ctx, job, want_views=0, amp=None, spec=None):
+    """amp = None 走 undt_compute（ABI 3）；给了走 undt_compute_v4(amp, spec 句柄)。"""
     backend = lib.undt_backend_info(ctx)
     keep = []
     res = Result()
     cj = _cjob(job, keep)
     cj.want_views = want_views                     # 只有 C ABI 有（Python 用 views = [[a, b]] 单看）
-    st = lib.undt_compute(ctx, C.byref(cj), C.byref(res))
+    st = (lib.undt_compute(ctx, C.byref(cj), C.byref(res)) if amp is None else
+          lib.undt_compute_v4(ctx, C.byref(cj), amp, spec, C.byref(res)))
     assert st == 0, res.error.decode("utf-8", "replace")
     assert lib.undt_backend_info(ctx) == backend, lib.undt_backend_info(ctx).decode("utf-8")
     img = np.ctypeslib.as_array(res.image, (res.nz, res.nx)).astype(float)
@@ -791,3 +811,220 @@ def test_grain_table_step(lib, backends):
         pa, pb = (np.mean(x["fmc"] ** 2, (0, 1)) for x in (a, b))
         for s in seg:
             assert abs(10 * np.log10(pa[s].sum() / pb[s].sum())) < 0.1, (be, s[0])
+
+
+# ---------------- ABI 4 增量（SPEC §12）：标定复谱句柄与线性幅值模式 ----------------
+
+FS = 25e6
+
+
+def _s_cal(tau):
+    """非高斯复谱：双峰幅度 + 非线性相位 + 线性相位 e^{+i2πfτ}，0.25 MHz 粗网格从 0.5 MHz 一直到 fs/2（末点虚部非零，Nyquist 频点在带内），
+    6.0、6.25 MHz 两点置零（带内缺口：C++ 缺口频点进表、谱值置 0，Python 是布尔掩码）。"""
+    f = np.arange(0.5e6, FS / 2 + 1, 0.25e6)
+    s = (np.exp(-((f - 4e6) / 2.5e6) ** 2) + 0.4 * np.exp(-((f - 8.5e6) / 2e6) ** 2) + 0.05) \
+        * np.exp(1j * (0.8 * np.sin(f / 1.7e6) + 2 * np.pi * f * tau))
+    s[(f >= 6e6) & (f <= 6.25e6)] = 0
+    return f, s
+
+
+def _cal(f, s, tau):
+    """Python 作业里的标定字段（DLL 作业由 _cjob 组装，不看这两项）。"""
+    return dict(amplitude_mode="calibrated_linear_rf", spectrum=dict(f_hz=f, re=s.real, im=s.imag, interp_delay_s=tau))
+
+
+def _handle(lib, f, s, tau, **desc):
+    """标定复谱 → (状态, 句柄)；desc 改描述符字段（校验用）。create 返回前已拷贝数组，这里的 numpy 数组用完即可释放。"""
+    arr = [np.ascontiguousarray(a, float) for a in (f, s.real, s.imag)]
+    d = SpecDesc(48, 1, len(f), 0, *(a.ctypes.data_as(C.POINTER(D)) for a in arr), tau)
+    for k, v in desc.items():
+        setattr(d, k, v)
+    h = P(1)                                      # 非空初值：失败时 create 必须写回 NULL
+    return lib.undt_spectrum_create_v4(C.byref(d), C.byref(h)), h
+
+
+# 名义 5 MHz / 2.25 MHz 探头（采样率检查、窗尾长仍按名义 f0 / bw），fs 给定 25 MHz；标定谱一直到 12.5 MHz
+CAL = {
+    "contact": _contact(mode="tfm", fs=FS, all_modes=True, ascan_angle=10.0, probe=dict(CONTACT["probe"], n_el=8, f0=5e6, elevation=0.0),
+                        grid=dict(x=[-0.01, 0.015], z=[1e-3, 19e-3], step=0.25e-3)),
+    "wedge": _case(mode="tfm", fs=FS, ascan_angle=55.0, probe=dict(n_el=8), grid=dict(x=[-0.04, 0.01], z=[1e-3, 25e-3], step=0.25e-3),
+                   flaws=[dict(type="sdh", center=[-0.01, 0.012], radius=1e-3, y=[0, 1])]),
+}
+ONE_VIEW = {"contact": [["L", "L"]], "wedge": [["T", "T"]]}
+
+
+def test_v4_legacy_is_bit_identical_to_v3(lib, backends):
+    """undt_compute_v4(LEGACY, NULL) 与 undt_compute 逐位相同：各自新建 ctx（不靠缓存），图像、FMC、A 扫、逐视图图都比。"""
+    for be in backends:
+        for name in ("sdh_T_tfm", "crack_ptd_rf", "backwall_rough_L", "fbh_disc", "contact_multiview"):
+            out = []
+            for amp in (None, 0):
+                ctx, _ = _ctx(lib, be)
+                try:
+                    out.append(_native(lib, ctx, CASES[name], want_views=int(name == "contact_multiview"), amp=amp))
+                finally:
+                    lib.undt_destroy(ctx)
+            for k in ("image", "fmc", "ascan", "views"):
+                assert (k in out[0]) == (k in out[1]), (be, name, k)
+                assert k not in out[0] or np.array_equal(out[0][k], out[1][k], equal_nan=True), (be, name, k)
+
+
+@pytest.mark.parametrize("name", sorted(CAL))
+def test_calibrated_spectrum_matches_python(lib, backends, name):
+    """标定模式（S_cal 非高斯、带线性相位、支撑到 fs/2 且末点虚部非零、带内有缺口）：DLL 的 FMC、A 扫、TFM、单视图多视图
+    对本库（CalibratedProbe）相对误差 < 1e-4，FMC 收发互易。"""
+    tau = 0.3e-6
+    f, s = _s_cal(tau)
+    job = dict(CAL[name], **_cal(f, s, tau))
+    jobs = {"tfm": job, "multiview_tfm": dict(job, mode="multiview_tfm", views=ONE_VIEW[name])}
+    eng = Engine()
+    ref = {m: _python(eng, jb) for m, jb in jobs.items()}
+    fmc = eng._fmc[1]                                                      # 两个模式同一 FMC（缓存命中）
+    band = _band(CalibratedProbe(f_cal=f, s_cal=s, interp_delay=tau), np.fft.rfftfreq(fmc.shape[-1], 1 / FS))
+    on = np.flatnonzero(band)
+    assert band[-1] and len(on) < on[-1] - on[0] + 1                       # 这一例确实走到 Nyquist 只取实部与带内缺口
+    st, h = _handle(lib, f, s, tau)
+    assert st == 0 and h.value
+    try:
+        for be in backends:
+            ctx, _ = _ctx(lib, be)
+            try:
+                for m, jb in jobs.items():
+                    r, img = ref[m]
+                    nat = _native(lib, ctx, jb, amp=1, spec=h)
+                    res = nat["res"]
+                    assert res.n_t == r["n_t"] and res.fs == FS and abs(res.t0 - r["t0"]) < 1e-12, (name, be, m)
+                    assert _relerr(nat["fmc"], fmc) < TOL, (name, be, m, _relerr(nat["fmc"], fmc))
+                    assert _relerr(nat["image"], img) < TOL, (name, be, m, _relerr(nat["image"], img))
+                    assert _relerr(nat["ascan"], r["ascan"].real) < TOL, (name, be, m, _relerr(nat["ascan"], r["ascan"].real))
+                _assert_reciprocal(nat["fmc"], f"标定复谱 {name} [{be}]")
+            finally:
+                lib.undt_destroy(ctx)
+    finally:
+        lib.undt_spectrum_release_v4(h)
+
+
+def test_calibrated_delay_and_scale_are_exact(lib, backends):
+    """同一 ctx、两个句柄：S1 = 3.7·S0·e^{+i2πf·10/fs}，interp_delay 跟着加 10/fs → FMC1 = 3.7·roll(FMC0, 10)（循环合成），
+    主峰晚 10 个样点、fmc_peak 比 3.7；A 扫同样平移（输出是 float32，比到 1e-6）。"""
+    tau0 = 0.3e-6
+    f, s0 = _s_cal(tau0)
+    (st0, h0), (st1, h1) = _handle(lib, f, s0, tau0), _handle(lib, f, 3.7 * s0 * np.exp(2j * np.pi * f * 10 / FS), tau0 + 10 / FS)
+    assert st0 == st1 == 0
+    try:
+        for be in backends:
+            ctx, _ = _ctx(lib, be)
+            try:
+                a, b = (_native(lib, ctx, CAL["contact"], amp=1, spec=h) for h in (h0, h1))
+                ref = 3.7 * np.roll(a["fmc"], 10, axis=-1)
+                assert np.abs(b["fmc"] - ref).max() < 1e-12 * np.abs(ref).max(), (be, _relerr(b["fmc"], ref))
+                k0, k1 = (np.abs(x["fmc"]).max((0, 1)).argmax() for x in (a, b))
+                assert k1 == (k0 + 10) % a["res"].n_t and abs(b["res"].fmc_peak / a["res"].fmc_peak - 3.7) < 1e-12, be
+                assert _relerr(b["ascan"], 3.7 * np.roll(a["ascan"], 10)) < 1e-6, be
+            finally:
+                lib.undt_destroy(ctx)
+    finally:
+        for h in (h0, h1):
+            lib.undt_spectrum_release_v4(h)
+
+
+def test_calibrated_noise_is_absolute(lib, backends):
+    """标定模式的电子噪声：job.noise_rms 的绝对值，整链响应之后注入一次，不按 fmc_peak 缩放。(加噪 − 不加噪) 换一组缺陷、没有缺陷
+    都相同（差在舍入级），rms = noise_rms（±3 %）。"""
+    tau = 0.3e-6
+    f, s = _s_cal(tau)
+    st, h = _handle(lib, f, s, tau)
+    job = CAL["contact"]
+    try:
+        for be in backends:
+            ctx, _ = _ctx(lib, be)
+            try:
+                nr, d = 1e-2 * _native(lib, ctx, job, amp=1, spec=h)["res"].fmc_peak, []
+                for flaws in (job["flaws"], [dict(type="sdh", center=[-0.004, 0.006], radius=0.5e-3, y=[0, 1])], []):
+                    clean, noisy = (_native(lib, ctx, dict(job, flaws=flaws, **kw), amp=1, spec=h) for kw in ({}, {"noise_rms": nr}))
+                    assert noisy["res"].fmc_peak == clean["res"].fmc_peak and noisy["res"].n_t == clean["res"].n_t
+                    d.append(noisy["fmc"] - clean["fmc"])
+                for x in d[1:]:
+                    assert x.shape == d[0].shape and np.abs(x - d[0]).max() < 1e-12 * nr, be
+                assert abs(d[-1].std() / nr - 1) < 0.03, be
+            finally:
+                lib.undt_destroy(ctx)
+    finally:
+        lib.undt_spectrum_release_v4(h)
+
+
+def test_calibrated_reference_halving_is_minus_6_dB(lib, backends):
+    """线性幅值、不做峰值归一：参考谱减半，TFM 包络峰 20·log10 比 = −6.0206 dB（误差 < 1e-6 dB）。"""
+    tau = 0.3e-6
+    f, s = _s_cal(tau)
+    (st0, h0), (st1, h1) = _handle(lib, f, s, tau), _handle(lib, f, 0.5 * s, tau)
+    assert st0 == st1 == 0
+    try:
+        for be in backends:
+            ctx, _ = _ctx(lib, be)
+            try:
+                a, b = (_native(lib, ctx, CAL["wedge"], amp=1, spec=h)["res"].envelope_peak.value for h in (h0, h1))
+                assert abs(20 * np.log10(b / a) - 20 * np.log10(0.5)) < 1e-6, be
+            finally:
+                lib.undt_destroy(ctx)
+    finally:
+        for h in (h0, h1):
+            lib.undt_spectrum_release_v4(h)
+
+
+def test_calibrated_rejections_and_handle_validation(lib):
+    """create：描述符每一项不合法都返回 UNDT_ERROR 且 *out = NULL；compute_v4：LEGACY 带句柄、标定缺句柄、未知模式、声场、楔块混响、
+    自动采样率都拒收并写原因，之后同一 ctx 照常可用。"""
+    tau = 0.3e-6
+    f, s = _s_cal(tau)
+    for kw in (dict(struct_size=40), dict(kind=0), dict(kind=2), dict(count=1), dict(count=1000001), dict(flags=1), dict(f_hz=None),
+               dict(re=None), dict(im=None), dict(interp_delay_s=float("nan")), dict(interp_delay_s=float("inf"))):
+        st, h = _handle(lib, f, s, tau, **kw)
+        assert st == -1 and h.value is None, kw
+    k = np.arange(len(f)) == 7
+    nan_re, inf_im = s.copy(), s.copy()
+    nan_re.real[7], inf_im.imag[7] = np.nan, np.inf
+    for ff, ss in ((np.where(k, f[6], f), s), (f[::-1], s), (f - 1e6, s), (np.where(k, np.inf, f), s), (f, nan_re), (f, inf_im)):
+        st, h = _handle(lib, ff, ss, tau)
+        assert st == -1 and h.value is None
+    st, h = _handle(lib, f, s, tau)
+    assert st == 0 and h.value
+    re, im = np.ascontiguousarray(s.real), np.ascontiguousarray(s.imag)    # 结构体里的指针不替 numpy 数组保活
+    d = SpecDesc(48, 1, len(f), 0, _p(f), _p(re), _p(im), tau)
+    assert lib.undt_spectrum_create_v4(None, C.byref(P(1))) == -1 and lib.undt_spectrum_create_v4(C.byref(d), None) == -1
+    lib.undt_spectrum_release_v4(None)                                     # 空操作
+    ctx = lib.undt_create()
+    job = CAL["contact"]
+    try:
+        for jb, amp, spec, why in ((job, 0, h, "LEGACY"), (job, 1, None, "复谱句柄"), (job, 2, h, "amplitude_mode"),
+                                   (dict(job, mode="beam_field"), 1, h, "声场"), (dict(job, wedge_reverb_db=-30.0), 1, h, "混响"),
+                                   (dict(job, fs=0.0), 1, h, "采样率 fs")):
+            keep, res = [], Result()
+            assert lib.undt_compute_v4(ctx, C.byref(_cjob(jb, keep)), amp, spec, C.byref(res)) == -1
+            assert why in res.error.decode("utf-8"), (why, res.error.decode("utf-8"))
+        assert _native(lib, ctx, job, amp=1, spec=h)["res"].status == 0
+    finally:
+        lib.undt_destroy(ctx)
+        lib.undt_spectrum_release_v4(h)
+
+
+def test_calibrated_fmc_cache_keys_on_handle_id(lib, backends):
+    """同一句柄再算 → fmc_ms = 0、FMC 逐位相同；释放后新建另一句柄（地址可能复用，键用的是进程内编号）→ 重算、FMC 不同；
+    句柄全部释放后同一 ctx 切回 LEGACY → 重算（幅值模式进键）。"""
+    tau = 0.3e-6
+    f, s0 = _s_cal(tau)
+    job = CAL["contact"]
+    for be in backends:
+        ctx, _ = _ctx(lib, be)
+        try:
+            st, h = _handle(lib, f, s0, tau)
+            a, b = (_native(lib, ctx, job, amp=1, spec=h) for _ in range(2))
+            assert a["res"].fmc_ms > 0 and b["res"].fmc_ms == 0 and np.array_equal(a["fmc"], b["fmc"]), be
+            lib.undt_spectrum_release_v4(h)
+            st, h = _handle(lib, f, 3.7 * s0 * np.exp(2j * np.pi * f * 10 / FS), tau + 10 / FS)
+            c = _native(lib, ctx, job, amp=1, spec=h)
+            lib.undt_spectrum_release_v4(h)
+            assert c["res"].fmc_ms > 0 and not np.array_equal(c["fmc"], a["fmc"]), be
+            assert _native(lib, ctx, job)["res"].fmc_ms > 0, be
+        finally:
+            lib.undt_destroy(ctx)

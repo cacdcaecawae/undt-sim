@@ -17,6 +17,10 @@ static_assert(sizeof(undt_job) == 456 && offsetof(undt_job, view_mask) == 52 && 
 static_assert(sizeof(undt_peak) == 48, "undt_peak 48 字节");
 static_assert(sizeof(undt_result) == 856 && offsetof(undt_result, t0) == 832 && offsetof(undt_result, n_views) == 840 &&
               offsetof(undt_result, view_bits) == 844 && offsetof(undt_result, view_images) == 848, "undt_result 856 字节（ABI 3）");
+static_assert(sizeof(undt_spectrum_desc_v4) == 48 && offsetof(undt_spectrum_desc_v4, flags) == 12 &&
+              offsetof(undt_spectrum_desc_v4, f_hz) == 16 && offsetof(undt_spectrum_desc_v4, re) == 24 &&
+              offsetof(undt_spectrum_desc_v4, im) == 32 && offsetof(undt_spectrum_desc_v4, interp_delay_s) == 40,
+              "undt_spectrum_desc_v4 48 字节（ABI 4 增量）");
 
 using namespace undt;
 
@@ -32,8 +36,29 @@ struct TauTab {                      // Engine._tau：相对探头网格（步�
     uint64_t id = 0;                 // 每建一张新编号：GPU 后端按它找显存里的副本
 };
 std::atomic<uint64_t> tab_ids{0};
+std::atomic<uint64_t> spec_ids{0};   // 标定复谱句柄编号：FMC 缓存键用它而不用指针（释放后新句柄可能落在同一地址）
 
 }  // namespace
+
+// 标定复谱 S_cal（SPEC §12）：创建时拷贝并去掉线性相位，之后只读，多个 ctx / 线程同时用同一个句柄是安全的
+struct undt_spectrum_handle {
+    uint64_t id = 0;
+    double tau = 0;                  // interp_delay_s
+    std::vector<double> f;
+    std::vector<cd> d;               // S_k·e^{−i2π f_k τ}
+    // 同 Python CalibratedProbe.spectrum：实部、虚部按 np.interp（left = right = 0，f 等于末点取末点）插，再乘回 e^{+i2π f τ}。
+    // 带外为 0，不外推、不退回高斯谱
+    cd at(double x) const {
+        if (!(x >= f.front() && x <= f.back())) return 0.0;
+        size_t j = (size_t)(std::upper_bound(f.begin(), f.end(), x) - f.begin()) - 1;
+        cd v = d[j];
+        if (j + 1 < f.size() && f[j] != x) {
+            double h = f[j + 1] - f[j], u = x - f[j];
+            v = {(d[j + 1].real() - d[j].real()) / h * u + d[j].real(), (d[j + 1].imag() - d[j].imag()) / h * u + d[j].imag()};
+        }
+        return v * std::polar(1.0, 2 * PI * x * tau);
+    }
+};
 
 struct undt_ctx {
     std::vector<TauTab> tabs;                                      // ≤ 12 张，插入顺序
@@ -524,6 +549,26 @@ void set_peak(undt_peak& pk, const std::vector<double>& env, const Prepared& P) 
     pk.leg = pk.z <= P.S.T ? UNDT_LEG_DIRECT : UNDT_LEG_SKIP;
 }
 
+// 带内频点（SPEC §11.4、§12）：rfftfreq 格点上 f > 0 且 |S(f)| > 1e-3·max_{f>0}|S|，返回首个带内下标 k0。首、末带内频点之间
+// 低于门限的缺口也进表、谱值置 0：Python 的布尔掩码在那里本来就是 0（代数等价），to_time 照旧按连续下标写。名义高斯谱单峰，没有缺口
+template <class T, class F>
+int band(F&& spectrum, int n_t, double fs, std::vector<double>& fb, std::vector<T>& spv) {
+    double val = 1.0 / (n_t * (1.0 / fs)), smax = 0;
+    std::vector<T> s((size_t)n_t / 2 + 1);
+    for (int k = 1; k <= n_t / 2; ++k) smax = std::max(smax, std::abs(s[k] = spectrum(k * val)));
+    int k0 = 0, k1 = -1;
+    for (int k = 1; k <= n_t / 2; ++k)
+        if (std::abs(s[k]) > 1e-3 * smax) {
+            if (!k0) k0 = k;
+            k1 = k;
+        }
+    for (int k = k0; k <= k1; ++k) {
+        fb.push_back(k * val);
+        spv.push_back(std::abs(s[k]) > 1e-3 * smax ? s[k] : T(0));
+    }
+    return k0;
+}
+
 void init_result(undt_result* o) {
     std::memset(o, 0, sizeof(*o));
     undt_peak np{NaN, NaN, NaN, NaN, -1, -1, 0, 0};
@@ -536,8 +581,22 @@ void init_result(undt_result* o) {
     o->fs = o->fmc_peak = NaN;
 }
 
-int32_t run(undt_ctx& C, const undt_job& job, undt_result& R) {
+// cal：标定复谱（amp = CALIBRATED_LINEAR_RF），NULL = 名义高斯谱（ABI 3 的流程，逐位不变）
+int32_t run(undt_ctx& C, const undt_job& job, int32_t amp, const undt_spectrum_handle* cal, undt_result& R) {
     auto tic = std::chrono::steady_clock::now();
+    if (amp == UNDT_AMP_LEGACY_VIRTUAL_REF) {
+        if (cal) throw Error("LEGACY 模式不带复谱句柄");
+    } else if (amp != UNDT_AMP_CALIBRATED_LINEAR_RF) {
+        throw Error("amplitude_mode 须为 LEGACY_VIRTUAL_REF（0）或 CALIBRATED_LINEAR_RF（1）");
+    } else if (!cal) {
+        throw Error("标定模式要给复谱句柄（undt_spectrum_create_v4）");
+    } else if (job.mode == UNDT_MODE_BEAM) {
+        throw Error("标定模式不支持声场：S_cal 是双程整链响应，没有单程发射谱");
+    } else if (job.has_reverb) {
+        throw Error("标定模式不加楔块混响：混响电平按 fmc_peak 的相对量定，会随缺陷变，档案也没有标定混响");
+    } else if (!(job.fs > 0)) {
+        throw Error("标定模式要给标定采样率 fs（不按名义频带自动选）");
+    }
     CancelFlag cancel = job.cancel;
     Prepared P = prepare(job);
     Setup& S = P.S;
@@ -685,20 +744,10 @@ int32_t run(undt_ctx& C, const undt_job& job, undt_result& R) {
         double hg = std::max(0.5e-3, std::min(job.grid_step, 1.0e-3));   // 晶粒表步长（SPEC §10.8）
         mem_guard(P, N, n_t, n_t * (f_hi / fs), job.has_reverb || (job.has_noise && job.noise_rms > 0), eta, gx0, gx1, gz0, gz1,
                   tab_step(job.grid_step), hg);
-        // 带内频点：|S| > 1e-3·max_{f>0}|S|（相对谱峰，SPEC 记号节）
-        double val = 1.0 / (n_t * (1.0 / fs)), smax = 0;
-        for (int k = 1; k <= n_t / 2; ++k) smax = std::max(smax, std::fabs(pr.spectrum(k * val)));
-        std::vector<double> fb, spv;
-        int k0 = -1;
-        for (int k = 1; k <= n_t / 2; ++k) {
-            double f = k * val, s = pr.spectrum(f);
-            if (std::fabs(s) > 1e-3 * smax) {
-                if (k0 < 0) k0 = k;
-                if (k != k0 + (int)fb.size()) throw Error("内部错误：带内频点不连续");
-                fb.push_back(f);
-                spv.push_back(s);
-            }
-        }
+        std::vector<double> fb, spv;                           // 带内频点与名义谱
+        std::vector<cd> spc;                                   // 或标定复谱
+        int k0 = cal ? band([&](double f) { return cal->at(f); }, n_t, fs, fb, spc)
+                     : band([&](double f) { return pr.spectrum(f); }, n_t, fs, fb, spv);
         if (fb.empty()) throw Error("采样率与采集窗下探头频带内没有频点");
         R.n_t = n_t;
         // ---------- FMC（同一场景只算一次） ----------
@@ -707,7 +756,8 @@ int32_t run(undt_ctx& C, const undt_job& job, undt_result& R) {
         fk.insert(fk.end(), {(double)wave, fs, (double)n_t, eta, (double)P.backwall, (double)P.all_modes, job.roughness,
                              (double)job.has_reverb, job.has_reverb ? job.reverb_db : 0.0, (double)job.has_noise,
                              job.has_noise ? job.noise_rms : 0.0, y, P.xg.front(), P.xg.back(), P.zg.back(), t0,
-                             eta > 0 ? gz0 : 0.0, eta > 0 ? gz1 : 0.0, eta > 0 ? hg : 0.0});   // 晶粒深度范围与表步长只在有散斑时进键
+                             eta > 0 ? gz0 : 0.0, eta > 0 ? gz1 : 0.0, eta > 0 ? hg : 0.0,   // 晶粒深度范围与表步长只在有散斑时进键
+                             (double)amp, cal ? (double)cal->id : 0.0});   // 幅值模式与复谱编号放在定长段（缺陷段变长，放末尾可能撞键）
         for (int idx : P.act_idx) {                           // 参与正演的缺陷（截面内挤出型 + 全部点状）
             const undt_flaw& f = job.flaws[idx];
             fk.insert(fk.end(), {(double)idx, (double)f.type, (double)f.tip_diffraction, (double)f.n_pts, f.x, f.z, f.radius, f.length,
@@ -770,7 +820,8 @@ int32_t run(undt_ctx& C, const undt_job& job, undt_result& R) {
             C.rf.assign((size_t)N * N * n_t, 0.0);
             bool added_signal = job.has_reverb || (job.has_noise && job.noise_rms > 0);
             C.spec.resize(C.rf.size());
-            to_time(X.data(), N, spv, k0, n_t, C.rf.data(), added_signal ? nullptr : C.spec.data(), cancel);
+            if (cal) to_time(X.data(), N, spc, k0, n_t, C.rf.data(), added_signal ? nullptr : C.spec.data(), cancel);
+            else to_time(X.data(), N, spv, k0, n_t, C.rf.data(), added_signal ? nullptr : C.spec.data(), cancel);
             double pk = 0;
             for (double v : C.rf) pk = std::max(pk, std::fabs(v));
             C.peak = pk;
@@ -996,27 +1047,8 @@ bool get_mat(const undt_material* m, Material& M, bool solid) {
     return true;
 }
 
-}  // namespace
-
-extern "C" {
-
-UNDT_API int32_t UNDT_CALL undt_abi_version(void) { return UNDT_ABI_VERSION; }
-
-UNDT_API undt_ctx* UNDT_CALL undt_create(void) {
-    try {
-        std::unique_ptr<undt_ctx> c(new undt_ctx());
-        c->gpu = gpu_open(c->backend);
-        return c.release();
-    } catch (...) {
-        return nullptr;
-    }
-}
-
-UNDT_API const char* UNDT_CALL undt_backend_info(const undt_ctx* ctx) { return ctx ? ctx->backend.c_str() : ""; }
-
-UNDT_API void UNDT_CALL undt_destroy(undt_ctx* ctx) { delete ctx; }
-
-UNDT_API int32_t UNDT_CALL undt_compute(undt_ctx* ctx, const undt_job* job, undt_result* out) {
+// undt_compute 与 undt_compute_v4 共用：空指针、调用时已取消、GPU 出错整帧改用 CPU、异常一律转成 UNDT_ERROR
+int32_t compute(undt_ctx* ctx, const undt_job* job, int32_t amp, const undt_spectrum_handle* cal, undt_result* out) {
     if (!out) return UNDT_ERROR;
     init_result(out);
     if (!ctx || !job) {
@@ -1029,7 +1061,7 @@ UNDT_API int32_t UNDT_CALL undt_compute(undt_ctx* ctx, const undt_job* job, undt
     }
     try {
         try {
-            out->status = run(*ctx, *job, *out);
+            out->status = run(*ctx, *job, amp, cal, *out);
         } catch (const GpuError& e) {
             if (!ctx->gpu) throw;
             // 显卡出错（显存不够、驱动重置等）：这个 ctx 永久改用 CPU，清掉 FMC 缓存整帧重算；结果照常返回
@@ -1039,7 +1071,7 @@ UNDT_API int32_t UNDT_CALL undt_compute(undt_ctx* ctx, const undt_job* job, undt
             ctx->fkey.clear();
             ctx->have_bb = false;
             init_result(out);
-            out->status = run(*ctx, *job, *out);
+            out->status = run(*ctx, *job, amp, cal, *out);
         }
     } catch (const Cancelled&) {
         // 缺陷正演开始前已清键，完整 FMC 才提交键。取消成像仍可复用已经完成的 FMC。
@@ -1062,6 +1094,60 @@ UNDT_API int32_t UNDT_CALL undt_compute(undt_ctx* ctx, const undt_job* job, undt
     }
     return out->status;
 }
+
+}  // namespace
+
+extern "C" {
+
+UNDT_API int32_t UNDT_CALL undt_abi_version(void) { return UNDT_ABI_VERSION; }
+
+UNDT_API undt_ctx* UNDT_CALL undt_create(void) {
+    try {
+        std::unique_ptr<undt_ctx> c(new undt_ctx());
+        c->gpu = gpu_open(c->backend);
+        return c.release();
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+UNDT_API const char* UNDT_CALL undt_backend_info(const undt_ctx* ctx) { return ctx ? ctx->backend.c_str() : ""; }
+
+UNDT_API void UNDT_CALL undt_destroy(undt_ctx* ctx) { delete ctx; }
+
+UNDT_API int32_t UNDT_CALL undt_compute(undt_ctx* ctx, const undt_job* job, undt_result* out) {
+    return compute(ctx, job, UNDT_AMP_LEGACY_VIRTUAL_REF, nullptr, out);
+}
+
+UNDT_API int32_t UNDT_CALL undt_compute_v4(undt_ctx* ctx, const undt_job* job, int32_t amplitude_mode,
+                                           const undt_spectrum_handle* spectrum, undt_result* out) {
+    return compute(ctx, job, amplitude_mode, spectrum, out);
+}
+
+UNDT_API int32_t UNDT_CALL undt_spectrum_create_v4(const undt_spectrum_desc_v4* desc, undt_spectrum_handle** out) {
+    if (out) *out = nullptr;
+    return guarded([&] {
+        const undt_spectrum_desc_v4* d = desc;
+        // count 先于数组查：越界的 count 不能拿去读调用方的数组
+        if (!d || !out || d->struct_size != (int32_t)sizeof(undt_spectrum_desc_v4) || d->kind != UNDT_SPECTRUM_FULL_TWO_WAY_CHAIN ||
+            d->flags != 0 || d->count < 2 || d->count > 1000000 || !d->f_hz || !d->re || !d->im || !std::isfinite(d->interp_delay_s))
+            return UNDT_ERROR;
+        for (int32_t k = 0; k < d->count; ++k)
+            if (!std::isfinite(d->f_hz[k]) || !std::isfinite(d->re[k]) || !std::isfinite(d->im[k]) ||
+                !(k ? d->f_hz[k] > d->f_hz[k - 1] : d->f_hz[0] >= 0))
+                return UNDT_ERROR;
+        std::unique_ptr<undt_spectrum_handle> h(new undt_spectrum_handle());
+        h->tau = d->interp_delay_s;
+        h->f.assign(d->f_hz, d->f_hz + d->count);
+        h->d.resize(h->f.size());
+        for (size_t k = 0; k < h->f.size(); ++k) h->d[k] = cd(d->re[k], d->im[k]) * std::polar(1.0, -2 * PI * h->f[k] * h->tau);
+        h->id = ++spec_ids;
+        *out = h.release();
+        return UNDT_OK;
+    });
+}
+
+UNDT_API void UNDT_CALL undt_spectrum_release_v4(undt_spectrum_handle* h) { delete h; }
 
 UNDT_API int32_t UNDT_CALL undt_material_preset(const char* name, undt_material* out, double* typical_eta) {
     if (!name || !out) return -1;

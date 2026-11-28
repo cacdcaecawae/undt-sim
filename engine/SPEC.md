@@ -237,7 +237,7 @@ E(Δy; R, k) = (F(u₊) − F(u₋)) / (1 + i),   F(u) = C(u) + i·S(u),   u± =
 
 ### 11.4 带内频点按谱峰的相对门限
 - `f > 0` 且 `|S(f)| > 1e-3·max_{f>0}|S|`（全零谱 → 空频带 → 报错）。标定成弱参考回波的系统函数（Python `CalibratedProbe`，|S| ~ 1e-3）
-  不再被绝对门限整段滤掉，绝对增益不变。C ABI 只有名义高斯谱（峰值 ≈ 1），与旧门限只差恰好落在 `[1e-3·max, 1e-3]` 的格点。
+  不再被绝对门限整段滤掉，绝对增益不变。C ABI 的名义高斯谱（峰值 ≈ 1）与旧门限只差恰好落在 `[1e-3·max, 1e-3]` 的格点（标定复谱见 §12）。
   楔块混响的带限波形用同一频带。`beam_pulse` 的频点（0.1 MHz 起、20 kHz 步、名义谱）仍按绝对 1e-3。
 
 ### 11.5 GPU 级数核的转换组互易
@@ -246,3 +246,57 @@ E(Δy; R, k) = (F(u₊) − F(u₋)) / (1 + i),   F(u) = C(u) + i·S(u),   u± =
   但单精度里各算一遍舍入不同，FMC 互易误差 1.2e-8（CPU 双精度 6e-16），过不了 AGENTS §4 第 2 条的 `rtol 1e-10`。
 - 现与 Kirchhoff 核同一写法：只发射 LT，一个线程算 LT(i,j) + LT(j,i) 写 (i,j)、(j,i) 两处。这是代数恒等式（不是对 FMC 求 (X + Xᵀ)/2），
   省掉 TL 一组的计算；CPU 仍按两组独立精确系数算，所以 CPU 互易测试继续独立核对系数，GPU 对 CPU 对拍（1e-4）核对 GPU 的 LT。
+
+## 12. ABI 4 增量：标定复谱句柄与线性幅值模式（2026-11-27，v3 不变）
+
+`UNDT_ABI_VERSION` 仍是 3，v3 的导出与结构体一字节不变；新增三个导出 `undt_spectrum_create_v4`、`undt_spectrum_release_v4`、
+`undt_compute_v4`，调用方按名字运行时探测（C# GetProcAddress、ctypes hasattr），缺了就不许跑标定模式（绝不静默退回高斯谱）。
+Python 协议仍是 3：作业加 `amplitude_mode`（`"legacy_virtual_ref"` 默认 | `"calibrated_linear_rf"`）与 `spectrum`。
+
+### 12.1 描述符与句柄
+- `undt_spectrum_desc_v4`（x64 48 字节：struct_size 0、kind 4、count 8、flags 12、f_hz 16、re 24、im 32、interp_delay_s 40），
+  C++ static_assert、Python ctypes 断言、C# 三处写死。
+- `create` 校验：desc、out 非空；struct_size = 48，kind = `UNDT_SPECTRUM_FULL_TWO_WAY_CHAIN`（1），flags = 0；2 ≤ count ≤ 1 000 000
+  （先查 count 再读数组）；f_hz、re、im 非空；全部数值与 interp_delay_s 有限；f_hz[0] ≥ 0 且严格递增。不合法 → UNDT_ERROR，*out = NULL。
+  Python 的 `spectrum = {f_hz, re, im, interp_delay_s}` 同一套规则（另要求字段不多不少、三个数组一维等长）。
+- 句柄不可变：返回前拷贝数组，并预算去线性相位的样点 `d_k = S_k·e^{−i2π f_k τ}`（τ = interp_delay_s）。进程内唯一的 64 位编号（原子计数）
+  进 FMC 缓存键，ctx 不存句柄指针，所以用到它的 `compute_v4` 都返回后即可释放（C# SafeHandle 保证顺序）；释放后新建的句柄可能落在同一地址，
+  键用编号不会串帧。`release(NULL)` 空操作。只读：多个 ctx、多个线程可同时用同一个句柄。
+
+### 12.2 复谱取值（两种语言同一公式）
+- f < f_0 或 f > f_{n−1}：`S(f) = 0`（不外推、不退回高斯谱）；否则 `S(f) = [interp(f; Re d) + i·interp(f; Im d)]·e^{+i2π f τ}`。
+  interp 为 `np.interp` 语义：f 等于某个 f_j（含末点）取 d_j，其余 `(d_{j+1} − d_j)/(f_{j+1} − f_j)·(f − f_j) + d_j`，f_j ≤ f < f_{j+1}。
+- 内核不做带边渐消（发布的 S_cal 已是最终值）。τ 只让插值走在慢变的残余相位上，不额外叠加传播延时：粗网格上 e^{iωτ} 每格转好几圈时直接插
+  实虚部会塌幅（0.25 MHz 网格、τ = 3 μs 每格 4.7 rad，格中间幅值 0.71）。
+- Python：`CalibratedProbe(f_cal, s_cal, interp_delay)`；interp_delay = 0 时不乘 e^0（乘 1 − 0i 会翻转零的符号），与旧版逐位相同。
+
+### 12.3 标定模式（`UNDT_AMP_CALIBRATED_LINEAR_RF`）
+- S(f) 替换名义高斯谱，用在名义谱进 FMC 的所有地方：
+  - 带内频点：rfftfreq 格点上 `f > 0` 且 `|S(f)| > 1e-3·max_{f>0}|S|`（同 §11.4）。C++ 把首、末带内频点之间低于门限的缺口频点也放进频点表、
+    谱值置 0：Python 的布尔掩码在那里本来就是 0（代数等价），频点表仍连续。名义高斯谱单峰，没有缺口，旧路径不变。
+  - `to_time`：每个收发对、每个频点乘一次 S(f)（复数），`conj` + irfft 仍是全库唯一的共轭出口；DC、Nyquist 频点只取实部
+    （同 numpy irfft，支撑到 fs/2 且末点虚部非零时 Nyquist 的虚部照样丢掉）。C++ 的 `to_time` 是谱元素类型的模板
+    （double：名义谱，与 ABI 3 逐位相同；complex：标定谱），不把名义谱转成复数。
+- 电子噪声不变：`rf += N(0, 1)·job.noise_rms`，在整链响应之后、成像之前注入一次，不按 fmc_peak 缩放（客户端给档案的 noise_rms_rf_equiv）。
+  fmc_peak 仍是确定性 FMC 的 |rf| 峰值，只作读数。输出是参考增益下的线性 RF，不做任何峰值归一。
+- 仍按名义 f0 / bw（客户端锁定）：给定 fs 的 `f_hi ≥ fs/2` 检查、采集窗尾长 `2 μs + 6/(2πσ_f)`、裂纹面元间距 c/f0/16。
+  shortcut: S_cal 自带的整体延时（电路、触发零点）超过尾长时末端回波循环折返；要按 S_cal 的冲激响应长度定尾长时两边一起改。
+- 拒收（UNDT_ERROR、原因写 out->error；Python 抛 ValueError，同文）：
+  beam 模式「标定模式不支持声场：S_cal 是双程整链响应，没有单程发射谱」；has_reverb ≠ 0（`wedge_reverb_db` 非 null）
+  「标定模式不加楔块混响：混响电平按 fmc_peak 的相对量定，会随缺陷变，档案也没有标定混响」；fs ≤ 0「标定模式要给标定采样率 fs（不按名义频带自动选）」；
+  缺句柄（缺 `spectrum`）。LEGACY 带句柄（带 `spectrum`）、未知 amplitude_mode 也拒收。
+- FMC 缓存键加 (amplitude_mode, 句柄编号)，放在键的定长段（缺陷段变长，放末尾理论上会和折线顶点撞键）。Python 的键本来就逐字段含
+  CalibratedProbe（f_cal、s_cal 全字节、interp_delay）。走时表、晶粒表、底面回波与谱无关：Python 的走时表也改成只按几何进键，与 C++ 同一规则
+  （否则同一引擎先算名义、再算标定时 Python 重建、C++ 复用，表原点不同）。
+
+### 12.4 LEGACY（`UNDT_AMP_LEGACY_VIRTUAL_REF`）与入口
+- spectrum 必须为 NULL。`undt_compute` 就是 `compute(LEGACY, NULL)`，与 `undt_compute_v4` 共用参数检查、取消、GPU 出错整帧改 CPU、异常处理，
+  结果逐位相同（对拍：5 个 ABI 3 用例 × CPU / GPU，各自新建 ctx，图像、FMC、A 扫、逐视图图 `array_equal`）。
+- GPU 不用改（`fmc.cu` / `fmc.ptx` 不动）：CUDA 只做谱相乘之前（缺陷散射、晶粒 splat 写进频域 X）和 FMC 之后（走时表、DAS）的部分，
+  谱相乘在 CPU 的 `to_time` 里。
+
+### 12.5 对拍与自检（实测，2026-11-27）
+- 非高斯复谱（双峰 + 非线性相位 + 线性相位 0.3 μs，0.25 MHz 网格支撑到 fs/2 = 12.5 MHz、末点虚部非零，6.0–6.25 MHz 置零形成带内缺口）：
+  接触式 8 阵元 / 楔块 8 阵元横通孔，FMC 对本库 CPU 4e-16 / 1e-15、GPU 1.1e-7 / 6e-8；TFM 与单视图多视图图像 ≤ 2.3e-7；A 扫 ≤ 6.5e-8；FMC 互易 4e-16。
+- S1 = 3.7·S0·e^{+i2πf·10/fs}、τ1 = τ0 + 10/fs：FMC1 = 3.7·roll(FMC0, 10) 到 4.9e-16（CPU、GPU），主峰晚 10 点；参考谱减半 TFM 峰 −6.0206 dB（误差 0）。
+- 标定模式 (加噪 − 不加噪) 与缺陷无关（舍入级），rms = noise_rms；同一句柄再算 fmc_ms = 0，换句柄、切回 LEGACY 都重算。

@@ -11,11 +11,11 @@ import pytest
 
 from undt.__main__ import main
 from undt.engine import Engine, backwall_combos, flaw_views, run, section_flaws
-from undt.forward import simulate_fmc, split_flaw
+from undt.forward import _band, simulate_fmc, split_flaw
 from undt.imaging import sscan, sscan_grid, tfm, tfm_views, tof, tof_path
 from undt.physics import exit_point, focal_law
 from undt.materials import REXOLITE, STEEL, speckle_grains
-from undt.probe import WedgeArray
+from undt.probe import CalibratedProbe, WedgeArray
 from undt.scatter import SDH, Crack, DiscFBH, Pore
 
 T = 19.05e-3
@@ -401,3 +401,78 @@ def test_tau_table_step_follows_the_grid_step():
     X, Z = np.meshgrid(r["x"], r["z"])
     ref = tfm(e._fmc[1], r["fs"], tof(WedgeArray(n_el=8, x_center=-25.37e-3), REXOLITE, STEEL, np.c_[X.ravel(), Z.ravel()])).reshape(X.shape)
     assert len(e._tabs) == 3 and np.abs(r["image"] - ref).max() < 1e-2 * ref.max()
+
+
+# ---------------- 标定复谱与线性幅值模式（SPEC §12，C ABI 4 的对拍在 test_native_parity.py） ----------------
+
+def _s_cal(tau, fs=25e6):
+    """非高斯复谱：双峰幅度 + 非线性相位 + 线性相位 e^{+i2πfτ}，0.25 MHz 粗网格从 0.5 MHz 一直到 fs/2（末点虚部非零）。"""
+    f = np.arange(0.5e6, fs / 2 + 1, 0.25e6)
+    return f, (np.exp(-((f - 4e6) / 2.5e6) ** 2) + 0.4 * np.exp(-((f - 8.5e6) / 2e6) ** 2) + 0.05) \
+        * np.exp(1j * (0.8 * np.sin(f / 1.7e6) + 2 * np.pi * f * tau))
+
+
+def _cal(f, s, tau):
+    return dict(amplitude_mode="calibrated_linear_rf", spectrum=dict(f_hz=f, re=s.real, im=s.imag, interp_delay_s=tau))
+
+
+CAL_JOB = dict(mode="tfm", wedge=None, wave="L", fs=25e6, probe=dict(n_el=8, f0=5e6, wedge_deg=0.0, height=0.0, x_center=0.0),
+               part=dict(material="carbon_steel", T=T, speckle="none"), backwall=False, all_modes=False,
+               flaws=[dict(type="sdh", center=[2e-3, 10e-3], radius=1e-3, y=[-1, 1])], grid=dict(x=[-5e-3, 8e-3], z=[5e-3, 15e-3], step=0.5e-3))
+
+
+def test_calibrated_spectrum_interpolates_without_the_linear_phase():
+    # interp_delay = 0 与旧版逐位相同。给了 τ：先去线性相位再插实虚部、再乘回，纯延时谱 2·e^{+i2πfτ}（τ = 3 μs，0.25 MHz 网格每格转 4.7 rad）
+    # 插出来仍是精确的 2·e^{+i2πxτ}（不去相位直接插，格中间幅值塌到 0.71·2）；带外为 0，f 等于首末点取首末点
+    f, s = _s_cal(0.3e-6)
+    x = np.r_[np.linspace(0, 13e6, 2001), f[0], f[-1]]
+    old = np.interp(x, f, s.real, 0, 0) + 1j * np.interp(x, f, s.imag, 0, 0)
+    assert CalibratedProbe(f_cal=f, s_cal=s).spectrum(x).tobytes() == old.tobytes()
+    tau, inside = 3e-6, (x >= f[0]) & (x <= f[-1])
+    pure = 2 * np.exp(2j * np.pi * f * tau)
+    got = CalibratedProbe(f_cal=f, s_cal=pure, interp_delay=tau).spectrum(x)
+    assert np.abs(got[inside] - 2 * np.exp(2j * np.pi * x[inside] * tau)).max() < 1e-12 and not got[~inside].any()
+    assert np.abs(CalibratedProbe(f_cal=f, s_cal=pure).spectrum(x[inside])).min() < 0.72 * 2
+
+
+def test_calibrated_mode_is_linear_in_the_spectrum_and_keeps_the_noise_absolute():
+    # S_cal 替换名义谱、每收发对乘一次：S1 = 3.7·S0·e^{+i2πf·10/fs}（interp_delay 跟着加 10/fs）→ FMC1 = 3.7·roll(FMC0, 10)（循环合成，
+    # 实测 7e-16），主峰正好晚 10 个样点。Nyquist 频点在带内（DC / Nyquist 只取实部也满足平移）。电子噪声仍是 noise_rms 绝对值、
+    # 整链响应之后注入一次，不按 fmc_peak 缩放：(加噪 − 不加噪) 与有没有缺陷无关
+    fs, tau = 25e6, 0.3e-6
+    f, s0 = _s_cal(tau)
+    e = Engine()
+    r0 = e.compute(dict(CAL_JOB, **_cal(f, s0, tau)))
+    fmc0 = e._fmc[1]
+    assert _band(CalibratedProbe(f_cal=f, s_cal=s0, interp_delay=tau), np.fft.rfftfreq(r0["n_t"], 1 / fs))[-1]
+    r1 = e.compute(dict(CAL_JOB, **_cal(f, 3.7 * s0 * np.exp(2j * np.pi * f * 10 / fs), tau + 10 / fs)))
+    ref = 3.7 * np.roll(fmc0, 10, axis=-1)
+    assert r1["timing"]["fmc"] > 0 and np.abs(e._fmc[1] - ref).max() < 1e-12 * np.abs(ref).max()
+    assert np.abs(e._fmc[1]).max((0, 1)).argmax() == (np.abs(fmc0).max((0, 1)).argmax() + 10) % r0["n_t"]
+    assert r1["fmc_peak"] == pytest.approx(3.7 * r0["fmc_peak"], rel=1e-12)
+    nr, d = 1e-2 * r0["fmc_peak"], []
+    for flaws in (CAL_JOB["flaws"], []):
+        job = dict(CAL_JOB, flaws=flaws, **_cal(f, s0, tau))
+        e.compute(job)
+        clean = e._fmc[1]
+        e.compute(dict(job, noise_rms=nr))
+        d.append(e._fmc[1] - clean)
+    assert np.abs(d[0] - d[1]).max() < 1e-12 * nr and abs(d[1].std() / nr - 1) < 0.03
+
+
+def test_calibrated_mode_rejections():
+    # 同 C ABI 4 的 undt_compute_v4 与 undt_spectrum_create_v4（SPEC §12）
+    f, s = _s_cal(0.3e-6)
+    good = dict(CAL_JOB, **_cal(f, s, 0.3e-6))
+    sp, e = good["spectrum"], Engine()
+    for bad, why in ((dict(good, mode="beam_field", ascan_angle=0.0), "声场"), (dict(good, wedge_reverb_db=-30.0), "混响"),
+                     ({k: v for k, v in good.items() if k != "fs"}, "采样率 fs"), (dict(good, fs=0), "采样率 fs"),
+                     ({k: v for k, v in good.items() if k != "spectrum"}, "复谱 spectrum"), (dict(CAL_JOB, spectrum=sp), "LEGACY"),
+                     (dict(good, amplitude_mode="calibrated"), "amplitude_mode"),
+                     (dict(good, spectrum=dict(sp, f_hz=f[::-1])), "严格递增"), (dict(good, spectrum=dict(sp, f_hz=f - 1e6)), "≥ 0"),
+                     (dict(good, spectrum=dict(sp, re=s.real[:-1])), "等长"),
+                     (dict(good, spectrum=dict(f_hz=f[:1], re=s.real[:1], im=s.imag[:1], interp_delay_s=0.0)), "1000000"),
+                     (dict(good, spectrum={k: v for k, v in sp.items() if k != "interp_delay_s"}), "interp_delay_s"),
+                     (dict(good, spectrum=dict(sp, interp_delay_s=float("nan"))), "有限")):
+        with pytest.raises(ValueError, match=why):
+            e.compute(bad)

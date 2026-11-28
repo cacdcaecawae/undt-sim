@@ -229,6 +229,33 @@ UNDT_API int32_t UNDT_CALL undt_scatter(const undt_flaw* flaw, const undt_materi
  * undt_material 64，undt_probe 88，undt_flaw 112，undt_job 456，undt_peak 48，undt_result 856。
  * ABI 3 新字段的偏移：job.want_views 440、job.t0 448；result.t0 832、n_views 840、view_bits 844、view_images 848。 */
 
+/* ---- ABI 4 增量（SPEC §12）：v3 的导出与结构体一字节不变；下列入口运行时探测（GetProcAddress / ctypes hasattr），缺了就不许跑标定模式 ---- */
+enum { UNDT_AMP_LEGACY_VIRTUAL_REF = 0, UNDT_AMP_CALIBRATED_LINEAR_RF = 1 };
+enum { UNDT_SPECTRUM_FULL_TWO_WAY_CHAIN = 1 };
+typedef struct undt_spectrum_desc_v4 {
+    int32_t struct_size;      /* = sizeof(undt_spectrum_desc_v4) = 48 */
+    int32_t kind;             /* UNDT_SPECTRUM_FULL_TWO_WAY_CHAIN */
+    int32_t count;            /* 频点数 ≥ 2 */
+    int32_t flags;            /* 保留，须为 0 */
+    const double* f_hz;       /* count 个：有限、≥ 0、严格递增 */
+    const double* re;         /* S_cal 实部、虚部：e^{-iωt} 约定的最终双程整链物理相量（直接替换名义谱） */
+    const double* im;
+    double interp_delay_s;    /* 有限；只用于去线性相位后插值，不额外叠加传播延时 */
+} undt_spectrum_desc_v4;
+typedef struct undt_spectrum_handle undt_spectrum_handle;
+/* 校验 desc（struct_size = 48、kind = 1、flags = 0、2 ≤ count ≤ 1000000、指针非空、数值有限、f_hz[0] ≥ 0 且严格递增），
+ * 返回前拷贝数组，*out 为不可变句柄（进程内唯一编号进 FMC 缓存键，ctx 不存句柄指针）。不合法返回 UNDT_ERROR 且 *out = NULL。 */
+UNDT_API int32_t UNDT_CALL undt_spectrum_create_v4(const undt_spectrum_desc_v4* desc, undt_spectrum_handle** out);
+/* NULL 为空操作。只在用到它的 undt_compute_v4 调用都已返回之后释放（C# SafeHandle 保证）；之后同一 ctx 照常可用。 */
+UNDT_API void UNDT_CALL undt_spectrum_release_v4(undt_spectrum_handle* h);
+/* 同 undt_compute（参数校验、取消、GPU 出错整帧改 CPU、result 指针有效期都相同），另选幅值模式：
+ *   LEGACY_VIRTUAL_REF：spectrum 须为 NULL，结果与 undt_compute 逐位相同；
+ *   CALIBRATED_LINEAR_RF：S_cal(f) 替换名义高斯谱（每收发对乘一次），输出参考增益下的线性 RF，不做任何峰值归一；
+ *     不支持 beam 模式、楔块混响，job.fs 必须 > 0（标定采样率）。电子噪声照旧按 job.noise_rms 绝对值注入一次。 */
+UNDT_API int32_t UNDT_CALL undt_compute_v4(undt_ctx* ctx, const undt_job* job, int32_t amplitude_mode,
+                                           const undt_spectrum_handle* spectrum, undt_result* out);
+/* x64：undt_spectrum_desc_v4 48 字节，偏移 struct_size 0、kind 4、count 8、flags 12、f_hz 16、re 24、im 32、interp_delay_s 40。 */
+
 #ifdef __cplusplus
 }
 #endif

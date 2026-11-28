@@ -263,8 +263,10 @@ void grains_fmc(const Setup& S, int wave, const Grains& G, const Freq& F, double
 double grain_cache_bytes(const GrainCache& cache);         // 缓存里各晶粒表的字节数（内存守卫用）
 // 楔块混响杂波（起始 rms = 1）：rf[(i·N + j)·n_t + t]，第 t 个样点的绝对时刻 t0 + t/fs
 std::vector<double> wedge_reverb(const Setup& S, const std::vector<double>& fband, double fs, int n_t, uint64_t seed, double t0);
-// 频域 X（带内）→ 实信号：rf[(i·N + j)·n_t + t] = irfft(conj(X·S(f)))，k0 为带内首个 rfft 频点下标
-void to_time(const cd* X, int N, const std::vector<double>& spec, int k0, int n_t, double* rf, cd* analytic_spec, CancelFlag c);
+// 频域 X（带内）→ 实信号：rf[(i·N + j)·n_t + t] = irfft(conj(X·S(f)))，k0 为带内首个 rfft 频点下标。
+// S = double：名义高斯谱（与 ABI 3 逐位相同）；S = cd：标定复谱 S_cal（SPEC §12）。forward.cpp 显式实例化这两种
+template <class S>
+void to_time(const cd* X, int N, const std::vector<S>& spec, int k0, int n_t, double* rf, cd* analytic_spec, CancelFlag c);
 
 // ---------------- 成像（imaging.cpp），对应 undt.imaging ----------------
 void hilbert_spec(const double* rf, int64_t C, int n, cd* spec, CancelFlag c);   // _hilbert_spec：FFT(rf)·h
