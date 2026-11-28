@@ -1,17 +1,58 @@
 // TpacGrab.exe：TPAC OEMPA 的隔离采集小进程（UndtSim.exe 不引用 SDK，向导经 stdio 调它；也能单独在命令行里采数）。
-//   TpacGrab.exe [--mock] [--scene 场景.json] serve                 常驻：stdin 每行一个 JSON 请求 → stdout 每行一个 JSON 响应，读到 EOF 或 quit 退出
-//   TpacGrab.exe [--mock] [--scene 场景.json] <cmd> [--json <JSON 或 @文件>]   一次性：执行一个命令、打印一行，退出码 0 / 1
-// 命令：connect、configure、status、window、preview、grab、import（把已有的 .npy + .txt 单帧文件当成一次 grab，不碰设备）、stop、scene（仅 mock）、quit。请求里带 address 时先连接、带 probe 时先配置
-// （一次性模式一条命令就能采：grab --json @请求.json）。响应 {"ok":true,…} / {"ok":false,"error":"原因"}；stdout 只出协议行，日志走 stderr。
+//   TpacGrab.exe [--mock] [--scene 场景.json] [--parent <pid>] serve                                 常驻：stdin 每行一个 JSON 请求 → stdout 每行一个 JSON 响应
+//   TpacGrab.exe [--mock] [--scene 场景.json] [--parent <pid>] <cmd> [--json <JSON 或 @文件>]   一次性：执行一个命令、打印一行，退出码 0 / 1
+// stdout 只出协议行（ASCII，非 ASCII 转 \uXXXX），日志走 stderr。响应 {"ok":true,…} / {"ok":false,"error":"原因"}；被取消的是 {"ok":false,"error":"已取消","cancelled":true}。
+// serve：stdin 由单独的读线程收进队列，主线程按顺序一条一条做，每条请求回一行、按顺序（cancel 除外）。
+//   读线程给 cancel 以外的每一行编号（1、2、…）。{"cmd":"cancel"}：读线程当场处理、不回行，把取消线设到已读到的最大编号；编号 ≤ 取消线的请求都算取消：
+//     正在做的 preview / grab / import 在帧与帧之间（等帧时每 0.1 s）停下、关发射、删掉这一批已写的文件，回「已取消」；还排着的开头就回「已取消」、不碰设备
+//     （quit、stop 除外：stop 总是关发射）。没有请求在做时发 cancel 什么也不取消；cancel 之后读到的请求不受影响。
+//   quit、stdin 关了（EOF）、父进程没了：取消线设到无穷大。quit 按顺序回 {"bye":true} 后退出；EOF：排着的都回「已取消」后退出。
+//   --parent <pid>：那个进程没了 = 全部取消、排着的不再做，退出；启动时它就不在 → 报错、退出码 1。
+//   每条退出路径（quit、EOF、父进程没了、异常）都先关发射（SDK 能读回时读回确认）再断开设备。
+// 命令（请求里带 address 时先连接、带 probe 时先配置，一次性模式一条命令就能采：grab --json @请求.json）：
+//   connect   {address, hardware="OEMPAmini"} → {hardware, serial, elements, aperture, sdk_version, simulated, max_points, fs_max_hz}
+//   configure {probe:{n_el, pitch, width, f0, bw, elevation=0, first_element=0}, point_factor=1|2, voltage_v?, pulse_width_s?}
+//             → 锁定的参数 {probe, point_factor, fs_hz, voltage_v, pulse_width_s, mode:"ctfm", tx_count:1, rectification:"signed"}。
+//             已经配置过时先关发射再换（换 25 MHz 就这样）；失败后算没配置。每个 cycle 要收的阵元数超过设备的 aperture 时报错。
+//   status    → {connected, configured, simulated, hardware, serial, fs_hz, max_points, locked, checks}。checks（没配置时 null）：
+//             tgc_off、averaging_off、raw_rf、ctfm_tx1、rx_aperture、window、high_voltage_v 各一个 {state: confirmed|mismatch|unsupported, value, expected,
+//             source: readback|setup_file|mock, note}（见 Readback），逐 cycle 的项查全部 cycle。有 mismatch 时 preview / grab 拒采，error 里点名
+//             （源在开发射前查；这里对每一帧再查一道）。
+//   window    {t_s:[起, 止], margin_s=4e-6, point_factor?} → {start_s, range_s, points, fs_hz, fits, suggest_point_factor}。不碰设备，连接前就能用：
+//             point_factor 不给时用已配置的，再没有就 1；没连接时按 4095 点。
+//   preview   {gain_analog_db, gain_digital_db=0, start_s, range_s, prf_scale=1, element=n_el/2, gate_s?, gates_s?, mock?}
+//             → {t0_s, dt_s, full_scale, ascan, element, gain_analog_db, gain_digital_db, gain_readback, peak_gate, clip_gate, clip_any,
+//                rms_gate, peak_gate_by_gate, clip_gate_by_gate, rms_gate_by_gate, seq}（单帧，by_gate 按门的顺序）
+//   grab      preview 的字段 + {frames=32, dir, name, batch?} → {t0_s, dt_s, full_scale, ascan, element, gain_analog_db, gain_digital_db, gain_readback,
+//             records, metrics, metrics_by_gate, batch}。文件 <name>_<batch>_<NNN>.npy + .txt（batch 不给时生成：时间 + 计数）；先写 .part 再改名，
+//             从不覆盖（同名已有就报错）；半路失败 / 取消时删掉这一批写过的。接不接受这一批由客户端定，不要的它自己删。
+//   import    {files:[.npy 路径], dir, name, batch?, element?, gate_s?, gates_s?, gain_analog_db?, gain_digital_db?}
+//             → {t0_s, dt_s, full_scale, ascan, gain_analog_db, gain_digital_db, gain_readback, n_el, records, metrics, metrics_by_gate, batch}：
+//             把已有的 .npy + 同名 .txt 当一次 grab（不碰设备，存法同 grab）。.npy 头逐项查（GrabFile.ReadNpy）；mode 只收 ctfm（ctfm_wedge 等拒收）；
+//             effective_bits 文件头有就用，没有按 bit_size + 型号（同 pastudio.py）；增益逐项：文件头有 = file_header，没有就要请求里给 = operator_log，
+//             两边都没有报错；文件头的 source_* 进 record.config。
+//   stop      → {}：关发射（预览停下时发；不发的话 5 s 没人取帧也自己关）。
+//   scene     （仅 mock）{truth, materials, specimens, checks?} → {}：换场景；checks = {键: "mismatch"|"unsupported"|"confirmed"} 强制读回检查的状态。
+//   quit      → {bye:true}
+// 门：gate_s（一个）在前、gates_s（[[起, 止], …]）接着；闭区间：第 k 个采样在门里当且仅当 起 ≤ t0 + k·dt ≤ 止。metrics = 第一个门（没给门时整个窗）
+//   + clip_any；metrics_by_gate 每个门一份 {clip_gate, peak_gate, rms_gate, snr_gate_db, frame_corr_min, jitter_samples, noise_rms}（没给门时 []）。
+//   rms_gate = 平均帧门内全部发收对的 RMS（计数）；noise_rms = 帧间差分估的单帧噪声（≥ 2 帧才有，否则 null）。
+// 记录（契约 v2 record）：tcg_on_rf = 读回值（读不回时是设置文件保证的 false），averaging = {1, none}；来源在 record.config：
+//   {readback:{tcg_on_rf, averaging: {value, state, source}, gain_analog_db, gain_digital_db: {value, source}}, checks（grab：整份读回检查）,
+//    element_offset, hardware, serial, batch, seq, source_*（import）}。
+// 每条 preview / grab 都是新的帧边界：收到请求之前就开始拼的帧不要（同一组设置连着预览时不交出旧帧）；改了设置（增益 / 窗 / PRF）后的第一帧也不要。
 // 强制接触式单阵元全矩阵（CTFM、TxCount = 1）、原始 RF、不开 TGC / DAC、不平均；configure 之后只有增益、窗（start / range）、PRF 倍数能变。
 // 真机部分在 bin\TpacGrabSdk.dll（有 ext\tpac\ 或 UNDT_TPAC_SDK 时 build.bat 才编），运行时加载；没有它 --mock 照常能用。
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Text;
+using System.Threading;
 
 namespace TpacGrab
 {
@@ -22,13 +63,18 @@ namespace TpacGrab
         static IGrabSource src;
         static GrabConfig cfg;
         static Dictionary<string, object> cfgEcho, info;
-        static long seq;
+        static long seq, batches;
+        // 取消线：编号 ≤ 它的请求都算取消（cancel：设到已读到的最大编号；quit、EOF、父进程没了：long.MaxValue）。读线程、父进程线程写，主线程读
+        static long cancelMark;
+        static volatile bool parentGone;
 
         static int Main(string[] args)
         {
             var o = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false)) { AutoFlush = true };
-            Console.SetError(new StreamWriter(Console.OpenStandardError(), new UTF8Encoding(false)) { AutoFlush = true });
+            // stderr 只是诊断：父进程没了时管道断开、写不进去，不能让关发射、断开那条退出路径跟着抛出去
+            Console.SetError(new QuietWriter(new StreamWriter(Console.OpenStandardError(), new UTF8Encoding(false)) { AutoFlush = true }));
             string cmd = null, json = null;
+            Process parent = null;
             try
             {
                 for (int i = 0; i < args.Length; i++)
@@ -36,34 +82,53 @@ namespace TpacGrab
                     if (args[i] == "--mock") mockMode = true;
                     else if (args[i] == "--scene" && i + 1 < args.Length) sceneJson = File.ReadAllText(args[++i], Encoding.UTF8);
                     else if (args[i] == "--json" && i + 1 < args.Length) { json = args[++i]; if (json.StartsWith("@")) json = File.ReadAllText(json.Substring(1), Encoding.UTF8); }
+                    else if (args[i] == "--parent" && i + 1 < args.Length) parent = Parent(args[++i]);
                     else if (cmd == null && !args[i].StartsWith("--")) cmd = args[i];
                     else throw new ArgumentException("不认识的参数 " + args[i]);
                 }
-                if (cmd == null) throw new ArgumentException("用法：TpacGrab.exe [--mock] [--scene 场景.json] serve | <connect|configure|status|window|preview|grab|scene> [--json <JSON 或 @文件>]");
+                if (cmd == null) throw new ArgumentException("用法：TpacGrab.exe [--mock] [--scene 场景.json] [--parent <pid>] serve | <connect|configure|status|window|preview|grab|import|stop|scene> [--json <JSON 或 @文件>]");
             }
             catch (Exception e) when (e is ArgumentException || e is IOException || e is UnauthorizedAccessException)
             {
                 o.WriteLine(Json.Write(Fail(e)));
                 return 1;
             }
+            var queue = new BlockingCollection<Tuple<long, long, string>>();
+            if (parent != null)
+                new Thread(() =>
+                {
+                    // 线程顶层：异常穿出去会不走 finally 直接结束进程（发射可能还开着），所以全接住
+                    try { parent.WaitForExit(); }
+                    catch (Exception e) { Console.Error.WriteLine("TpacGrab：等不了父进程 " + e.Message); return; }
+                    Console.Error.WriteLine("TpacGrab：父进程 " + parent.Id + " 没了：取消、关发射、退出");
+                    parentGone = true;
+                    Cancel(long.MaxValue);
+                    try { queue.CompleteAdding(); } catch (ObjectDisposedException) { }
+                }) { IsBackground = true, Name = "父进程" }.Start();
             try
             {
                 if (cmd != "serve")
                 {
-                    Dictionary<string, object> r = Handle(cmd, json);
+                    Dictionary<string, object> r = Handle(cmd, json, 1, Stopwatch.GetTimestamp());
                     o.WriteLine(Json.Write(r));
                     return (bool)r["ok"] ? 0 : 1;
                 }
-                // stdin 关了（父进程退出、管道断开）ReadLine 返回 null：走 finally 关发射、断开，不留僵尸进程
-                var input = new StreamReader(Console.OpenStandardInput(), new UTF8Encoding(false));
-                for (string line; (line = input.ReadLine()) != null; )
+                // 读 stdin 单独一个线程：主线程在采集时 cancel 也能当场收到；客户端往 stdin 写永远不会因为我们忙而堵住
+                new Thread(() => Read(queue)) { IsBackground = true, Name = "stdin" }.Start();
+                foreach (Tuple<long, long, string> q in queue.GetConsumingEnumerable())
                 {
-                    if (line.Trim().Length == 0) continue;
-                    Dictionary<string, object> r = Handle(null, line);
-                    o.WriteLine(Json.Write(r));
+                    if (parentGone) break;   // 没人收了：排着的不再做
+                    Dictionary<string, object> r = Handle(null, q.Item3, q.Item1, q.Item2);
+                    o.WriteLine(Json.Write(r));   // 父进程没了时管道断开：IOException → 下面的 catch，照样走 finally
                     if (r.ContainsKey("bye")) break;
                 }
                 return 0;
+            }
+            // 有 catch，finally 才一定跑（未处理的异常不保证跑 finally）：任何异常都先关发射、断开再退
+            catch (Exception e)
+            {
+                Console.Error.WriteLine("TpacGrab：" + e);
+                return 1;
             }
             finally
             {
@@ -72,25 +137,79 @@ namespace TpacGrab
             }
         }
 
+        static Process Parent(string pid)
+        {
+            int id;
+            if (!int.TryParse(pid, NumberStyles.None, CultureInfo.InvariantCulture, out id)) throw new ArgumentException("--parent 要是进程号");
+            try { return Process.GetProcessById(id); }
+            catch (ArgumentException) { throw new ArgumentException("--parent 的进程 " + id + " 已经不在了"); }
+        }
+
+        // stdin 读线程：cancel 当场处理（不进队列、不回行），quit 进队列后不再读；EOF / 读不了 = 全部取消
+        static void Read(BlockingCollection<Tuple<long, long, string>> queue)
+        {
+            try
+            {
+                var input = new StreamReader(Console.OpenStandardInput(), new UTF8Encoding(false));
+                long no = 0;
+                for (string line; (line = input.ReadLine()) != null; )
+                {
+                    if (line.Trim().Length == 0) continue;
+                    long ticks = Stopwatch.GetTimestamp();
+                    string c = Peek(line);
+                    if (c == "cancel") { Cancel(no); continue; }
+                    no++;
+                    if (c == "quit") Cancel(long.MaxValue);
+                    queue.Add(Tuple.Create(no, ticks, line));
+                    if (c == "quit") return;
+                }
+                Cancel(long.MaxValue);
+            }
+            catch (Exception e)   // 线程顶层（同父进程线程）：读不了就当 EOF
+            {
+                Console.Error.WriteLine("TpacGrab：读 stdin " + e.Message);
+                Cancel(long.MaxValue);
+            }
+            finally { try { queue.CompleteAdding(); } catch (ObjectDisposedException) { } }
+        }
+
+        // 只为在读线程上认出 cancel / quit：别的请求（scene 能很大）不整个解析两遍；格式不对的交给主线程回错
+        static string Peek(string line)
+        {
+            if (line.IndexOf("cancel", StringComparison.Ordinal) < 0 && line.IndexOf("quit", StringComparison.Ordinal) < 0) return null;
+            try { return Json.Str(Json.Read(line), "cmd"); }
+            catch (Exception) { return null; }
+        }
+
+        static void Cancel(long upTo)
+        {
+            for (long cur; (cur = Interlocked.Read(ref cancelMark)) < upTo; )
+                if (Interlocked.CompareExchange(ref cancelMark, upTo, cur) == cur) return;
+        }
+
         static Dictionary<string, object> Fail(Exception e)
         {
             e = e is AggregateException || e is TargetInvocationException ? e.GetBaseException() : e;
             return new Dictionary<string, object> { { "ok", false }, { "error", e.Message } };
         }
 
-        static Dictionary<string, object> Handle(string cmd, string json)
+        static Dictionary<string, object> Handle(string cmd, string json, long no, long ticks)
         {
             try
             {
                 Dictionary<string, object> q = string.IsNullOrWhiteSpace(json) ? new Dictionary<string, object>() : Json.Read(json);
                 cmd = cmd ?? Json.Str(q, "cmd");
-                var r = Run(cmd, q);
+                Func<bool> cancelled = () => no <= Interlocked.Read(ref cancelMark);
+                if (cmd != "quit" && cmd != "stop" && cancelled()) throw new OperationCanceledException("已取消");   // cancel 之前就排着的：开头就停
+                var r = Run(cmd, q, cancelled, ticks);
                 r["ok"] = true;
                 return r;
             }
             // 协议边界：任何失败都回一行 ok:false（SDK 的 IOException、超时、内核报错、请求格式不对……），进程不退
             catch (Exception e)
             {
+                Exception b = e is AggregateException || e is TargetInvocationException ? e.GetBaseException() : e;
+                if (b is OperationCanceledException) return new Dictionary<string, object> { { "ok", false }, { "error", "已取消" }, { "cancelled", true } };
                 Console.Error.WriteLine("TpacGrab：" + e);
                 return Fail(e);
             }
@@ -116,17 +235,20 @@ namespace TpacGrab
             return src = (IGrabSource)Activator.CreateInstance(t, sdk);
         }
 
-        static Dictionary<string, object> Run(string cmd, Dictionary<string, object> q)
+        static Dictionary<string, object> Run(string cmd, Dictionary<string, object> q, Func<bool> cancelled, long ticks)
         {
+            if (cmd == "cancel") throw new ArgumentException("cancel 只在 serve 里用（读线程当场处理、不回行）");
             if (!new[] { "connect", "configure", "status", "window", "preview", "grab", "import", "stop", "scene", "quit" }.Contains(cmd)) throw new ArgumentException("不认识的命令 " + (cmd ?? "（请求里没有 cmd）"));
             if (cmd == "quit") return new Dictionary<string, object> { { "bye", true } };
             if (cmd == "window")
             {
                 double[] t = Json.Pair(q, "t_s");
                 if (t == null) throw new ArgumentException("缺 t_s");
-                return Windowing.Plan(t[0], t[1], Json.Num(q, "margin_s", 4e-6), cfg != null ? cfg.PointFactor : (int)Json.Num(q, "point_factor", 1), src != null ? src.MaxPoints : 4095);
+                double pf = Json.Num(q, "point_factor", cfg != null ? cfg.PointFactor : 1);
+                if (pf != 1 && pf != 2) throw new ArgumentException("point_factor 只能是 1（50 MHz）或 2（25 MHz）");
+                return Windowing.Plan(t[0], t[1], Json.Num(q, "margin_s", 4e-6), (int)pf, src != null && src.Connected ? src.MaxPoints : 4095);
             }
-            if (cmd == "import") return Import(q);
+            if (cmd == "import") return Import(q, cancelled);
             IGrabSource s = Source();
             if (cmd == "scene")
             {
@@ -160,7 +282,7 @@ namespace TpacGrab
                 (s as IStoppable)?.Stop();
                 return new Dictionary<string, object>();
             }
-            return Acquire(s, q, cmd == "grab");
+            return Acquire(s, q, cmd == "grab", cancelled, ticks);
         }
 
         static Dictionary<string, object> Configure(IGrabSource s, Dictionary<string, object> q)
@@ -178,6 +300,11 @@ namespace TpacGrab
                 throw new ArgumentException("probe：n_el 1–128，first_element ≥ 0，pitch / width / f0 / bw 大于 0，elevation ≥ 0");
             if (c.PointFactor != 1 && c.PointFactor != 2) throw new ArgumentException("point_factor 只能是 1（50 MHz）或 2（25 MHz）");
             if (c.VoltageV <= 0 || c.PulseWidthS <= 0) throw new ArgumentException("voltage_v、pulse_width_s 要大于 0");
+            // 一个 cycle 收的阵元数（> 64 时分两半收，PwSetup.RxGroup）不能超过设备一次能收的（ApertureCount）
+            int rx = new PwSetup { Elements = c.NEl }.RxGroup, ap = info != null && info.ContainsKey("aperture") ? Convert.ToInt32(info["aperture"], CultureInfo.InvariantCulture) : 0;
+            if (ap > 0 && rx > ap) throw new ArgumentException("n_el = " + c.NEl + "：每个 cycle 要收 " + rx + " 个阵元，设备一次最多收 " + ap + " 个（ApertureCount）");
+            cfg = null;          // 再配置时：源先关发射；失败了就算没配置，不留半新半旧的参数
+            cfgEcho = null;
             s.Configure(c);
             cfg = c;
             cfgEcho = new Dictionary<string, object>
@@ -189,71 +316,128 @@ namespace TpacGrab
             return new Dictionary<string, object>(cfgEcho);
         }
 
+        // 一次 grab / import 的批号：请求给了就用（只查是不是合法的文件名片段），不给时生成（时间 + 进程内计数）；不覆盖由 GrabFile.Save 保证
+        static string Batch(Dictionary<string, object> q)
+        {
+            string b = Json.Str(q, "batch");
+            if (b == null) return DateTime.Now.ToString("yyyyMMdd'T'HHmmssfff", CultureInfo.InvariantCulture) + "-" + Interlocked.Increment(ref batches).ToString(CultureInfo.InvariantCulture);
+            if (b.Length == 0 || b.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0) throw new ArgumentException("batch 不能为空、不能含路径分隔符或文件名非法字符");
+            return b;
+        }
+
+        static string FileName(string name, string batch, int k) { return name + "_" + batch + "_" + k.ToString("000", CultureInfo.InvariantCulture) + ".npy"; }
+
+        static void Delete(List<string> created)
+        {
+            foreach (string p in created)
+                try { File.Delete(p); }
+                catch (Exception e) when (e is IOException || e is UnauthorizedAccessException) { Console.Error.WriteLine("TpacGrab：删这一批的文件 " + p + "：" + e.Message); }
+        }
+
         // import：把已有的 PaStudio / TpacGrab 单帧文件（.npy + 同名 .txt）当成一次 grab——拷进数据集目录、算同样的门内指标、回同样的记录片段，
-        // 向导的「导入文件夹」和直连采集走同一条路。不碰设备、不要 SDK。文件头没记增益时用请求里的（记录里标 operator_log，不冒充文件头）。
-        static Dictionary<string, object> Import(Dictionary<string, object> q)
+        // 向导的「导入文件夹」和直连采集走同一条路。不碰设备、不要 SDK。
+        static Dictionary<string, object> Import(Dictionary<string, object> q, Func<bool> cancelled)
         {
             object[] files = Json.Get(q, "files") as object[];
             string dir = Json.Str(q, "dir"), name = Json.Str(q, "name");
             if (files == null || files.Length == 0 || string.IsNullOrEmpty(dir) || string.IsNullOrEmpty(name)) throw new ArgumentException("import 要 files（.npy 路径）、dir 和 name");
+            if (name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0) throw new ArgumentException("name 不能含路径分隔符或文件名非法字符");
+            string batch = Batch(q);
+            if (cancelled()) throw new OperationCanceledException("已取消");
             Directory.CreateDirectory(dir);
             int el = (int)Json.Num(q, "element", -1);
             GateStats st = null;
             var records = new List<object>();
-            foreach (object o in files)
+            var created = new List<string>();
+            try
             {
-                string path = o as string, hdr = Path.ChangeExtension(path, ".txt");
-                if (path == null || !File.Exists(path) || !File.Exists(hdr)) throw new FileNotFoundException("找不到 " + path + " 或它旁边的同名 .txt 文本头");
-                var h = new Dictionary<string, string>();
-                foreach (string line in File.ReadAllLines(hdr, Encoding.UTF8))
+                foreach (object o in files)
                 {
-                    int k = line.IndexOf('=');
-                    if (k > 0 && !line.TrimStart().StartsWith("#")) h[line.Substring(0, k).Trim()] = line.Substring(k + 1).Trim();
+                    if (cancelled()) throw new OperationCanceledException("已取消");
+                    string path = o as string;
+                    if (path == null) throw new ArgumentException("files 里要是路径字符串");
+                    string hdr = Path.ChangeExtension(path, ".txt"), fn = Path.GetFileName(path);
+                    if (!File.Exists(path) || !File.Exists(hdr)) throw new FileNotFoundException("找不到 " + path + " 或它旁边的同名 .txt 文本头");
+                    var h = new Dictionary<string, string>();
+                    foreach (string line in File.ReadAllLines(hdr, Encoding.UTF8))
+                    {
+                        int k = line.IndexOf('=');
+                        if (k > 0 && !line.TrimStart().StartsWith("#")) h[line.Substring(0, k).Trim()] = line.Substring(k + 1).Trim();
+                    }
+                    Func<string, string> opt = k => { string v; return h.TryGetValue(k, out v) ? v : null; };
+                    Func<string, string> need = k => opt(k) ?? throw new InvalidDataException(Path.GetFileName(hdr) + "：缺 " + k);
+                    Func<string, double, double> num = (k, d) => { string v = opt(k); return v != null ? double.Parse(v, CultureInfo.InvariantCulture) : d; };
+                    int rx = int.Parse(need("rx"), CultureInfo.InvariantCulture), shots = int.Parse(need("angles"), CultureInfo.InvariantCulture), ns = int.Parse(need("samples"), CultureInfo.InvariantCulture);
+                    string mode = opt("mode");
+                    if (mode != "ctfm")
+                        throw new InvalidDataException(fn + "：mode = " + (mode ?? "（没写）") + "，只收接触式单阵元全矩阵（mode = ctfm）" + (mode != null && mode.StartsWith("ctfm") ? "；" + mode + " 不是接触式 CTFM，不能记成接触式数据" : ""));
+                    if (need("dtype") != "int16" || rx != shots || num("tx_first", 0) != 0 || num("tx_count", 1) != 1 || num("tfm_step", 1) != 1 || num("fmc", 1) != 1)
+                        throw new InvalidDataException(fn + "：不是单阵元发射的方阵 FMC（要 int16、rx = angles、tx_first = 0、tx_count = 1、tfm_step = 1、fmc = 1）");
+                    if (num("tcg_on_rf", 0) != 0 || num("averaging_count", 1) != 1) throw new InvalidDataException(fn + "：文件头记着 TCG 作用在 RF 上或做了平均，不是原始 RF");
+                    short[] data = GrabFile.ReadNpy(path, rx, shots, ns);
+                    string hw = opt("hardware") ?? "", bitSize = opt("bit_size") ?? "Bits16";
+                    int bits;
+                    if (opt("effective_bits") == null) bits = Bits(bitSize, hw, fn);
+                    else if (!int.TryParse(opt("effective_bits"), NumberStyles.None, CultureInfo.InvariantCulture, out bits) || bits < 1 || bits > 16)
+                        throw new InvalidDataException(fn + "：effective_bits = " + opt("effective_bits") + "，要是 1–16 的整数");
+                    double ga, gd;
+                    string sa = Gain(h, q, "gain_analog_db", fn, out ga), sd = Gain(h, q, "gain_digital_db", fn, out gd);
+                    var f = new GrabFrame
+                    {
+                        N = rx, Samples = ns, T0 = double.Parse(need("t0_s"), CultureInfo.InvariantCulture) + num("time_zero_s", 0), Dt = 1 / double.Parse(need("fs_hz"), CultureInfo.InvariantCulture),
+                        GainAnalog = ga, GainDigital = gd, Data = data, Hardware = hw, Serial = opt("serial") ?? "", BitSize = bitSize, Seq = (long)num("seq", 0),
+                        Simulated = num("simulated", 0) != 0, GainReadback = sa == "file_header" && sd == "file_header", EffectiveBits = bits,
+                    };
+                    if (st == null) st = new GateStats(Json.Gates(q), el >= 0 && el < rx ? el : rx / 2);
+                    st.Add(f);
+                    // 读回来源：TpacGrab 自己写的头里有（*_state、*_source），原样带回；PaStudio 的头里没有：没读回过，来源不明
+                    Func<string, object, Dictionary<string, object>> prov = (k, v) => new Dictionary<string, object> { { "value", v }, { "state", opt(k + "_state") ?? "unsupported" }, { "source", opt(k + "_source") ?? "unknown" } };
+                    var config = new Dictionary<string, object>
+                    {
+                        { "readback", new Dictionary<string, object> { { "tcg_on_rf", prov("tcg_on_rf", false) }, { "averaging", prov("averaging", new Dictionary<string, object> { { "count", 1 }, { "mode", "none" } }) } } },
+                        { "element_offset", (int)num("element_offset", 0) }, { "hardware", hw }, { "serial", f.Serial }, { "batch", batch }, { "seq", f.Seq },
+                    };
+                    foreach (var kv in h) if (kv.Key.StartsWith("source_", StringComparison.Ordinal)) config[kv.Key] = kv.Value;
+                    var rec = GrabFile.Save(f, dir, FileName(name, batch, records.Count), new GrabConfig { NEl = rx, Pitch = num("pitch_m", 0), FirstElement = (int)num("element_offset", 0) }, config, created);
+                    ((Dictionary<string, object>)rec["gain_analog_db"])["source"] = sa;
+                    ((Dictionary<string, object>)rec["gain_digital_db"])["source"] = sd;
+                    records.Add(rec);
                 }
-                Func<string, string> need = k => { string v; if (!h.TryGetValue(k, out v)) throw new InvalidDataException(Path.GetFileName(hdr) + "：缺 " + k); return v; };
-                Func<string, double, double> num = (k, d) => { string v; return h.TryGetValue(k, out v) ? double.Parse(v, CultureInfo.InvariantCulture) : d; };
-                int rx = int.Parse(need("rx"), CultureInfo.InvariantCulture), shots = int.Parse(need("angles"), CultureInfo.InvariantCulture), ns = int.Parse(need("samples"), CultureInfo.InvariantCulture);
-                string mode;
-                h.TryGetValue("mode", out mode);
-                if (need("dtype") != "int16" || rx != shots || mode == null || !mode.StartsWith("ctfm") || num("tx_count", 1) != 1 || num("tfm_step", 1) != 1 || num("fmc", 1) != 1)
-                    throw new InvalidDataException(Path.GetFileName(path) + "：不是单阵元发射的方阵 FMC（要 int16、rx = angles、mode = ctfm、tx_count = 1、tfm_step = 1）");
-                byte[] raw = File.ReadAllBytes(path);
-                int head = raw.Length - rx * shots * ns * 2;      // .npy：数据在文件末尾，前面是对齐过的头
-                if (head < 10 || raw[0] != 0x93) throw new InvalidDataException(Path.GetFileName(path) + "：不是 " + rx + " × " + shots + " × " + ns + " 的 int16 .npy");
-                string hw;
-                h.TryGetValue("hardware", out hw);
-                bool hasGain = h.ContainsKey("gain_analog_db");
-                if (!hasGain && !Json.Has(q, "gain_analog_db")) throw new ArgumentException(Path.GetFileName(hdr) + " 没记增益：请在请求里给 gain_analog_db（按操作记录）");
-                var f = new GrabFrame
+                GrabFrame f0 = st.First;
+                return new Dictionary<string, object>
                 {
-                    N = rx, Samples = ns, T0 = double.Parse(need("t0_s"), CultureInfo.InvariantCulture) + num("time_zero_s", 0), Dt = 1 / double.Parse(need("fs_hz"), CultureInfo.InvariantCulture),
-                    GainAnalog = hasGain ? num("gain_analog_db", 0) : Json.Need(q, "gain_analog_db"), GainDigital = hasGain ? num("gain_digital_db", 0) : Json.Num(q, "gain_digital_db", 0),
-                    Data = new short[rx * shots * ns], Hardware = hw ?? "", Simulated = num("simulated", 0) != 0, GainReadback = hasGain,
-                    EffectiveBits = hw == "OEMPAmini" || hw == "OEMPAmax" ? 14 : 16,   // 同 pastudio.py：mini / max 的 FMC 是 14 位
+                    { "t0_s", f0.T0 }, { "dt_s", f0.Dt }, { "full_scale", f0.FullScale }, { "ascan", st.Ascan() }, { "gain_analog_db", f0.GainAnalog }, { "gain_digital_db", f0.GainDigital },
+                    { "gain_readback", f0.GainReadback }, { "n_el", f0.N }, { "records", records }, { "metrics", st.Metrics() }, { "metrics_by_gate", st.ByGate() }, { "batch", batch },
                 };
-                Buffer.BlockCopy(raw, head, f.Data, 0, f.Data.Length * 2);
-                if (st == null) st = new GateStats(Json.Pair(q, "gate_s"), el >= 0 && el < rx ? el : rx / 2);
-                st.Add(f);
-                var rec = GrabFile.Save(f, dir, name + "_" + records.Count.ToString("000", CultureInfo.InvariantCulture) + ".npy",
-                    new GrabConfig { NEl = rx, Pitch = num("pitch_m", 0), FirstElement = (int)num("element_offset", 0) });
-                if (!hasGain) foreach (string k in new[] { "gain_analog_db", "gain_digital_db" }) ((Dictionary<string, object>)rec[k])["source"] = "operator_log";
-                records.Add(rec);
             }
-            GrabFrame f0 = st.First;
-            return new Dictionary<string, object>
-            {
-                { "t0_s", f0.T0 }, { "dt_s", f0.Dt }, { "full_scale", f0.FullScale }, { "ascan", st.Ascan() }, { "gain_analog_db", f0.GainAnalog }, { "gain_digital_db", f0.GainDigital },
-                { "gain_readback", f0.GainReadback }, { "n_el", f0.N }, { "records", records }, { "metrics", st.Result() },
-            };
+            catch { Delete(created); throw; }
         }
 
-        static Dictionary<string, object> Acquire(IGrabSource s, Dictionary<string, object> q, bool grab)
+        // 增益逐项：文件头有 = file_header；没有就要请求里给（按操作记录）= operator_log；两边都没有报错，不默认 0 dB
+        static string Gain(Dictionary<string, string> h, Dictionary<string, object> q, string k, string fn, out double v)
+        {
+            string s;
+            if (h.TryGetValue(k, out s)) { v = double.Parse(s, CultureInfo.InvariantCulture); return "file_header"; }
+            if (!Json.Has(q, k)) throw new ArgumentException(fn + " 的文件头没记 " + k + "：请在请求里给 " + k + "（按操作记录）");
+            v = Json.Num(q, k);
+            return "operator_log";
+        }
+
+        // 同 python\undt\pastudio.py：bit_size 定位数，mini / max 的 FMC 数据是 14 位（头里却报 16）；对数压缩 / 不认识的不是线性射频
+        static int Bits(string bitSize, string hw, string fn)
+        {
+            int b = bitSize == "Bits16" ? 16 : bitSize == "Bits12" ? 12 : bitSize == "Bits8" ? 8 : 0;
+            if (b == 0) throw new InvalidDataException(fn + "：bit_size = " + bitSize + "（对数压缩 / 不认识），不是线性射频");
+            return (hw == "OEMPAmini" || hw == "OEMPAmax") && b > 14 ? 14 : b;
+        }
+
+        static Dictionary<string, object> Acquire(IGrabSource s, Dictionary<string, object> q, bool grab, Func<bool> cancelled, long ticks)
         {
             if (cfg == null) throw new InvalidOperationException("还没配置探头（先 configure）");
             var shot = new GrabShot
             {
                 GainAnalog = Json.Need(q, "gain_analog_db"), GainDigital = Json.Num(q, "gain_digital_db", 0), Start = Json.Need(q, "start_s"), Range = Json.Need(q, "range_s"),
-                PrfScale = Json.Num(q, "prf_scale", 1), Mock = Json.Get(q, "mock") as Dictionary<string, object>,
+                PrfScale = Json.Num(q, "prf_scale", 1), Mock = Json.Get(q, "mock") as Dictionary<string, object>, ReceivedTicks = ticks, Cancelled = cancelled,
             };
             if (shot.Start < 0 || !(shot.Range > 0)) throw new ArgumentException("start_s 不能为负，range_s 要大于 0");
             if (!(shot.PrfScale > 0 && shot.PrfScale <= 1)) throw new ArgumentException("prf_scale 要在 (0, 1]（0.5 = PRF 减半）");
@@ -265,36 +449,86 @@ namespace TpacGrab
             int frames = grab ? (int)Json.Num(q, "frames", 32) : 1, el = (int)Json.Num(q, "element", cfg.NEl / 2);
             if (frames < 1 || frames > 1000) throw new ArgumentException("frames 要在 1–1000");
             if (el < 0 || el >= cfg.NEl) throw new ArgumentException("element 要在 0–" + (cfg.NEl - 1));
-            string dir = null, name = null;
+            string dir = null, name = null, batch = null;
             if (grab)
             {
                 dir = Json.Str(q, "dir");
                 name = Json.Str(q, "name");
                 if (string.IsNullOrEmpty(dir) || string.IsNullOrEmpty(name)) throw new ArgumentException("grab 要 dir 和 name");
                 if (name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0) throw new ArgumentException("name 不能含路径分隔符或文件名非法字符");
-                Directory.CreateDirectory(dir);
+                batch = Batch(q);
             }
-            var st = new GateStats(Json.Pair(q, "gate_s"), el);
+            var st = new GateStats(Json.Gates(q), el);
+            shot.ThrowIfCancelled();   // cancel 之前就排着的：不碰设备
+            if (grab) Directory.CreateDirectory(dir);
             var records = new List<object>();
-            s.Acquire(shot, frames, f =>
+            var created = new List<string>();
+            try
             {
-                st.Add(f);
-                if (grab) records.Add(GrabFile.Save(f, dir, name + "_" + records.Count.ToString("000", CultureInfo.InvariantCulture) + ".npy", cfg));
-            });
-            if (st.First == null) throw new InvalidOperationException("没有采到帧");
-            GrabFrame f0 = st.First;
-            Dictionary<string, object> m = st.Result();
-            var r = new Dictionary<string, object>
+                s.Acquire(shot, frames, f =>
+                {
+                    shot.ThrowIfCancelled();
+                    // 源在开发射前已经查过；这里再拦一道：读回不符的帧不进统计、不落盘
+                    string bad = Readback.Mismatch(f.Checks);
+                    if (bad != null) throw new InvalidOperationException("设备读回和设置不符，不采：" + bad);
+                    st.Add(f);
+                    if (grab) records.Add(GrabFile.Save(f, dir, FileName(name, batch, records.Count), cfg, Config(f, batch), created));
+                });
+                if (st.First == null) throw new InvalidOperationException("没有采到帧");
+                GrabFrame f0 = st.First;
+                Dictionary<string, object> m = st.Metrics();
+                object[] by = st.ByGate();
+                var r = new Dictionary<string, object>
+                {
+                    { "t0_s", f0.T0 }, { "dt_s", f0.Dt }, { "full_scale", f0.FullScale }, { "ascan", st.Ascan() }, { "element", el },
+                    { "gain_analog_db", f0.GainAnalog }, { "gain_digital_db", f0.GainDigital }, { "gain_readback", f0.GainReadback },
+                };
+                if (grab) { r["records"] = records; r["metrics"] = m; r["metrics_by_gate"] = by; r["batch"] = batch; }
+                else
+                {
+                    r["peak_gate"] = m["peak_gate"]; r["clip_gate"] = m["clip_gate"]; r["clip_any"] = m["clip_any"]; r["seq"] = ++seq;
+                    r["rms_gate"] = m["rms_gate"];
+                    r["peak_gate_by_gate"] = by.Select(g => Json.Get(g, "peak_gate")).ToArray();
+                    r["clip_gate_by_gate"] = by.Select(g => Json.Get(g, "clip_gate")).ToArray();
+                    r["rms_gate_by_gate"] = by.Select(g => Json.Get(g, "rms_gate")).ToArray();
+                }
+                return r;
+            }
+            catch { Delete(created); throw; }
+        }
+
+        // record.config：读回来源（readback.tcg_on_rf、averaging 定记录里的这两项；增益记读回还是设置）、整份读回检查、子孔径起点、设备、批次
+        static Dictionary<string, object> Config(GrabFrame f, string batch)
+        {
+            Func<string, object, Dictionary<string, object>> from = (k, v) => new Dictionary<string, object>
+                { { "value", v }, { "state", Json.Str(Json.Get(f.Checks, k), "state") }, { "source", Json.Str(Json.Get(f.Checks, k), "source") } };
+            object dac = Json.Get(Json.Get(f.Checks, "tgc_off"), "value");
+            string gs = f.Simulated ? "mock" : f.GainReadback ? "readback" : "setup_file";
+            return new Dictionary<string, object>
             {
-                { "t0_s", f0.T0 }, { "dt_s", f0.Dt }, { "full_scale", f0.FullScale }, { "ascan", st.Ascan() }, { "element", el },
-                { "gain_analog_db", f0.GainAnalog }, { "gain_digital_db", f0.GainDigital }, { "gain_readback", f0.GainReadback },
+                { "readback", new Dictionary<string, object>
+                    {
+                        { "tcg_on_rf", from("tgc_off", dac is bool && (bool)dac) },   // 读不回（null）时是设置文件保证的 false
+                        { "averaging", from("averaging_off", new Dictionary<string, object> { { "count", 1 }, { "mode", "none" } }) },
+                        { "gain_analog_db", new Dictionary<string, object> { { "value", f.GainAnalog }, { "source", gs } } },
+                        { "gain_digital_db", new Dictionary<string, object> { { "value", f.GainDigital }, { "source", gs } } },
+                    } },
+                { "checks", f.Checks }, { "element_offset", cfg.FirstElement }, { "hardware", f.Hardware }, { "serial", f.Serial }, { "batch", batch }, { "seq", f.Seq },
             };
-            if (grab) { r["records"] = records; r["metrics"] = m; }
-            else { r["peak_gate"] = m["peak_gate"]; r["clip_gate"] = m["clip_gate"]; r["clip_any"] = m["clip_any"]; r["seq"] = ++seq; }
-            return r;
         }
     }
 
     /// <summary>真机源另有「关发射」：预览停下时向导发 stop（不发的话 5 s 没人取帧也自己关）。</summary>
     public interface IStoppable { void Stop(); }
+
+    /// <summary>写不进去就算了的 stderr（管道断了抛的 IOException 吞掉）。SDK 的 Trace 也写它。</summary>
+    sealed class QuietWriter : TextWriter
+    {
+        readonly TextWriter w;
+        public QuietWriter(TextWriter w) { this.w = w; }
+        public override Encoding Encoding { get { return w.Encoding; } }
+        public override void Write(char c) { try { w.Write(c); } catch (Exception e) when (e is IOException || e is ObjectDisposedException) { } }
+        public override void Write(string s) { try { w.Write(s); } catch (Exception e) when (e is IOException || e is ObjectDisposedException) { } }
+        public override void Write(char[] b, int i, int n) { try { w.Write(b, i, n); } catch (Exception e) when (e is IOException || e is ObjectDisposedException) { } }
+    }
 }

@@ -1,12 +1,15 @@
 // 真机采集源（bin\TpacGrabSdk.dll，TpacGrab.exe 非 --mock 时运行时加载）：DeviceSession（STA 会话线程）+ PwCapture（FMC 拼帧）包成 IGrabSource。
 // 强制接触式单阵元全矩阵：设置文件由 PwSetup.Text() 生成（TxCount = 1、Rectification=Signed、GateCount=0，不写 DAC / TGC）。
-// 同一组设置连着取帧时发射一直开着（预览）；设置变了先停再写；5 s 没人取帧自己关发射。
-// 没实测（本机没有真机；EmuMon 模拟的 PA1 不支持 FMC）：这个文件里除了照搬 PaStudio 调用顺序的部分，Checks 的读回、SetHighVoltage、
-// GetGainAnalog、大的 Start（延迟开窗）在 mini FMC 下的行为都要上真机核对。
+// 每次写设置：写 → 读回帧形状（不开发射）→ 整份读回检查（ReadChecks，逐 cycle 查全部 cycle）→ 有 mismatch 就关掉、报错，不开发射 → 开发射。
+// 同一组设置连着取帧时发射一直开着（预览）；设置变了先停再写；5 s 没人取帧自己关发射。等帧时每 0.1 s 看一次取消，取消了先关发射。
+// 没实测（本机没有真机；EmuMon 模拟的 PA1 不支持 FMC）：这个文件里除了照搬 PaStudio 调用顺序的部分，ReadChecks 的各项读回
+// （GetEmissionEnable / GetReceptionEnable 报的是不是探头上的绝对阵元号、GetAscanRange 读回的 PointFactor 是不是设置文件写的 2n、IsAveragingEnabled）、
+// SetHighVoltage、GetGainAnalog、大的 Start（延迟开窗）在 mini FMC 下的行为都要上真机核对：读回和这里的预期对不上会报 mismatch、拒采（报错里有读回值）。
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Text;
 using System.Threading;
 using csDriverOEMPA;
@@ -21,7 +24,9 @@ namespace TpacGrab.Sdk
         Hardware sessionHw;
         PwCapture capture;
         GrabConfig cfg;
-        string runningText;          // 设备里现在这份设置（发射开着时）
+        PwSetup written;             // 设备里现在这份设置（status 的读回拿它比）
+        string runningText;          // 发射开着时的那份设置文本
+        Dictionary<string, object> runningChecks;   // 开发射前那次读回检查：帧上带着，进记录的 config
         double gainAnalog, gainDigital;
         bool gainReadback;
 
@@ -71,7 +76,7 @@ namespace TpacGrab.Sdk
             };
         }
 
-        /// <summary>把设置写进设备（不开发射），让 status 有东西可读回；之后只有增益、窗、PRF 倍数能变。</summary>
+        /// <summary>把设置写进设备（不开发射），让 status 有东西可读回；之后只有增益、窗、PRF 倍数能变。再配置时先关发射；失败了算没配置。</summary>
         public void Configure(GrabConfig c)
         {
             lock (gate)
@@ -81,78 +86,183 @@ namespace TpacGrab.Sdk
                 if (max > 0 && c.FirstElement + c.NEl > max) throw new ArgumentException("子孔径 " + c.FirstElement + "–" + (c.FirstElement + c.NEl - 1) + " 超出探头（设备报 " + max + " 个阵元）");
                 StopLocked();
                 cfg = c;
-                Write(Setup(new GrabShot { GainAnalog = 20, Range = 20e-6 }), false);
-                capture.Stop(session).GetAwaiter().GetResult();
-                if (c.VoltageV != null)
+                try
                 {
-                    int v = (int)Math.Round(c.VoltageV.Value);
-                    session.Run(d =>
+                    Write(Setup(new GrabShot { GainAnalog = 20, Range = 20e-6 }), false);
+                    if (c.VoltageV != null)
                     {
-                        bool ok;
-                        using (session.Lock()) ok = d.SetHighVoltage(ref v);
-                        DeviceSession.Check(ok, "SetHighVoltage(" + v + " V)");
-                    }).GetAwaiter().GetResult();
+                        int v = (int)Math.Round(c.VoltageV.Value);
+                        session.Run(d =>
+                        {
+                            bool ok;
+                            using (session.Lock()) ok = d.SetHighVoltage(ref v);
+                            DeviceSession.Check(ok, "SetHighVoltage(" + v + " V)");
+                        }).GetAwaiter().GetResult();
+                    }
                 }
+                catch { cfg = null; written = null; throw; }
             }
         }
 
-        // 写设置（PwCapture.Start：写 → FMC 没开再写一次 → 读回帧形状 → pulse 时开发射），再读回增益
+        // 写设置（PwCapture.Start：写 → FMC 没开再写一次 → 读回帧形状，不开发射）→ 读回增益 → 整份读回检查；
+        // pulse 时没有 mismatch 才开发射（窗的起点 / 范围 / 点数 / 抽点倍数逐 cycle 都核对过），不然关掉、报错；不 pulse 时写完就收尾
         unsafe void Write(PwSetup setup, bool pulse)
         {
             string text = setup.Text(), file = Path.Combine(SdkLoader.DataDir, "tpacgrab_setup.txt");
             File.WriteAllText(file, text, Encoding.ASCII);
-            capture.Start(session, file, setup, true, pulse).GetAwaiter().GetResult();
-            runningText = pulse ? text : null;
-            gainReadback = session.Run(d =>
+            runningText = null; written = null; runningChecks = null;
+            capture.Start(session, file, setup, true, false).GetAwaiter().GetResult();
+            try
             {
-                float ga = 0;
-                double gd = 0;
-                bool ok;
-                using (session.Lock()) ok = d.GetGainAnalog(0, &ga) & d.GetGainDigital(0, &gd);   // 值在解锁后才有效（指南 5.2）
-                if (ok) { gainAnalog = ga; gainDigital = gd; }
-                return ok;
-            }).GetAwaiter().GetResult();
-            if (!gainReadback) { gainAnalog = setup.GainAnalog; gainDigital = setup.GainDigital; }
-            else if (Math.Abs(gainAnalog - setup.GainAnalog) > 0.5 || Math.Abs(gainDigital - setup.GainDigital) > 0.5)
-                Trace.WriteLine("TpacGrab：设备读回的增益 " + gainAnalog + " + " + gainDigital + " dB 和设置的 " + setup.GainAnalog + " + " + setup.GainDigital + " dB 不同，文件头记读回值");
+                written = setup;
+                gainReadback = session.Run(d =>
+                {
+                    float ga = 0;
+                    double gd = 0;
+                    bool ok;
+                    using (session.Lock()) ok = d.GetGainAnalog(0, &ga) & d.GetGainDigital(0, &gd);   // 值在解锁后才有效（指南 5.2）
+                    if (ok) { gainAnalog = ga; gainDigital = gd; }
+                    return ok;
+                }).GetAwaiter().GetResult();
+                if (!gainReadback) { gainAnalog = setup.GainAnalog; gainDigital = setup.GainDigital; }
+                else if (Math.Abs(gainAnalog - setup.GainAnalog) > 0.5 || Math.Abs(gainDigital - setup.GainDigital) > 0.5)
+                    Trace.WriteLine("TpacGrab：设备读回的增益 " + gainAnalog + " + " + gainDigital + " dB 和设置的 " + setup.GainAnalog + " + " + setup.GainDigital + " dB 不同，文件头记读回值");
+                runningChecks = ReadChecks(setup);
+                if (!pulse) { capture.Stop(session).GetAwaiter().GetResult(); return; }
+                string bad = Readback.Mismatch(runningChecks);
+                if (bad != null) throw new InvalidOperationException("设备读回和设置不符，不开发射：" + bad);
+                capture.Pulse(session).GetAwaiter().GetResult();
+                runningText = text;
+            }
+            catch
+            {
+                try { if (capture.Running) capture.Stop(session).GetAwaiter().GetResult(); }
+                catch (Exception e) { Trace.WriteLine("TpacGrab：写设置出错后关发射 " + e.Message); }
+                throw;
+            }
         }
 
-        public unsafe Dictionary<string, object> Checks()
+        public Dictionary<string, object> Checks()
         {
             lock (gate)
             {
-                if (session == null || cfg == null) throw new InvalidOperationException("还没连接 / 配置");
-                Func<bool, bool, string, Dictionary<string, object>> item = (read, ok, note) => new Dictionary<string, object>
-                    { { "ok", read ? ok : true }, { "source", read ? "readback" : "setup_file" }, { "note", note } };
-                int want = cfg.NEl * (cfg.NEl <= PwSetup.MaxRx ? 1 : 2);
-                return session.Run(d =>
-                {
-                    // 指针式 Get 的目标变量声明在同一个委托里，值在 Unlock 之后才有效（指南 5.2）：先全读，出了 using 再看
-                    bool fmc = false, dac = false, okF, okC, okD, okR, okA, okV;
-                    int cycles = -1, volts = 0, points = 0, factor = 0;
-                    double range = 0;
-                    csEnumRectification rect = csEnumRectification.csSigned;
-                    csEnumCompressionType comp = csEnumCompressionType.csDecimation;
-                    using (session.Lock())
-                    {
-                        okF = d.GetEnableFMC(&fmc);
-                        okC = d.GetCycleCount(&cycles);
-                        okD = d.GetEnableDAC(0, &dac);
-                        okR = d.GetAscanRectification(0, &rect);
-                        okA = d.GetAscanRange(0, &range, &comp, &points, &factor);
-                        okV = d.GetHighVoltage(&volts);
-                    }
-                    var r = new Dictionary<string, object>
-                    {
-                        { "tgc_off", item(okD, !dac, "cycle 0 的 DAC 开关（设置文件不写 DAC / TGC）") },
-                        { "averaging_off", item(false, true, "OEMPA 的 FMC 设置没有硬件平均项，驱动也没有读回接口") },
-                        { "raw_rf", item(okR && okA, rect == csEnumRectification.csSigned && comp == csEnumCompressionType.csDecimation, "cycle 0：Rectification=Signed、CompressionType=Decimation（不取包络、不压缩）") },
-                        { "ctfm_tx1", item(okF && okC, fmc && cycles == want, "FMC 开着、cycle 数 = " + want + "；每个 cycle 只发 1 个阵元由设置文件保证（发射孔径没有读回）") },
-                    };
-                    if (okV) r["high_voltage_v"] = new Dictionary<string, object> { { "value", volts }, { "source", "readback" } };
-                    return r;
-                }).GetAwaiter().GetResult();
+                if (session == null || cfg == null || written == null) throw new InvalidOperationException("还没连接 / 配置");
+                return ReadChecks(written);
             }
+        }
+
+        // 逐 cycle 汇总：有不符 = mismatch（at = 第一个不符的 cycle），有读不回的 = unsupported，全部读回且一致 = confirmed
+        static string Tri(int n, Func<int, bool?> ok, out string where, out int at)
+        {
+            int bad = -1, unread = 0;
+            for (int c = 0; c < n; c++)
+            {
+                bool? v = ok(c);
+                if (v == false) { if (bad < 0) bad = c; }
+                else if (v == null) unread++;
+            }
+            at = Math.Max(bad, 0);
+            where = bad >= 0 ? "cycle " + bad + " 不符" : unread > 0 ? unread + " / " + n + " 个 cycle 读不回" : "全部 " + n + " 个 cycle 读回一致";
+            return bad >= 0 ? "mismatch" : unread > 0 ? "unsupported" : "confirmed";
+        }
+
+        // 读不回的只能靠设置文件保证
+        static Dictionary<string, object> Item(string state, object value, object expected, string note)
+        {
+            return Readback.Item(state, value, expected, state == "unsupported" ? "setup_file" : "readback", note);
+        }
+
+        /// <summary>
+        /// 整份读回检查（status 和每次开发射前）：逐 cycle 查全部 cycle。指针式 Get 的目标在委托里声明，值在 Unlock 之后才有效（指南 5.2）：
+        /// 先在锁里全读，出了 using 再比。读不回的一律 unsupported，绝不当成一致。
+        /// </summary>
+        unsafe Dictionary<string, object> ReadChecks(PwSetup p)
+        {
+            int n = p.CycleCount, cpa = p.CyclesPerAngle, off = p.ElementOffset, ap = session.Info.ApertureCount;
+            double dt = 1 / p.SampleRate;
+            double? volt = cfg.VoltageV;
+            return session.Run(d =>
+            {
+                bool fmc = false, okF, okC, okV;
+                int cycles = -1, volts = 0;
+                using (session.Lock())
+                {
+                    okF = d.GetEnableFMC(&fmc);
+                    okC = d.GetCycleCount(&cycles);
+                    okV = d.GetHighVoltage(&volts);
+                }
+                bool avg = d.GetSWDeviceOEMPA().IsAveragingEnabled();   // SWO 的读，不用锁
+                int m = okC && cycles > 0 ? Math.Min(cycles, n) : n;    // cycle 数不对时 ctfm_tx1 报 mismatch；逐 cycle 只读两边都有的
+                var dac = new bool[m];
+                var rect = new csEnumRectification[m];
+                var comp = new csEnumCompressionType[m];
+                double[] range = new double[m], start = new double[m];
+                int[] points = new int[m], factor = new int[m];
+                bool[] okD = new bool[m], okR = new bool[m], okA = new bool[m], okT = new bool[m], okX = new bool[m];
+                acsInt[] tx = new acsInt[m], rx = new acsInt[m];
+                try
+                {
+                    fixed (bool* pd = dac)
+                    fixed (csEnumRectification* pr = rect)
+                    fixed (csEnumCompressionType* pc = comp)
+                    fixed (double* pg = range, ps = start)
+                    fixed (int* pn = points, pf = factor)
+                    {
+                        using (session.Lock())
+                            for (int c = 0; c < m; c++)
+                            {
+                                okD[c] = d.GetEnableDAC(c, pd + c);
+                                okR[c] = d.GetAscanRectification(c, pr + c);
+                                okA[c] = d.GetAscanRange(c, pg + c, pc + c, pn + c, pf + c) & d.GetAscanStart(c, ps + c);
+                                okT[c] = d.GetEmissionEnable(c, out tx[c]);   // acsInt 的 list 由回调在解锁时填（EmuMon 上返回 false）
+                                okX[c] = d.GetReceptionEnable(c, out rx[c]);
+                            }
+                    }
+                    int[][] txl = tx.Select((a, c) => okT[c] && a != null && a.list != null ? (int[])a.list.Clone() : null).ToArray();
+                    int[][] rxl = rx.Select((a, c) => okX[c] && a != null && a.list != null ? (int[])a.list.Clone() : null).ToArray();
+                    var r = new Dictionary<string, object>();
+                    string st, where;
+                    int at;
+
+                    st = Tri(n, c => c >= m || !okD[c] ? (bool?)null : !dac[c], out where, out at);
+                    r["tgc_off"] = Item(st, st == "unsupported" ? null : (object)(st == "mismatch"), false, "value = 有没有 cycle 的 DAC（TGC）开着；" + where + "；设置文件不写 DAC / TGC");
+
+                    r["averaging_off"] = Readback.Item(avg ? "mismatch" : "confirmed", avg, false, "readback", "value = 驱动的 IsAveragingEnabled（SWO 的状态，不是逐 cycle 的读回）；设置文件不写平均");
+
+                    st = Tri(n, c => c >= m || !okR[c] || !okA[c] ? (bool?)null : rect[c] == csEnumRectification.csSigned && comp[c] == csEnumCompressionType.csDecimation, out where, out at);
+                    r["raw_rf"] = Item(st, at < m && okR[at] && okA[at] ? new Dictionary<string, object> { { "rectification", rect[at].ToString() }, { "compression", comp[at].ToString() } } : null,
+                        new Dictionary<string, object> { { "rectification", "csSigned" }, { "compression", "csDecimation" } }, "每个 cycle：不取包络、抽点不压缩；" + where + (st == "mismatch" ? "（value 是这个 cycle 的）" : ""));
+
+                    int[] txWant = Enumerable.Range(0, n).Select(c => off + c / cpa).ToArray();
+                    st = Tri(n, c => c >= m || txl[c] == null ? (bool?)null : txl[c].Length == 1 && txl[c][0] == txWant[c], out where, out at);
+                    if (okF && okC && !(fmc && cycles == n)) { st = "mismatch"; where = "FMC " + (fmc ? "开着" : "关着") + "、" + cycles + " 个 cycle（要开着、" + n + " 个）"; }
+                    else if ((!okF || !okC) && st == "confirmed") { st = "unsupported"; where = "FMC 开关 / cycle 数读不回"; }
+                    r["ctfm_tx1"] = Item(st, new Dictionary<string, object>
+                        {
+                            { "fmc", okF ? (object)fmc : null }, { "cycles", okC ? (object)cycles : null },
+                            { "tx_elements", txl.Select(l => l == null ? null : l.Length == 1 ? (object)l[0] : l).ToArray() },
+                        },
+                        new Dictionary<string, object> { { "fmc", true }, { "cycles", n }, { "tx_elements", txWant } },
+                        "FMC 开着、cycle 数对、每个 cycle 只发 1 个阵元（探头上的绝对号）；" + where);
+
+                    Func<int, int[]> rxWant = c => { int g0, g1; p.GroupRange(c % cpa, out g0, out g1); return Enumerable.Range(off + g0, g1 - g0 + 1).ToArray(); };
+                    st = Tri(n, c => c >= m || rxl[c] == null ? (bool?)null : rxl[c].OrderBy(x => x).SequenceEqual(rxWant(c)), out where, out at);
+                    if (ap > 0 && p.RxGroup > ap) { st = "mismatch"; where = "每个 cycle 要收 " + p.RxGroup + " 个阵元，设备一次最多收 " + ap + " 个（ApertureCount）"; }
+                    Func<int[], object> span = l => l == null || l.Length == 0 ? null : new Dictionary<string, object> { { "count", l.Length }, { "first", l.Min() }, { "last", l.Max() }, { "aperture_max", ap } };
+                    r["rx_aperture"] = Item(st, at < m ? span(rxl[at]) : null, span(rxWant(at)), "每个 cycle 收的阵元（探头上的绝对号）和设备的 ApertureCount；" + where + (st == "mismatch" ? "（value 是这个 cycle 的）" : ""));
+
+                    // 点数含两头 = Points + 1；起点、范围、点数差不过 1 个采样，PointFactor 是设置文件写的 2 × point_factor（整数，要相等）
+                    st = Tri(n, c => c >= m || !okA[c] ? (bool?)null
+                        : Math.Abs(start[c] - p.Start) <= dt * 1.000001 && Math.Abs(range[c] - p.Range) <= dt * 1.000001 && Math.Abs(points[c] - (p.Points + 1)) <= 1 && factor[c] == 2 * p.PointFactor, out where, out at);
+                    r["window"] = Item(st, at < m && okA[at] ? Readback.Window(start[at], range[at], points[at], factor[at]) : null, Readback.Window(p.Start, p.Range, p.Points + 1, 2 * p.PointFactor),
+                        "每个 cycle 的 A 扫起点、范围、点数、PointFactor；差不过 1 个采样（" + (dt * 1e6).ToString("0.###") + " µs）；" + where + (st == "mismatch" ? "（value 是这个 cycle 的）" : ""));
+
+                    st = !okV ? "unsupported" : volt == null || Math.Abs(volts - volt.Value) <= 1 ? "confirmed" : "mismatch";
+                    r["high_voltage_v"] = Item(st, okV ? (object)volts : null, volt, volt == null ? "没设电压：只记读回值" : "设的 " + volt + " V，读回差不过 1 V");
+                    return r;
+                }
+                finally { foreach (acsInt a in tx.Concat(rx)) if (a != null) a.Dispose(); }
+            }).GetAwaiter().GetResult();
         }
 
         public void Acquire(GrabShot shot, int frames, Action<GrabFrame> sink)
@@ -165,29 +275,47 @@ namespace TpacGrab.Sdk
                 int timeout = 5000 + (int)(4000 * setup.FrameTime);
                 try
                 {
+                    shot.ThrowIfCancelled();
                     if (!capture.Running || setup.Text() != runningText)
                     {
                         StopLocked();
                         Write(setup, true);
                         // 改了增益 / 窗之后的第一帧不要（模拟增益切换的建立过程；没实测要不要，丢一帧只多几十毫秒）
-                        if (capture.Next(timeout) == null) throw new TimeoutException("开始采集后没等到帧：" + capture.Status + Device());
+                        if (Next(shot, timeout) == null) throw new TimeoutException("开始采集后没等到帧：" + capture.Status + Device());
                     }
                     DeviceInfo info = session.Info;
-                    for (int m = 0; m < frames; m++)
+                    for (int m = 0; m < frames; )
                     {
-                        PwFrame f = capture.Next(timeout);
+                        PwFrame f = Next(shot, timeout);
                         if (f == null) throw new TimeoutException("等帧超时：" + capture.Status + Device());
+                        // 帧边界：收到这条请求之前就开始拼的帧（同一组设置连着预览时缓冲里那帧）不交出去
+                        if (f.StartTicks < shot.ReceivedTicks) continue;
                         if (!f.Signed || f.BytesPerSample != 2) throw new InvalidDataException("设备回的不是有符号 16 位 A 扫（" + (f.Signed ? "有" : "无") + "符号、" + f.BytesPerSample + " 字节）：不是原始 RF");
                         sink(new GrabFrame
                         {
                             N = f.Rx, Samples = f.Samples, T0 = f.Start, Dt = f.SampleStep, Data = f.Data, Seq = f.Seq, BitSize = f.BitSize.ToString(), EffectiveBits = f.EffectiveBits,
                             GainAnalog = gainAnalog, GainDigital = gainDigital, GainReadback = gainReadback, Hardware = info.Hardware.ToString(), Serial = info.SerialNumber,
                             Filter = info.Hardware == Hardware.OEMPAmini ? "mini analog high-pass (driver default); FIR inactive in FMC" : "device default; FilterIndex=1",
+                            Checks = runningChecks,
                         });
+                        m++;
                     }
                 }
-                catch { try { StopLocked(); } catch (Exception e) { Trace.WriteLine("TpacGrab：出错后关发射 " + e.Message); } throw; }
+                catch { try { StopLocked(); } catch (Exception e) { Trace.WriteLine("TpacGrab：出错 / 取消后关发射 " + e.Message); } throw; }
                 idle.Change(5000, Timeout.Infinite);
+            }
+        }
+
+        // 等下一帧：每 0.1 s 看一次取消（取消了抛 OperationCanceledException，Acquire 的 catch 关发射）；timeoutMs 内没有帧返回 null
+        PwFrame Next(GrabShot shot, int timeoutMs)
+        {
+            for (var sw = Stopwatch.StartNew(); ; )
+            {
+                shot.ThrowIfCancelled();
+                long left = timeoutMs - sw.ElapsedMilliseconds;
+                if (left <= 0) return null;
+                PwFrame f = capture.Next((int)Math.Min(100, left));
+                if (f != null) return f;
             }
         }
 
@@ -203,10 +331,18 @@ namespace TpacGrab.Sdk
             if (capture != null && capture.Running) capture.Stop(session).GetAwaiter().GetResult();
         }
 
+        // 断开前不管 capture 在不在跑都再关一次发射，读回 IsPulserEnabled 确认（驱动的状态；读不到硬件寄存器）；关不掉照样断开（Hangup 还会再关一次）
         void Close()
         {
             try { StopLocked(); }
-            finally { session.Dispose(); session = null; capture = null; }   // Dispose 里先关发射再断开（DeviceSession.Hangup）
+            catch (Exception e) { Trace.WriteLine("TpacGrab：断开前关发射 " + e.Message); }
+            try
+            {
+                bool off = session.Run(d => !d.GetSWDevice().IsConnected() || d.GetSWDevice().EnablePulser(false) && !d.GetSWDevice().IsPulserEnabled()).GetAwaiter().GetResult();
+                Trace.WriteLine(off ? "TpacGrab：断开前确认发射已关" : "TpacGrab：断开前关发射失败（IsPulserEnabled 仍为真），照样断开");
+            }
+            catch (Exception e) { Trace.WriteLine("TpacGrab：断开前确认发射 " + e.Message); }
+            session.Dispose(); session = null; capture = null;   // Dispose 里先关发射再断开（DeviceSession.Hangup）
         }
 
         public void Dispose()

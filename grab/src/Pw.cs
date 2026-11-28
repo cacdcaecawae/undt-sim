@@ -4,8 +4,9 @@
 //   PwFrame：一帧，内存按 [接收阵元][发射][采样] 排（C 顺序）
 //   PwAssembler：SDK 回调线程上拼帧；三块缓冲轮换，回调里不分配、不加锁（原样）
 // 相对原版的改动只有：去掉楔块 / 平面波 / 成像区域；加 ElementOffset（子孔径在探头上的起始阵元，写进设置文件的阵元号都加它，帧里从 0 编号）、
-// PulseWidthS（可覆盖默认的半周期脉宽）。
+// PulseWidthS（可覆盖默认的半周期脉宽）、PwFrame.StartTicks（这一帧第一条 A 扫进来的时刻：请求之前就开始拼的旧帧据此扔掉）。
 using System;
+using System.Diagnostics;
 using System.Globalization;
 using System.Linq;
 using System.Text;
@@ -163,6 +164,8 @@ namespace TpacGrab
         public bool Fmc;
         public long Seq;
         public DateTime Time;
+        /// <summary>这一帧第一条 A 扫写进缓冲的时刻（Stopwatch 计数）。</summary>
+        public long StartTicks;
         public DeviceInfo Device = new DeviceInfo();
         public PwSetup Setup;
 
@@ -280,6 +283,7 @@ namespace TpacGrab
                 int cell = r * angles + angle;
                 if (filled[cell]) { Duplicates++; continue; }
                 int o = cell * samples;
+                if (this.count == 0) d.StartTicks = Stopwatch.GetTimestamp();   // QPC，回调里能调：不分配、不等锁
                 if (bytesPerSample == 2) { short* q = (short*)src + k * samples; for (int i = 0; i < samples; i++) d.Data[o + i] = q[i]; }
                 else if (signed) { sbyte* q = (sbyte*)src + k * samples; for (int i = 0; i < samples; i++) d.Data[o + i] = q[i]; }
                 else { byte* q = (byte*)src + k * samples; for (int i = 0; i < samples; i++) d.Data[o + i] = q[i]; }
