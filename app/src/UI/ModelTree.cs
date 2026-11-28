@@ -163,7 +163,7 @@ namespace UndtSim
         /// <summary>测试用：按一个键（↑ / ↓ / Delete / 菜单键），走和键盘一样的路。</summary>
         internal void KeyForTest(Keys k) { OnKeyDown(new KeyEventArgs(k)); }
 
-        /// <summary>测试用：名字放不下、被省略号截断的第一行（摘要放不下可以截）；都放得下返回 null。</summary>
+        /// <summary>测试用：名字或摘要放不下、被省略号截断的第一行（「名字 摘要」）；都放得下返回 null。摘要也查：原来放过它，「16 阵元 · 切角 36°」被截成「切角…」没人发现。</summary>
         internal string Clipped()
         {
             if (compact) return null;
@@ -171,7 +171,8 @@ namespace UndtSim
             {
                 int x, right;
                 Span(r, out x, out right);
-                if (TextRenderer.MeasureText(r.Text, FontOf(r), Size.Empty, Measure).Width > right - x) return r.Text;
+                int tw = TextRenderer.MeasureText(r.Text, FontOf(r), Size.Empty, Measure).Width;
+                if (tw > right - x || r.Summary.Length > 0 && x + tw + Gap + TextRenderer.MeasureText(r.Summary, Theme.Small, Size.Empty, Measure).Width > right) return r.Text + " " + r.Summary;
             }
             return null;
         }
@@ -179,12 +180,14 @@ namespace UndtSim
         /// <summary>阶段行粗体（树的骨架），缺陷子项正常字重。</summary>
         static Font FontOf(Row r) { return r.Flaw >= 0 ? Theme.Body : Theme.Bold; }
 
-        // 一行里名字从哪开始、名字和摘要最多画到哪（右边留给 ＋ 和状态点）
+        // 一行里名字从哪开始、名字和摘要最多画到哪（右边留给 ＋ 和状态点：最宽的 ⚠ 到右边 21 px，留 24）
         void Span(Row r, out int x, out int right)
         {
             x = Theme.Px(12) + Theme.Px(14) + (r.Flaw >= 0 ? Theme.Px(16) : Theme.Px(8));   // 缺陷子项缩进到父项文字后面一点
-            right = Width - Theme.Px(30) - (r.Stage == WeldSetup.StageFlaws && r.Flaw < 0 ? Theme.Px(24) : 0);
+            right = Width - Theme.Px(24) - (r.Stage == WeldSetup.StageFlaws && r.Flaw < 0 ? Theme.Px(26) : 0);
         }
+
+        static int Gap { get { return Theme.Px(6); } }   // 名字和灰字摘要之间（粗黑 / 细灰对比已经分得开）
 
         /// <summary>测试用：「缺陷」行尾的 ＋ 在哪。</summary>
         internal Rectangle PlusBounds { get { return PlusRect(Math.Max(0, Find(WeldSetup.StageFlaws, -1))); } }
@@ -350,7 +353,7 @@ namespace UndtSim
                 Color fore = r.State == Off ? Theme.Muted : child ? Theme.Label : Theme.Text;
                 int tw = Math.Min(right - x, TextRenderer.MeasureText(g, r.Text, font, Size.Empty, Measure).Width);
                 TextRenderer.DrawText(g, r.Text, font, new Rectangle(x, rr.Y, tw + 1, RowH), fore, One);
-                int sx = x + tw + Theme.Px(10);
+                int sx = x + tw + Gap;
                 if (r.Summary.Length > 0 && sx < right - Theme.Px(12))
                     TextRenderer.DrawText(g, r.Summary, Theme.Small, new Rectangle(sx, rr.Y, right - sx, RowH), Theme.Muted, One);
                 if (plus)
@@ -361,7 +364,7 @@ namespace UndtSim
                     Icons.Plus(g, RectangleF.Inflate(pr, -Theme.Px(5), -Theme.Px(5)), plusHot && i == hover ? Theme.Accent : Theme.Axis, false);
                     g.SmoothingMode = SmoothingMode.None;
                 }
-                DrawState(g, r.State, Width - Theme.Px(17), rr.Y + RowH / 2f);
+                DrawState(g, r.State, Width - Theme.Px(15), rr.Y + RowH / 2f);
             }
             g.ResetClip();
             int view = Height - TitleH, content = ContentH;

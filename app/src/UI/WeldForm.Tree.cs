@@ -75,8 +75,10 @@ namespace UndtSim
             WeldSetup s = setup;
             var rows = new List<ModelTree.Row>
             {
-                TreeRow(WeldSetup.StagePiece, -1, "工件", s.PieceName + " · " + WeldSetup.MaterialNames[Math.Max(0, Math.Min(3, s.Material))]),
-                TreeRow(WeldSetup.StageProbe, -1, "探头", s.Elements + " 阵元 · " + (s.HasWedge ? WeldSetup.ShapeNames[s.WedgeShape].Substring(0, 2) + " " + Theme.Num(s.WedgeAngle, "0.#") + "°" : "接触式")),
+                // 184 px 的树摘要只有 88 px（约 7 个字）：工件类型写两个字（「对接焊缝 · 碳钢」91 px 放不下），探头不写楔块外形（「16 阵元 · 切角 36°」被截成「切角…」，丢的正是角度；外形在属性页），
+                // 接触式写「接触」（「16 阵元 · 接触式」97 px）。shortcut: 128 阵元配两位数角（「128 阵元 · 37.5°」97 px）还会截，真要用再把阵元数挪进属性页
+                TreeRow(WeldSetup.StagePiece, -1, "工件", PieceShort(s) + " · " + WeldSetup.MaterialNames[Math.Max(0, Math.Min(3, s.Material))]),
+                TreeRow(WeldSetup.StageProbe, -1, "探头", s.Elements + " 阵元 · " + (s.HasWedge ? Theme.Num(s.WedgeAngle, "0.#") + "°" : "接触")),
                 TreeRow(WeldSetup.StageFlaws, -1, "缺陷 (" + s.Flaws.Count + ")", ""),
             };
             for (int k = 0; k < s.Flaws.Count; k++)
@@ -90,6 +92,8 @@ namespace UndtSim
             rows.Add(TreeRow(WeldSetup.StageArea, -1, "成像范围", s.AutoGrid ? "自动" : "自定义"));   // 200 px 的树放不下步长（「自定义 0.2 mm」会被截断），步长在属性页
             tree.SetRows(rows);
         }
+
+        static string PieceShort(WeldSetup s) { int i = Array.IndexOf(WeldSetup.PieceKeys, s.Piece); return i >= 0 ? new[] { "平板", "焊缝", "锻件" }[i] : s.PieceName; }
 
         ModelTree.Row TreeRow(int stage, int flaw, string text, string summary) { return new ModelTree.Row { Stage = stage, Flaw = flaw, Text = text, Summary = summary, State = StateOf(stage, flaw) }; }
 

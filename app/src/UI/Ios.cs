@@ -122,6 +122,12 @@ namespace UndtSim
             using (var a = new Alert(title, message, ok, destructive)) return a.ShowDialog(owner) == DialogResult.OK;
         }
 
+        /// <summary>提示框：标题、一句说明、只有「确定」（Esc 也关）。</summary>
+        public static void Notice(IWin32Window owner, string title, string message)
+        {
+            using (var a = new Alert(title, message, "确定", false, cancel: false)) a.ShowDialog(owner);
+        }
+
         class MenuRenderer : ToolStripProfessionalRenderer
         {
             protected override void OnRenderToolStripBackground(ToolStripRenderEventArgs e)
@@ -133,6 +139,9 @@ namespace UndtSim
             {
                 using (var p = new Pen(Theme.Border)) e.Graphics.DrawRectangle(p, 0, 0, e.ToolStrip.Width - 1, e.ToolStrip.Height - 1);
             }
+
+            // 带勾的菜单（视图 ▾、后端 ▾）左边那栏不另涂：系统默认是 F9 → F4 的灰渐变，白菜单看着分成两截
+            protected override void OnRenderImageMargin(ToolStripRenderEventArgs e) { }
 
             protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e)
             {
@@ -396,21 +405,22 @@ namespace UndtSim
         }
     }
 
-    /// <summary>确认框：确认（OK）、「取消」（Cancel）；other 不为 null 时中间再加一个（No，如未保存提示的「不保存」）。</summary>
+    /// <summary>确认框：确认（OK）、「取消」（Cancel）；other 不为 null 时中间再加一个（No，如未保存提示的「不保存」）；cancel = false 只有确认一个按钮（Ios.Notice）。</summary>
     class Alert : Sheet
     {
         internal readonly RButton Ok;
 
-        public Alert(string title, string message, string ok, bool destructive, string other = null) : base(title, Theme.Px(340))
+        public Alert(string title, string message, string ok, bool destructive, string other = null, bool cancel = true) : base(title, Theme.Px(340))
         {
             var msg = new Label { Text = message, AutoSize = true, MaximumSize = new Size(W, 0), ForeColor = Theme.Label };
             Add(msg, Theme.Px(10));
             Ok = new RButton { Text = ok, FillColor = destructive ? Theme.Red : Theme.Accent, DialogResult = DialogResult.OK };
-            var cancel = new RButton { Text = "取消", FillColor = Theme.Fill, TextColor = Theme.Text, DialogResult = DialogResult.Cancel };
-            if (other == null) AddButtons(Ok, cancel);
-            else AddButtons(Ok, new RButton { Text = other, FillColor = Theme.Fill, TextColor = Theme.Text, DialogResult = DialogResult.No }, cancel);
-            AcceptButton = Ok;
-            CancelButton = cancel;
+            AcceptButton = CancelButton = Ok;
+            if (!cancel) { AddButtons(Ok); return; }
+            var no = new RButton { Text = "取消", FillColor = Theme.Fill, TextColor = Theme.Text, DialogResult = DialogResult.Cancel };
+            if (other == null) AddButtons(Ok, no);
+            else AddButtons(Ok, new RButton { Text = other, FillColor = Theme.Fill, TextColor = Theme.Text, DialogResult = DialogResult.No }, no);
+            CancelButton = no;
         }
     }
 

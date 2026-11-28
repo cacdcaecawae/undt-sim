@@ -1,6 +1,6 @@
 // 仿真工作台（外壳）：顶栏 | 模型树 | 属性面板 | 结果区，最下面一整行底部抽屉（A 扫 / 剖线 / 原始 FMC / 消息 / 日志）。模型树、属性面板都能手动收起。双击 UndtSim.exe（Program.cs）先到同一窗口里的两步启动页（StartView：首页新建 / 打开 / 最近工程，第 2 步选工件），选好以后进工作台。
 // 按区域拆在几个文件里，是同一个类：几块共用一套参数、帧序号和结果，拆成几个类只会多出互相传话的接口。
-//   WeldForm.cs          外壳：布局、顶栏（文件 ▾、实时 / 手动、▶ 计算、后端）、窄屏、键盘、工程文件、帧序号闭环
+//   WeldForm.cs          外壳：布局、顶栏（文件 / 视图 / 标定 / 工具 ▾，实时 / 手动、▶ 计算、后端）、窄屏、键盘、工程文件、帧序号闭环
 //   WeldForm.Tree.cs     模型树的行（摘要、状态点）、缺陷新增 / 复制 / 启用关闭 / 删除；消息抽屉（参数诊断，点一条跳到节点）
 //   WeldForm.Props.cs    属性面板：模型树选中节点的参数页
 //   WeldForm.Results.cs  结果区：工具条、截面 / 小图墙 / 三维分栏、融合、读数、状态条、A 扫联动
@@ -30,9 +30,9 @@ namespace UndtSim
         internal readonly AScanView ascan;                   // 抽屉里那个 A 扫
         internal readonly Segmented calcSeg = new Segmented("实时", "手动");
         internal readonly RButton calcButton = new RButton { Text = "计算", Icon = Icons.Play, FillColor = Theme.Fill, TextColor = Theme.Text, AutoSize = true };
-        internal ContextMenuStrip fileMenu, backendMenu;
-        internal RButton fileButton, backendButton;          // backendButton：顶栏右上角「GPU ▾ / CPU ▾」
-        internal Label nameLabel;
+        internal ContextMenuStrip fileMenu, layoutMenu, calMenu, toolMenu, backendMenu;
+        internal RButton[] menuButtons;                      // 顶栏左边：文件 / 视图 / 标定 / 工具 ▾
+        internal RButton backendButton;                      // 顶栏右上角「GPU ▾ / CPU ▾」
         readonly ToolTip toolTip = new ToolTip { InitialDelay = 300 };
         string backendTip;
         internal SoftSplit cols, inner;                      // 模型树 | （属性面板 | 结果区）
@@ -48,7 +48,7 @@ namespace UndtSim
         internal string launchError;                         // 命令行给的工程打不开的原因（照常开模板，显示出来后写进状态条、消息、日志）
         internal string fsText;                              // 实际采样率「采样率 25 MHz（自动）」：探头页 ⓘ 和消息里的说明
         internal Problem problem;                            // 当前参数的问题（null = 没问题）：属性面板底部红字、模型树 ⚠、不发内核
-        internal bool manual, narrow, modified;              // 手动计算；窄屏布局；改过没存（顶栏 •）
+        internal bool manual, narrow, modified;              // 手动计算；窄屏布局；改过没存（标题栏 •）
         bool autoManual, autoOff;                            // 手动是帧太慢自动转的；自动转过以后用户又切回实时，这个工程不再自动切
         readonly List<double> recent = new List<double>();   // 实时模式下最近 3 帧（完整帧）的耗时
         internal const double SlowMs = 500;                  // 中位数超过它自动转手动（64 阵元小图墙暖帧 ~0.36–0.4 s 不该被切走）
@@ -62,7 +62,8 @@ namespace UndtSim
         readonly Timer keyTimer = new Timer { Interval = 250 };   // 方向键：停下 0.25 s 再重算（几何马上跟着变）
         internal readonly StartView startView = new StartView { Dock = DockStyle.Fill, Visible = false };
         internal bool onStart;                               // 正在启动页（工作台藏着，不发内核）
-        Control topBar;
+        internal Control topBar;
+        const int TreeW0 = 184, PropsW0 = 256;               // 默认模型树、属性面板宽（px，按 DPI 放大）；「视图 ▾ → 恢复默认布局」回到它
         /// <summary>未保存提示（测试换成不弹窗的，返回 Yes / No / Cancel）；null = 圆角对话框。显式初值：只有测试赋值，不写 CS0649。</summary>
         internal Func<string, DialogResult> SavePrompt = null;
 
@@ -160,8 +161,8 @@ namespace UndtSim
             Ios.Relayout(this, () => { startView.Visible = false; topBar.Visible = cols.Visible = drawer.Visible = true; });
             if (!laidOut)
             {
-                treeW = Theme.Px(184);   // 两栏收窄一点（原来 200 / 280），截面图多出 40 px 宽：宽扁的焊缝截面是按宽度定比例的，上下白边跟着少
-                propsW = Theme.Px(256);
+                treeW = Theme.Px(TreeW0);   // 两栏收窄一点（原来 200 / 280），截面图多出 40 px 宽：宽扁的焊缝截面是按宽度定比例的，上下白边跟着少
+                propsW = Theme.Px(PropsW0);
                 cols.Panel1MinSize = ModelTree.CompactWidth;
                 cols.DragMin = Theme.Px(150);
                 cols.SetDistance(treeW);
@@ -185,39 +186,47 @@ namespace UndtSim
             return new SoftSplit { Dock = DockStyle.Fill, Orientation = o, SplitterWidth = Theme.Px(5), BackColor = Theme.Panel, Margin = Padding.Empty };
         }
 
-        // 顶栏（38 px，浅灰）：文件 ▾、工程名（粗体，改过没存带 •）、[实时 | 手动]、▶ 计算 …… 后端（GPU / CPU）。
-        // 不再写「UNDT Sim」：系统标题栏已经是「UNDT Sim · 工程名」，顶栏从文件菜单起头
+        // 顶栏（38 px，浅灰）一行三段：文件 ▾ 视图 ▾ 标定 ▾ 工具 ▾ ……（空）…… [实时 | 手动] ▶ 计算   后端（GPU / CPU ▾）。
+        // 不写「UNDT Sim」和工程名：系统标题栏已经是「UNDT Sim · 工程名 •」。不另起一行菜单栏：截面图的高度比菜单栏值钱
         Control Toolbar()
         {
             var bar = new Panel { Dock = DockStyle.Top, Height = Theme.Px(38), BackColor = Theme.Back };
             bar.Paint += (s, e) => { using (var p = new Pen(Theme.Border)) e.Graphics.DrawLine(p, 0, bar.Height - 1, bar.Width, bar.Height - 1); };
-            var t = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 6, RowCount = 1, Padding = new Padding(Theme.Px(4), 0, Theme.Px(12), 1), BackColor = Theme.Back, Margin = Padding.Empty };
-            for (int k = 0; k < 6; k++) t.ColumnStyles.Add(k == 4 ? new ColumnStyle(SizeType.Percent, 100) : new ColumnStyle(SizeType.AutoSize));
+            var t = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 8, RowCount = 1, Padding = new Padding(Theme.Px(4), 0, Theme.Px(12), 1), BackColor = Theme.Back, Margin = Padding.Empty };
+            for (int k = 0; k < 8; k++) t.ColumnStyles.Add(k == 4 ? new ColumnStyle(SizeType.Percent, 100) : new ColumnStyle(SizeType.AutoSize));
             t.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            fileButton = new RButton { Text = "文件 ▾", FillColor = Theme.Back, TextColor = Theme.Text, AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(0, 0, Theme.Px(6), 0) };
-            fileMenu = FileMenu();
-            fileButton.Click += (s, e) => fileMenu.Show(fileButton, new Point(0, fileButton.Height + Theme.Px(2)));
-            Disposed += (s, e) => fileMenu.Dispose();
-            nameLabel = new Label { AutoSize = true, Font = Theme.Bold, ForeColor = Theme.Text, Anchor = AnchorStyles.Left, Margin = new Padding(0, 0, Theme.Px(28), 0), Text = ProjectName() };
+            menuButtons = new[]
+            {
+                MenuButton("文件", fileMenu = FileMenu()), MenuButton("视图", layoutMenu = LayoutMenu()),
+                MenuButton("标定", calMenu = CalMenu()), MenuButton("工具", toolMenu = ToolMenu()),
+            };
             calcSeg.Anchor = AnchorStyles.Left;
             calcSeg.Margin = new Padding(0, 0, Theme.Px(8), 0);
             calcSeg.Changed += i => SetManual(i == 1, null);
             calcButton.Anchor = AnchorStyles.Left;
-            calcButton.Margin = Padding.Empty;
+            calcButton.Margin = new Padding(0, 0, Theme.Px(16), 0);
             calcButton.Click += (s, e) => ComputeNow();
             toolTip.SetToolTip(calcButton, "按当前参数算一帧（F5）");
             toolTip.SetToolTip(calcSeg, "实时：改参数立刻算；手动：改参数只标过期，F5 才算");
             backendButton = new RButton { Text = "自动 ▾", Font = Theme.Small, FillColor = Theme.Back, TextColor = Theme.Muted, AutoSize = true, Anchor = AnchorStyles.Right, Margin = Padding.Empty };
             backendMenu = BackendMenu();
-            backendButton.Click += (s, e) => { SyncBackendMenu(); backendMenu.Show(backendButton, new Point(backendButton.Width, backendButton.Height + Theme.Px(2)), ToolStripDropDownDirection.BelowLeft); };
+            backendButton.Click += (s, e) => { SyncBackendMenu(backendMenu); backendMenu.Show(backendButton, new Point(backendButton.Width, backendButton.Height + Theme.Px(2)), ToolStripDropDownDirection.BelowLeft); };
             Disposed += (s, e) => backendMenu.Dispose();
-            t.Controls.Add(fileButton, 0, 0);
-            t.Controls.Add(nameLabel, 1, 0);
-            t.Controls.Add(calcSeg, 2, 0);
-            t.Controls.Add(calcButton, 3, 0);
-            t.Controls.Add(backendButton, 5, 0);
+            for (int k = 0; k < menuButtons.Length; k++) t.Controls.Add(menuButtons[k], k, 0);
+            t.Controls.Add(calcSeg, 5, 0);
+            t.Controls.Add(calcButton, 6, 0);
+            t.Controls.Add(backendButton, 7, 0);
             bar.Controls.Add(t);
             return bar;
+        }
+
+        /// <summary>顶栏左边一个菜单按钮「文本 ▾」：点开在按钮下面、左边对齐。</summary>
+        RButton MenuButton(string text, ContextMenuStrip m)
+        {
+            var b = new RButton { Text = text + " ▾", FillColor = Theme.Back, TextColor = Theme.Text, AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(0, 0, Theme.Px(2), 0) };
+            b.Click += (s, e) => m.Show(b, new Point(0, b.Height + Theme.Px(2)));
+            Disposed += (s, e) => m.Dispose();
+            return b;
         }
 
         // 文件 ▾：新建工程…（启动页第 2 步选工件，那里的开关决定带不带示例缺陷）、打开、保存、另存为、导出截图、恢复默认、返回启动页
@@ -237,6 +246,96 @@ namespace UndtSim
             return m;
         }
 
+        static readonly string[] ViewNames = { "模型树", "属性面板", "三维视图", "底部抽屉" };
+
+        // 视图 ▾：四块的显示开关（打开前按实际显示勾上；三维和结果工具条右边的开关是同一个状态）+ 恢复默认布局
+        ContextMenuStrip LayoutMenu()
+        {
+            var m = Ios.Menu();
+            m.ShowCheckMargin = true;
+            for (int k = 0; k < ViewNames.Length; k++) { int i = k; m.Items.Add(new ToolStripMenuItem(ViewNames[i], null, (s, e) => ToggleView(i))); }
+            m.Items.Add(new ToolStripSeparator());
+            m.Items.Add(new ToolStripMenuItem("恢复默认布局", null, (s, e) => ResetLayout()));
+            m.Opening += (s, e) => { for (int i = 0; i < ViewNames.Length; i++) ((ToolStripMenuItem)m.Items[i]).Checked = ViewOn(i); };
+            return m;
+        }
+
+        /// <summary>视图 ▾ 第 i 项现在看不看得见：完整的模型树（图标条不算）、属性面板、三维、展开的抽屉。双击放大着时侧栏和另一块都看不见。</summary>
+        bool ViewOn(int i)
+        {
+            switch (i)
+            {
+                case 0: return maxed < 0 && !tree.Compact;
+                case 1: return maxed < 0 && !propsFolded;
+                case 2: return !viewSplit.Panel2Collapsed;
+                default: return drawer.Open;
+            }
+        }
+
+        /// <summary>视图 ▾ 点第 i 项：翻转它看不看得见。前三项先取消放大（放大着侧栏、三维看不见，不还原等于没点）；抽屉和放大无关。
+        /// 模型树、属性面板记成用户的选择（和标题栏的 ‹ / › 一样，宽窄屏切换不弹回）。</summary>
+        void ToggleView(int i)
+        {
+            bool on = !ViewOn(i);
+            if (i == 3) { drawer.Open = on; return; }
+            Ios.Relayout(this, () =>
+            {
+                maxed = -1;
+                if (i == 1) propsFolded = !on;
+                else if (i == 2) view3dBar.Set(0, show3d = on);
+                ShowPanes();   // 先把放大时收起的模型树那栏放出来，再定它的宽
+                if (i == 0) SetTreeCompact(treeFolded = !on);
+            });
+        }
+
+        /// <summary>视图 ▾ → 恢复默认布局：全部展开（窄屏也展开）、取消放大，模型树 184 / 属性面板 256、截面 | 三维 62 / 38，抽屉展开。</summary>
+        void ResetLayout()
+        {
+            treeW = Theme.Px(TreeW0);
+            propsW = Theme.Px(PropsW0);
+            Ios.Relayout(this, () =>
+            {
+                maxed = -1;
+                treeFolded = propsFolded = false;
+                view3dBar.Set(0, show3d = true);
+                ShowPanes();
+                SetTreeCompact(false);
+                inner.SetDistance(propsW);
+                placedViews = false;
+                PlaceViews();
+                drawer.Open = true;
+            });
+        }
+
+        // 标定 ▾：实验标定（向导、导入 .undtcal）的入口先占好位置，现在点了只说明还在用名义参数；灰字一行是当前标定
+        ContextMenuStrip CalMenu()
+        {
+            var m = Ios.Menu();
+            EventHandler soon = (s, e) => Ios.Notice(this, "实验标定", "实验标定配置接入（M2/M3）即将上线，目前使用名义材料与参考孔参数。");
+            m.Items.Add(new ToolStripMenuItem("新建实验标定向导…", null, soon));
+            m.Items.Add(new ToolStripMenuItem("导入标定配置 (.undtcal)…", null, soon));
+            m.Items.Add(new ToolStripSeparator());
+            m.Items.Add(new ToolStripMenuItem("当前标定：名义参数（未标定）") { Enabled = false });
+            return m;
+        }
+
+        // 工具 ▾：消息、日志（展开抽屉切到那页）；计算后端 ▸ 和右上角 GPU ▾ 是同一套（SetBackend）
+        ContextMenuStrip ToolMenu()
+        {
+            var m = Ios.Menu();
+            m.Items.Add(new ToolStripMenuItem("打开消息列表", null, (s, e) => OpenDrawer(Drawer.MessageTab)));
+            m.Items.Add(new ToolStripMenuItem("打开仿真日志", null, (s, e) => OpenDrawer(Drawer.LogTab)));
+            m.Items.Add(new ToolStripSeparator());
+            var sub = BackendMenu();
+            var backend = new ToolStripMenuItem("计算后端") { DropDown = sub };
+            backend.DropDownOpening += (s, e) => SyncBackendMenu(sub);
+            m.Items.Add(backend);
+            Disposed += (s, e) => sub.Dispose();
+            return m;
+        }
+
+        void OpenDrawer(int tab) { drawer.Tab = tab; drawer.Open = true; }
+
         // 后端 ▾：自动（优先 GPU）/ 仅 CPU 多线程，分隔线下一行灰字是实际设备（没有 N 卡时自动也是 CPU，灰字里写原因）
         ContextMenuStrip BackendMenu()
         {
@@ -249,13 +348,13 @@ namespace UndtSim
             return m;
         }
 
-        /// <summary>后端菜单打开前：勾当前选择，灰字换成实际设备。</summary>
-        internal void SyncBackendMenu()
+        /// <summary>后端菜单（右上角的，或工具 ▾ → 计算后端 ▸）打开前：勾当前选择，灰字换成实际设备。</summary>
+        internal void SyncBackendMenu(ToolStrip m)
         {
             bool cpu = UndtEngine.CpuOnly;
-            ((ToolStripMenuItem)backendMenu.Items[0]).Checked = !cpu;
-            ((ToolStripMenuItem)backendMenu.Items[1]).Checked = cpu;
-            backendMenu.Items[3].Text = engineError ?? engine.Backend ?? "还没算过（下一帧按所选后端建）";
+            ((ToolStripMenuItem)m.Items[0]).Checked = !cpu;
+            ((ToolStripMenuItem)m.Items[1]).Checked = cpu;
+            m.Items[3].Text = engineError ?? engine.Backend ?? "还没算过（下一帧按所选后端建）";
         }
 
         /// <summary>换计算后端：内核那边取消正在算的帧、丢掉两个 ctx（下一帧按新后端重建）；参考孔缓存一起清掉（新后端重算），记日志；实时就重算，手动标过期。选的就是当前的不动。</summary>
@@ -606,7 +705,7 @@ namespace UndtSim
 
         string ProjectName() { return file == null ? "未命名 · " + setup.PieceName : Path.GetFileNameWithoutExtension(file); }
         string Caption() { return "UNDT Sim · " + ProjectName() + (modified ? " •" : ""); }
-        void SyncTitle() { Text = Caption(); if (nameLabel != null) nameLabel.Text = ProjectName() + (modified ? " •" : ""); }
+        void SyncTitle() { Text = Caption(); }
 
         /// <summary>换一个工程（新建、打开、恢复默认）：重建模型树和属性页、选回默认节点、发一帧（手动模式下也先算这一帧，不然画面还是上一个工程的灰图）。
         /// 上一个工程是帧太慢自动转的手动：回到实时。</summary>
