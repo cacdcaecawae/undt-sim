@@ -33,6 +33,8 @@ namespace UndtSim
         internal ContextMenuStrip fileMenu, layoutMenu, calMenu, toolMenu, backendMenu;
         internal RButton[] menuButtons;                      // 顶栏左边：文件 / 视图 / 标定 / 工具 ▾
         internal RButton backendButton;                      // 顶栏右上角「GPU ▾ / CPU ▾」
+        internal RButton calChip;                            // 顶栏右边的标定胶囊（绑了档案才显示）
+        Color chipDot = Theme.Green;
         readonly ToolTip toolTip = new ToolTip { InitialDelay = 300 };
         string backendTip;
         internal SoftSplit cols, inner;                      // 模型树 | （属性面板 | 结果区）
@@ -192,8 +194,8 @@ namespace UndtSim
         {
             var bar = new Panel { Dock = DockStyle.Top, Height = Theme.Px(38), BackColor = Theme.Back };
             bar.Paint += (s, e) => { using (var p = new Pen(Theme.Border)) e.Graphics.DrawLine(p, 0, bar.Height - 1, bar.Width, bar.Height - 1); };
-            var t = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 8, RowCount = 1, Padding = new Padding(Theme.Px(4), 0, Theme.Px(12), 1), BackColor = Theme.Back, Margin = Padding.Empty };
-            for (int k = 0; k < 8; k++) t.ColumnStyles.Add(k == 4 ? new ColumnStyle(SizeType.Percent, 100) : new ColumnStyle(SizeType.AutoSize));
+            var t = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 9, RowCount = 1, Padding = new Padding(Theme.Px(4), 0, Theme.Px(12), 1), BackColor = Theme.Back, Margin = Padding.Empty };
+            for (int k = 0; k < 9; k++) t.ColumnStyles.Add(k == 4 ? new ColumnStyle(SizeType.Percent, 100) : new ColumnStyle(SizeType.AutoSize));
             t.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             menuButtons = new[]
             {
@@ -212,10 +214,16 @@ namespace UndtSim
             backendMenu = BackendMenu();
             backendButton.Click += (s, e) => { SyncBackendMenu(backendMenu); backendMenu.Show(backendButton, new Point(backendButton.Width, backendButton.Height + Theme.Px(2)), ToolStripDropDownDirection.BelowLeft); };
             Disposed += (s, e) => backendMenu.Dispose();
+            // 标定胶囊：绑了档案才显示（没绑不占位），「已验证 · L-L · 0 dB」/「研究用 · 外推」/「未验证 · L-LL」，点开看详情
+            calChip = new RButton { Font = Theme.Small, FillColor = Theme.Back, TextColor = Theme.Text, AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(0, 0, Theme.Px(12), 0), Visible = false, AccessibleName = "标定状态" };
+            calChip.Icon = (g, r, c, on) => { float d = Theme.Px(7); using (var b = new SolidBrush(chipDot)) g.FillEllipse(b, r.X + (r.Width - d) / 2, r.Y + (r.Height - d) / 2, d, d); };
+            calChip.Click += (s, e) => ShowCalibration();
+            toolTip.SetToolTip(calChip, "真机标定档案：点开看详情、验证域和盲测对照，也可以解除");
             for (int k = 0; k < menuButtons.Length; k++) t.Controls.Add(menuButtons[k], k, 0);
-            t.Controls.Add(calcSeg, 5, 0);
-            t.Controls.Add(calcButton, 6, 0);
-            t.Controls.Add(backendButton, 7, 0);
+            t.Controls.Add(calChip, 5, 0);
+            t.Controls.Add(calcSeg, 6, 0);
+            t.Controls.Add(calcButton, 7, 0);
+            t.Controls.Add(backendButton, 8, 0);
             bar.Controls.Add(t);
             return bar;
         }
@@ -307,16 +315,95 @@ namespace UndtSim
             });
         }
 
-        // 标定 ▾：实验标定（向导、导入 .undtcal）的入口先占好位置，现在点了只说明还在用名义参数；灰字一行是当前标定
+        // 标定 ▾：新建实验标定向导（M3，现在只说明用离线工具）、导入 .undtcal.json、当前标定详情、解除标定；灰字一行是当前标定
         ContextMenuStrip CalMenu()
         {
             var m = Ios.Menu();
-            EventHandler soon = (s, e) => Ios.Notice(this, "实验标定", "实验标定配置接入（M2/M3）即将上线，目前使用名义材料与参考孔参数。");
-            m.Items.Add(new ToolStripMenuItem("新建实验标定向导…", null, soon));
-            m.Items.Add(new ToolStripMenuItem("导入标定配置 (.undtcal)…", null, soon));
+            m.Items.Add(new ToolStripMenuItem("新建实验标定向导…", null, (s, e) => Ios.Notice(this, "实验标定向导", WizardNote)));
+            m.Items.Add(new ToolStripMenuItem("导入标定配置 (.undtcal)…", null, (s, e) => ImportCalibrationDialog()));
+            m.Items.Add(new ToolStripMenuItem("当前标定详情…", null, (s, e) => ShowCalibration()));
+            m.Items.Add(new ToolStripMenuItem("解除标定", null, (s, e) => UnbindCalibration()));
             m.Items.Add(new ToolStripSeparator());
-            m.Items.Add(new ToolStripMenuItem("当前标定：名义参数（未标定）") { Enabled = false });
+            m.Items.Add(new ToolStripMenuItem("") { Enabled = false });
+            m.Opening += (s, e) => SyncCalMenu(m);
             return m;
+        }
+
+        internal const string WizardNote = "实验标定向导（M3）还没做。现在用离线工具 python -m undt.expcal（fit → validate → publish）生成 .undtcal.json，再用「导入标定配置」绑到工程上。";
+
+        /// <summary>标定菜单打开前：详情、解除只在绑了档案时能点；灰字写当前标定。</summary>
+        internal void SyncCalMenu(ToolStrip m)
+        {
+            CalibrationProfile p = setup.Cal;
+            m.Items[2].Enabled = p != null;
+            m.Items[3].Enabled = p != null || setup.CalError != null;
+            m.Items[5].Text = "当前标定：" + (p != null ? p.Id + " · " + p.ReleaseName : setup.CalError != null ? "档案坏了（不能用）" : "名义参数（未标定）");
+        }
+
+        void ImportCalibrationDialog()
+        {
+            using (var d = new OpenFileDialog { Filter = "UNDT 标定档案 (*.undtcal.json;*.undtcal)|*.undtcal.json;*.undtcal|JSON (*.json)|*.json|所有文件|*.*", Title = "导入标定配置" })
+                if (d.ShowDialog(this) == DialogResult.OK) ImportCalibration(d.FileName);
+        }
+
+        /// <summary>导入 .undtcal.json 绑到当前工程（探头换成档案的，见 WeldSetup.Bind）：读不了、不合格返回原因（状态条红字、消息、日志），当前工程不动；成功返回 null。
+        /// 工程里存的是原始字节的快照：之后原文件删了、改了都不影响这个工程。</summary>
+        internal string ImportCalibration(string path)
+        {
+            string why = null;
+            CalibrationProfile p = null;
+            try { p = CalibrationProfile.Parse(File.ReadAllBytes(path), out why); }
+            catch (IOException ex) { why = "读不了：" + ex.Message; }
+            catch (UnauthorizedAccessException ex) { why = "读不了：" + ex.Message; }
+            if (p == null)
+            {
+                AppendLog("导入标定档案 " + path + " 失败：" + why);
+                SetNotice("导入标定失败：" + why, Theme.Red, MessageList.Failure);
+                return why;
+            }
+            CommitActive();
+            setup.Bind(p);
+            CalibrationChanged("导入标定档案 " + Path.GetFileName(path) + "：" + p.Id + "（" + p.ReleaseName + "，SHA-256 " + p.Sha256.Substring(0, 12) + "…）");
+            SetNotice("已导入标定 " + p.Id, Theme.Green);
+            return null;
+        }
+
+        /// <summary>解除标定：回名义仿真（高斯谱、虚拟 Φ2 参考孔、散斑档位、信噪比开关），探头参数留着。</summary>
+        internal void UnbindCalibration()
+        {
+            if (setup.Cal == null && setup.CalError == null) return;
+            CommitActive();
+            string id = setup.Cal != null ? setup.Cal.Id : "（快照坏了）";
+            setup.Unbind();
+            CalibrationChanged("解除标定 " + id + "：回到名义仿真");
+            SetNotice("已解除标定，回到名义仿真", Theme.Muted);
+        }
+
+        // 绑上 / 解除：探头、衰减、散斑、噪底都换了 —— 全部节点记「改过」，属性页重建，三维对准新探头，重算
+        void CalibrationChanged(string log)
+        {
+            for (int k = 0; k < dirtyStage.Length; k++) dirtyStage[k] = true;
+            MarkModified();
+            AppendLog(log);
+            ShowProps();
+            Changed();
+            FrameProbe();
+            scene.Home();
+        }
+
+        /// <summary>标定详情（顶栏胶囊、标定 ▾ → 当前标定详情…）：六组要点、状态灯、当前工况、留出盲测对照表；里面能解除标定。</summary>
+        internal void ShowCalibration()
+        {
+            CalibrationState c = CalibrationResolver.Resolve(setup, ModeKey);
+            if (c == null) return;
+            if (c.Profile == null) { Ios.Notice(this, "标定档案不能用", setup.CalError + "。可以「标定 ▾ → 解除标定」回到名义仿真，或重新导入档案。"); return; }
+            using (var d = new CalibrationSheet(c, UnbindCalibration)) d.ShowDialog(this);
+        }
+
+        /// <summary>绑了档案而 undt.dll 没有 v4 入口：属性面板红字、树上「探头」⚠、不发内核（绝不退回名义高斯谱）。</summary>
+        Problem CalGate()
+        {
+            return setup.Cal != null && engineError == null && !UndtEngine.V4 ? new Problem(WeldSetup.StageProbe, -1, UndtEngine.NoV4 + "：换新版 undt.dll，或「标定 ▾ → 解除标定」") : null;
         }
 
         // 工具 ▾：消息、日志（展开抽屉切到那页）；计算后端 ▸ 和右上角 GPU ▾ 是同一套（SetBackend）
@@ -453,7 +540,7 @@ namespace UndtSim
             if (x != s.X) { s.X = x; SetBox(xBox, x); }
             double a = Math.Max(s.A0, Math.Min(s.A1, s.Angle));
             if (a != s.Angle) { s.Angle = a; SetBox(angleBox, a); }
-            problem = s.Diagnose();
+            problem = s.Diagnose() ?? CalGate();
             ShowNote();
             if (s.AutoGrid) { double[] g = s.Area; for (int i = 0; i < gridBoxes.Length; i++) gridBoxes[i].Value = g[i]; }
             view.Setup = s;
@@ -514,14 +601,15 @@ namespace UndtSim
         /// <summary>把当前参数发给内核（后台线程算；排着没算的旧帧丢掉，正在算的取消）。固定增益 / 电子噪声要的参考孔还没有就先算参考孔。</summary>
         void Request()
         {
-            if (!started || engineError != null || setup.Check() != null) return;
+            if (!started || engineError != null || setup.Check() != null || CalGate() != null) return;
             int n = seq;
             string mode = ModeKey;
             UndtRequest job = setup.Job(mode, RfOn ? "rf" : "envelope");
             job.Job.want_views = GridOn ? 1 : 0;   // 小图墙要全部分图（同一场景切换时 FMC 命中缓存）
             previewed = view.Dragging && lastMs > 50 && job.Job.all_modes == 1;   // 上一帧慢：拖动中先看纯单波型，松手补全
             if (previewed) job.Job.all_modes = 0;
-            string key = mode != "beam_field" ? setup.ReferenceKey(mode) : null;
+            // 标定模式不算虚拟 Φ2 参考孔（幅值铁律：整链响应只乘一次、噪声只注入一次、虚拟参考孔归一化一次也不做）：0 dB 是档案的实测参考幅值，噪底是档案的
+            string key = mode != "beam_field" && job.Cal == null ? setup.ReferenceKey(mode) : null;
             UndtResult known;
             refs.TryGetValue(key ?? "", out known);
             UndtRequest refJob = key != null && known == null ? setup.ReferenceJob(mode) : null;
@@ -573,7 +661,7 @@ namespace UndtSim
             shownPreview = preview;
             view.InSection = r.InSection;
             frames++;
-            if (r.Fs > 0) fsText = "采样率 " + Theme.Num(r.Fs / 1e6, "0.#") + " MHz（自动）";
+            if (r.Fs > 0) fsText = "采样率 " + Theme.Num(r.Fs / 1e6, "0.#") + " MHz" + (double.IsNaN(r.CalRef) ? "（自动）" : "（标定档案）");
             if (!preview) { ClearDirty(); Track(r.RoundMs); }
             BuildFlaws();
             Redraw();
@@ -618,13 +706,20 @@ namespace UndtSim
             string be = engine.Backend, mode = manual ? "手动" : "实时", kind = be == null ? null : be.StartsWith("CUDA") ? "GPU" : "CPU";
             Color m = Theme.Muted;
             UndtResult r = result;
+            CalibrationState cs = CalibrationResolver.Resolve(setup, ModeKey);
             if (engineError != null) stateBar.SetState("仿真内核不可用：" + engineError, Theme.Red);
             else if (problem != null) stateBar.SetState(mode, m, "参数不合理，没有计算（见属性面板）", Theme.Red);
             else if (!started) stateBar.SetState(mode, m, "准备中…", m);
             else if (computeError != null && r == null) stateBar.SetState(mode, m, "仿真内核出错（详见日志）", Theme.Red);
             else if (stale && (engine.Busy || !manual)) stateBar.SetState(mode, m, kind ?? "…", m, "计算中…", m);
             else if (stale) stateBar.SetState(mode, m, "已过期（按 F5 计算）", Theme.Orange);
-            else if (r != null) stateBar.SetState(mode, m, kind ?? "…", m, Theme.Num(r.RoundMs, "0") + " ms", m, shownPreview ? "预览（仅主波）" : refError != null ? "参考孔标定失败" : "最新", shownPreview || refError != null ? Theme.Orange : Theme.Green);
+            else if (r != null)
+            {
+                var segs = new List<object> { mode, m, kind ?? "…", m, Theme.Num(r.RoundMs, "0") + " ms", m, shownPreview ? "预览（仅主波）" : refError != null ? "参考孔标定失败" : "最新", shownPreview || refError != null ? Theme.Orange : Theme.Green };
+                if (cs != null && cs.Block == null && !cs.Quantitative) { segs.Add(cs.Unverified ? "未验证" : "外推"); segs.Add(Theme.Orange); }   // 结果旁的琥珀字：不是档案验证过的定量结果
+                stateBar.SetState(segs.ToArray());
+            }
+            ShowChip(cs);
             stateBar.SetNote(notice.Length > 0 ? notice : mixed ? MixedHint : "", notice.Length > 0 ? noticeColor : Theme.Orange);
             bool can = started && engineError == null && problem == null, primary = can && stale && !engine.Busy;
             calcButton.Enabled = can;
@@ -639,6 +734,20 @@ namespace UndtSim
             if (backendButton.Text != bt || backendButton.TextColor != bc) { backendButton.Text = bt; backendButton.TextColor = bc; backendButton.Invalidate(); }
             string tip = engineError ?? be ?? "还没算过（有 NVIDIA 显卡时自动用 GPU）";
             if (tip != backendTip) { backendTip = tip; toolTip.SetToolTip(backendButton, tip); }
+        }
+
+        /// <summary>顶栏标定胶囊：没绑档案不显示（不占位）；圆点绿 = 已验证档案、在验证域里，橙 = 研究用 / 外推 / 未验证，红 = 不能按标定算。</summary>
+        void ShowChip(CalibrationState cs)
+        {
+            if (calChip == null) return;
+            if (calChip.Visible != (cs != null)) calChip.Visible = cs != null;
+            if (cs == null) return;
+            Color dot = cs.Block != null ? Theme.Red : cs.Quantitative && cs.Profile.Release == "validated" ? Theme.Green : Theme.Orange;
+            if (calChip.Text == cs.Chip && chipDot == dot) return;
+            calChip.Text = cs.Chip;
+            chipDot = dot;
+            calChip.FillColor = Theme.Tint(dot);
+            calChip.Invalidate();
         }
 
         /// <summary>状态条上的一条提示；level ≥ 提示时也进消息抽屉。</summary>

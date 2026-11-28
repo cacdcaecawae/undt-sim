@@ -161,6 +161,14 @@ namespace UndtSim
         public double X = -30, Y = 220;                                 // 阵列中心 x、沿焊缝 y（mm）
         public double A0 = 35, A1 = 75, AStep = 1, Focus = 15, Angle = 60;   // 扇扫角度范围、聚焦深度（mm，沿主声线）、选中的 A 扫角度
         public List<WeldFlaw> Flaws = DefaultFlaws(19.05, 30, 2, 1.5);
+        // 绑定的真机标定档案：.undtcal.json 原始 UTF-8 字节的 Base64 快照 + 它的 SHA-256（现场不用再找原文件，不受 JSON 重排影响）；没绑为空。
+        // MinReader：打开这个工程至少要几版的读取器（标定工程 = 2）；读取器版本低于它就拒收，不静默按名义模型打开
+        public string Calibration = "", CalibrationSha256 = "";
+        public int MinReader;
+        internal CalibrationProfile Cal;   // 解开的档案（不存盘：Calibration 才是存盘的）；快照坏了为 null、CalError 写原因
+        internal string CalError;
+        /// <summary>本程序的工程读取器版本：2 起认标定快照（M2）。2 以前的版本不认 MinReader 字段，挡不住，见提交说明。</summary>
+        public const int ReaderVersion = 2;
 
         public static readonly string[] PieceKeys = { "plate", "weld", "forging" }, PieceNames = { "平板试块", "对接焊缝", "圆柱锻件" };
         public static readonly string[] MaterialNames = { "细晶钢", "碳钢", "粗晶钢", "铝合金" };
@@ -171,8 +179,8 @@ namespace UndtSim
         static readonly string[] SpeckleKeys = { "none", "low", "medium", "high" };
         public static readonly string[] ShapeNames = { "切角块", "直角梯形", "前斜梯形", "平顶直块" };
         public static readonly string[] WedgeNames = { "Rexolite", "有机玻璃", "水" };   // 有机玻璃 = PMMA
-        static readonly string[] WedgeKeys = { "rexolite", "pmma", "water" };
-        static readonly double[] WedgeCl = { 2330, 2730, 1480 };        // 楔块纵波声速 m/s（undt_material_preset：rexolite、pmma、water）
+        internal static readonly string[] WedgeKeys = { "rexolite", "pmma", "water" };
+        internal static readonly double[] WedgeCl = { 2330, 2730, 1480 };   // 楔块纵波声速 m/s（undt_material_preset：rexolite、pmma、water）
         public const double PlateHalf = 100, PlateLength = 400;         // 对接焊缝的钢板宽 200、长 400（mm）
         const double ProbeBody = 12;                                    // 接触式探头外壳高（mm，只画图用）
 
@@ -420,7 +428,48 @@ namespace UndtSim
                 if (zr[0] < -1e-9 || zr[1] > T + 1e-9)   // 内核按无限大平板算：伸出上表面 / 底面的缺陷照样有回波，图上会出板内的假指示
                     return new Problem(StageFlaws, k, f.Id + "：伸出工件了（z " + zr[0].ToString("0.##", CultureInfo.InvariantCulture) + " ~ " + zr[1].ToString("0.##", CultureInfo.InvariantCulture) + " mm，" + (IsForging ? "高度" : "板厚") + " " + T.ToString("0.##", CultureInfo.InvariantCulture) + " mm）");
             }
-            return null;
+            return CalibrationResolver.Block(this);   // 绑了标定档案：快照坏了、探头和档案对不上都不算（不把旧实测谱挪到别的探头上）
+        }
+
+        // ---------------- 真机标定档案（CalibrationProfile.cs）：绑定、解除 ----------------
+
+        /// <summary>绑定一份档案：探头换成档案里的（阵元、间距、宽度、长度、名义 f0 / bw、有无楔块、楔块倾角 / 高度 / 材料，有楔块时主波型 = 档案的波型），
+        /// 工程里存原始字节的 Base64 快照和 SHA-256，最低读取器版本记成本版。探头位置、工件、缺陷不动。</summary>
+        internal void Bind(CalibrationProfile p)
+        {
+            Cal = p;
+            CalError = null;
+            Calibration = Convert.ToBase64String(p.Bytes);
+            CalibrationSha256 = p.Sha256;
+            MinReader = ReaderVersion;
+            Elements = p.Elements; Pitch = p.Pitch * 1e3; ElemWidth = p.Width * 1e3; Length = p.Elevation * 1e3;
+            Freq = p.F0 / 1e6; Band = p.Bw * 100;
+            if (HasWedge != p.HasWedge) SetWedge(p.HasWedge);
+            if (p.HasWedge)
+            {
+                WedgeAngle = p.WedgeDeg; WedgeHeight = p.Height * 1e3; Wave = p.ScopeMode;
+                int k = p.WedgePreset(WedgeKeys, WedgeCl);
+                if (k >= 0) WedgeMat = k;   // 预设里没有这种楔块：留着，Block 写原因
+            }
+            X = ClampX(X);
+        }
+
+        /// <summary>解除绑定：回名义仿真（高斯谱、虚拟 Φ2 参考孔、散斑档位、信噪比开关），探头参数留着。</summary>
+        internal void Unbind() { Cal = null; CalError = null; Calibration = CalibrationSha256 = ""; MinReader = 0; }
+
+        /// <summary>读工程后解开标定快照：Base64 → 原始字节，SHA-256 和记录的一致、档案合格才绑上；不然工程照常打开，CalError 写原因（不能按标定算，可以解除）。</summary>
+        void OpenSnapshot()
+        {
+            Calibration = Calibration ?? "";
+            CalibrationSha256 = CalibrationSha256 ?? "";
+            if (Calibration.Length == 0) return;
+            byte[] b;
+            try { b = Convert.FromBase64String(Calibration); }
+            catch (FormatException) { CalError = "工程里的标定快照不是 Base64"; return; }
+            if (CalibrationProfile.Hash(b) != CalibrationSha256) { CalError = "工程里的标定快照和记录的 SHA-256 不符（文件被改过）"; return; }
+            string why;
+            Cal = CalibrationProfile.Parse(b, out why);
+            if (Cal == null) CalError = "工程里的标定快照不合格：" + why;
         }
 
         // ---------------- 缺陷表的编辑（模型树：新增 / 复制；属性面板：换类型） ----------------
@@ -534,7 +583,20 @@ namespace UndtSim
                 grid_x0 = g[0] / 1e3, grid_x1 = g[1] / 1e3, grid_z0 = z0 / 1e3, grid_z1 = g[3] / 1e3, grid_step = step / 1e3,
                 ang0 = A0, ang1 = A1, dang = AStep, focus_depth = Focus / 1e3, ascan_angle = Angle,
             };
-            if (Noise) q.SnrDb = SnrDb;
+            // 绑了标定档案（声场除外：S_cal 是双程整链响应，没有单程发射谱，声场照旧按名义谱）：内核走 v4 标定模式 —— 档案的采样率、连续衰减和 η_eff
+            // （Compute 查完预设再覆盖）、档案的等效噪底直接注入一次（不按参考孔缩放）、不加楔块混响（档案没标定混响）；子线源数、P 波指向性同档案
+            CalibrationState cal = Cal != null && mode != "beam_field" ? CalibrationResolver.Resolve(this, mode) : null;
+            if (cal != null && cal.Block == null)
+            {
+                q.Cal = cal;
+                q.Job.fs = cal.Fs;
+                q.Job.has_reverb = 0;
+                q.Job.has_noise = cal.NoiseRms > 0 ? 1 : 0;
+                q.Job.noise_rms = cal.NoiseRms;
+                q.Job.probe.n_seg = Cal.NSeg;
+                q.Job.probe.miller_pursey = Cal.MillerPursey ? 1 : 0;
+            }
+            else if (Noise) q.SnrDb = SnrDb;
             return q;
         }
 
@@ -545,6 +607,7 @@ namespace UndtSim
         public UndtRequest ReferenceJob(string mode)
         {
             var s = Copy();
+            s.Unbind();   // 虚拟参考孔只属于名义模式（标定模式的 0 dB 是档案里冻结的实测参考幅值，不算它）
             s.AllModes = s.Backwall = s.Reverb = s.Noise = false;
             s.Speckle = 0;
             s.Roughness = 0;
@@ -626,6 +689,8 @@ namespace UndtSim
             try { s = UndtJson.Read<WeldSetup>(File.ReadAllText(path)); }
             catch (Exception ex) when (ex is ArgumentException || ex is InvalidOperationException || ex is FormatException || ex is OverflowException)
             { throw new InvalidDataException("不是 UNDT 工程文件：" + ex.Message); }   // 1e400 这种数解析时溢出
+            if (s != null && s.MinReader > ReaderVersion)
+                throw new InvalidDataException("这个工程要新版 UNDT Sim 才能打开（要求工程读取器 ≥ " + s.MinReader + "，本程序是 " + ReaderVersion + "）");
             if (s == null || s.Flaws == null || s.Flaws.Any(f => f == null || Array.IndexOf(WeldFlaw.Kinds, f.Type) < 0)) throw new InvalidDataException("不是 UNDT 工程文件");
             if (s.Wave != "T" && s.Wave != "L") throw new InvalidDataException("工程参数不对：Wave 要是 \"T\" 或 \"L\"");
             foreach (WeldFlaw f in s.Flaws) { f.Id = f.Id ?? ""; f.Vertices = f.Vertices ?? ""; }
@@ -633,6 +698,7 @@ namespace UndtSim
             if (bad != null) throw new InvalidDataException("工程参数不对：" + bad);
             s.Material = Math.Max(0, Math.Min(MaterialKeys.Length - 1, s.Material));
             s.Speckle = Math.Max(0, Math.Min(SpeckleKeys.Length - 1, s.Speckle));
+            s.OpenSnapshot();
             return s;
         }
     }

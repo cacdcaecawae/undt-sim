@@ -241,6 +241,7 @@ namespace UndtSim
         void ApplyViews()
         {
             SyncViewMenu();
+            if (setup.Cal != null) { RefreshMessages(); UpdateState(); }   // 单看哪个视图决定标定的「未验证」
             UndtResult r = result;
             if (r != null && r.Views != null && !stale) { result = r.Fuse(ShownViews); Redraw(); return; }
             Recompute();
@@ -281,6 +282,7 @@ namespace UndtSim
             view.ShowRay = m == 0 || m == 3;
             view.Invalidate();
             drawer.SetMode(m == 0, m != 3);
+            RefreshMessages();   // 标定的「未验证」按读法（成像模式、视图）定
         }
 
         /// <summary>小图墙开 / 关：只是截面那一格左右分栏（左小图、右大图），三维和窗口其它部分不动。关的时候「全不选」那种空融合退回原来的勾选。</summary>
@@ -358,8 +360,10 @@ namespace UndtSim
             BuildFlaws();
         }
 
+        // 0 dB：标定模式算的帧是档案里冻结的实测参考幅值（不随缺陷、孔径变；这一帧带着它）；名义模式是虚拟 Φ2 参考孔的峰值
         double Reference(UndtResult r)
         {
+            if (!double.IsNaN(r.CalRef)) return r.CalRef;
             UndtResult v;
             return r.Mode != "beam_field" && refs.TryGetValue(setup.ReferenceKey(r.Mode), out v) ? v.PeakValue : double.NaN;
         }
@@ -451,8 +455,8 @@ namespace UndtSim
             if (r.Views != null && ShownViews == 0) stateBar.SetReadout(new[] { "" }, new[] { "一个视图都没选（点小图勾选）" }, -1);
             else if (!(r.PeakValue > 0)) stateBar.SetReadout(new[] { "" }, new[] { "无回波" }, -1);   // 空白工程、视图里没有反射体：不写 −∞ dB
             else if (r.Mode == "beam_field") stateBar.SetReadout(new[] { "峰值深度", "x" }, new[] { mm(RealDepth(r.PeakZ * 1e3)) + " mm", mm(r.PeakX * 1e3) + " mm" }, 0);
-            else if (!double.IsNaN(reference) && r.Kind != "rf")
-                stateBar.SetReadout(new[] { "峰值", "x", "z" }, new[] { Theme.Num(20 * Math.Log10(r.PeakValue / reference), "+0.0;-0.0") + " dB", mm(r.PeakX * 1e3), mm(r.PeakZ * 1e3) + " mm" }, 0);
+            else if (!double.IsNaN(reference) && r.Kind != "rf")   // 标定模式写明是相对实测参考孔的 dB（名义模式的 0 dB 是虚拟 Φ2 孔）
+                stateBar.SetReadout(new[] { double.IsNaN(r.CalRef) ? "峰值" : "峰值（实测参考孔）", "x", "z" }, new[] { Theme.Num(20 * Math.Log10(r.PeakValue / reference), "+0.0;-0.0") + " dB", mm(r.PeakX * 1e3), mm(r.PeakZ * 1e3) + " mm" }, 0);
             else stateBar.SetReadout(new[] { "峰值 x", "z" }, new[] { mm(r.PeakX * 1e3), mm(r.PeakZ * 1e3) + " mm" }, -1);
             drawer.Title = r.AscanRf != null ? "A 扫 " + Theme.Num(r.Angle, "0.#") + "°" : "A 扫";
             if (double.IsNaN(view.CursorZ)) { drawer.SetReadout(null, null, -1); return; }

@@ -73,12 +73,14 @@ namespace UndtSim
         void RefreshTree()
         {
             WeldSetup s = setup;
+            CalibrationProfile cp = s.Cal;
             var rows = new List<ModelTree.Row>
             {
                 // 184 px 的树摘要只有 88 px（约 7 个字）：工件类型写两个字（「对接焊缝 · 碳钢」91 px 放不下），探头不写楔块外形（「16 阵元 · 切角 36°」被截成「切角…」，丢的正是角度；外形在属性页），
                 // 接触式写「接触」（「16 阵元 · 接触式」97 px）。shortcut: 128 阵元配两位数角（「128 阵元 · 37.5°」97 px）还会截，真要用再把阵元数挪进属性页
-                TreeRow(WeldSetup.StagePiece, -1, "工件", PieceShort(s) + " · " + WeldSetup.MaterialNames[Math.Max(0, Math.Min(3, s.Material))]),
-                TreeRow(WeldSetup.StageProbe, -1, "探头", s.Elements + " 阵元 · " + (s.HasWedge ? Theme.Num(s.WedgeAngle, "0.#") + "°" : "接触")),
+                // 绑了标定档案：工件写「实测α」（衰减用档案的）、探头写「实测谱」（系统谱是档案的整链响应）、环境写连续 η_eff（不吸附回四档）；数值和来源在属性页
+                TreeRow(WeldSetup.StagePiece, -1, "工件", PieceShort(s) + " · " + (cp != null ? "实测α" : WeldSetup.MaterialNames[Math.Max(0, Math.Min(3, s.Material))])),
+                TreeRow(WeldSetup.StageProbe, -1, "探头", (cp != null ? "实测谱" : s.Elements + " 阵元") + " · " + (s.HasWedge ? Theme.Num(s.WedgeAngle, "0.#") + "°" : "接触")),
                 TreeRow(WeldSetup.StageFlaws, -1, "缺陷 (" + s.Flaws.Count + ")", ""),
             };
             for (int k = 0; k < s.Flaws.Count; k++)
@@ -88,7 +90,7 @@ namespace UndtSim
                 r.On = f.On;
                 rows.Add(r);
             }
-            rows.Add(TreeRow(WeldSetup.StageEnv, -1, "环境", "散斑 " + WeldSetup.SpeckleNames[Math.Max(0, Math.Min(3, s.Speckle))]));
+            rows.Add(TreeRow(WeldSetup.StageEnv, -1, "环境", cp != null ? "η " + (cp.EtaUsed != null ? Theme.Num(cp.EtaUsed.Value, "0.###") + " /m" : "未辨识") : "散斑 " + WeldSetup.SpeckleNames[Math.Max(0, Math.Min(3, s.Speckle))]));
             rows.Add(TreeRow(WeldSetup.StageArea, -1, "成像范围", s.AutoGrid ? "自动" : "自定义"));   // 200 px 的树放不下步长（「自定义 0.2 mm」会被截断），步长在属性页
             tree.SetRows(rows);
         }
@@ -123,6 +125,8 @@ namespace UndtSim
             string hint = problem == null ? setup.Hint() : null;
             if (hint != null) add(MessageList.Warning, hint, WeldSetup.StageProbe, -1);
             if (mixed) add(MessageList.Warning, MixedHint, WeldSetup.StageEnv, -1);
+            CalibrationState cs = problem == null ? CalibrationResolver.Resolve(setup, ModeKey) : null;   // 标定：外推、未验证（琥珀）和说明，点一条跳到超出的那个缺陷 / 节点
+            if (cs != null) foreach (CalNote n in cs.Notes) add(n.Level, n.Text, n.Stage, n.Flaw);
             if (setup.HasWedge) add(MessageList.Info, setup.CriticalNote(), WeldSetup.StageProbe, -1);
             if (fsText != null) add(MessageList.Info, fsText, WeldSetup.StageProbe, -1);
             drawer.Messages.Set(list);

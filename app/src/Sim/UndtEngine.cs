@@ -3,6 +3,8 @@
 //   Compute：同步算一个作业（后台线程里调）。
 //   Post：交一件事给后台线程；排着没开始的旧事直接丢掉，正在算的旧帧置取消标志让内核尽快返回 CANCELLED，只算最新一帧。
 // 一个 ctx 同一时刻只能一个线程用：主场景、固定增益参考孔各一个 ctx（参考孔不冲掉主场景的缓存），都只在 Compute 的锁里调。
+// 真机标定（ABI 4 增量，v3 一字节不变）：作业带 CalibrationState 时走 undt_compute_v4 标定模式，档案的整链复谱建成内核里不可变的句柄（UndtSpectrum）复用；
+// 三个 v4 入口运行时探测（V4），dll 没有就报错不算，不退回名义高斯谱。
 // UndtJson 只剩焊缝配置文件（.utweld）在用。
 using System;
 using System.Collections.Generic;
@@ -118,12 +120,32 @@ namespace UndtSim
         public uint view_bits;            // 返回了哪些视图（view_mask 的位），view_images 按位号升序
         public IntPtr view_images;        // n_views × nz × nx
     }
+
+    // ---------------- ABI 4 增量（undt_api.h 末尾，SPEC §12）：v3 的结构体和导出一字节不变；标定入口运行时探测 ----------------
+    // 复谱描述（x64 48 字节：struct_size 0、kind 4、count 8、flags 12、f_hz 16、re 24、im 32、interp_delay_s 40；UndtTests 核对）
+    [StructLayout(LayoutKind.Sequential)]
+    struct UndtSpectrumDesc
+    {
+        public int struct_size, kind, count, flags;
+        public IntPtr f_hz, re, im;       // 调 create 时才钉住；内核返回前拷走，之后不再碰
+        public double interp_delay_s;
+    }
 #pragma warning restore 0649, 0169
+
+    /// <summary>内核里不可变的标定复谱句柄（undt_spectrum_create_v4 建、release_v4 放）。按 SafeHandle 传给 compute_v4 时封送层自动加引用计数，
+    /// 在途的那次计算返回之前不会真放（Dispose 只是记下，等计数归零）。</summary>
+    sealed class UndtSpectrum : SafeHandle
+    {
+        UndtSpectrum() : base(IntPtr.Zero, true) { }
+        public override bool IsInvalid { get { return handle == IntPtr.Zero; } }
+        protected override bool ReleaseHandle() { UndtNative.undt_spectrum_release_v4(handle); return true; }
+    }
 
     static class UndtNative
     {
         public const int AbiVersion = 3, Ok = 0, Cancelled = 1;
         public const int FlawSdh = 0, FlawPore = 1, FlawCrack = 2, FlawPolyline = 3, FlawNotch = 4, FlawFbh = 5, FlawPolygon = 7;
+        public const int AmpLegacy = 0, AmpCalibrated = 1, SpectrumFullChain = 1;   // undt_compute_v4 的 amplitude_mode；复谱 kind
         const string Dll = "undt.dll";
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern int undt_abi_version();
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern IntPtr undt_create();
@@ -132,6 +154,21 @@ namespace UndtSim
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern int undt_material_preset([MarshalAs(UnmanagedType.LPStr)] string name, out UndtMaterial m, out double typicalEta);
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern double undt_speckle_eta([MarshalAs(UnmanagedType.LPStr)] string level);
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern IntPtr undt_backend_info(IntPtr ctx);
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern int undt_spectrum_create_v4(ref UndtSpectrumDesc desc, out UndtSpectrum handle);
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern void undt_spectrum_release_v4(IntPtr handle);
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern int undt_compute_v4(IntPtr ctx, ref UndtJob job, int amplitudeMode, UndtSpectrum spectrum, out UndtResultNative res);
+        /// <summary>undt.dll 有没有 ABI 4 的三个标定入口（Marshal.Prelink 解析入口，不调）。没有就不许跑标定模式，绝不退回名义高斯谱。
+        /// 用 Prelink 不用 GetModuleHandle + GetProcAddress：DllImport 先按 exe 目录的全路径载 undt.dll，那里有一份时它和预先载进来的同名模块
+        /// （UNDT_DLL）是两个模块，按名字查到的不一定是调用真正绑上的那个（实测：查到 v4、调用时 EntryPointNotFound）。</summary>
+        public static bool HasV4()
+        {
+            try
+            {
+                foreach (string n in new[] { "undt_spectrum_create_v4", "undt_spectrum_release_v4", "undt_compute_v4" }) Marshal.Prelink(typeof(UndtNative).GetMethod(n));
+                return true;
+            }
+            catch (Exception ex) when (ex is DllNotFoundException || ex is EntryPointNotFoundException || ex is BadImageFormatException) { return false; }
+        }
 
         /// <summary>内核给的 0 结尾 UTF-8 字符串（.NET Framework 没有 PtrToStringUTF8）。</summary>
         public static string Utf8(IntPtr p)
@@ -156,6 +193,7 @@ namespace UndtSim
         public string[] Ids = new string[0];      // 缺陷名：结果里的截面内下标换回名字
         public int[] Index = new int[0];          // 缺陷在 WeldSetup.Flaws 里的下标
         public double SnrDb = double.NaN;         // 开了电子噪声：后台按参考孔的 fmc_peak 换成 noise_rms（SPEC §7）
+        public CalibrationState Cal;              // 绑了标定档案：走 undt_compute_v4 标定模式（复谱句柄、档案的衰减 / η_eff 覆盖预设）；null = 名义（v3）
     }
 
     /// <summary>一次焊缝仿真的结果：图像（nz 行 × nx 列，行优先；NaN = 没数据）、峰值、所选角度的 A 扫和它的声线深度 ↔ 时刻表。长度单位 m，时间 s。</summary>
@@ -182,6 +220,7 @@ namespace UndtSim
         public float[][] Views;            // 和 ViewIds 一一对应，每张 nz × nx（包络，z > T 为 NaN）；没要分图为 null
         public double FmcMs, TotalMs;      // 内核里算 FMC 的时间（命中缓存为 0）、内核总耗时
         public double RoundMs;             // 界面这边量的整次调用时间
+        public double CalRef = double.NaN; // 标定模式算的：0 dB = 档案里冻结的实测参考幅值（参考增益下的线性 RF 计数，不算虚拟 Φ2 孔）；名义模式 NaN
         public float[] Fmc;                // 原始 FMC（含混响、噪声）：FmcEl × FmcEl × FmcNt，(发, 收, 时刻) 行优先（同 Python simulate_fmc），第 k 点时刻 T0 + k / Fs；
         public int FmcEl, FmcNt;           //   声场模式、参考孔没有（null）。float 存：64 阵元、n_t ≈ 2000 一帧约 32 MB（估算），double 要翻倍
         static readonly string[] Kinds = { "envelope", "rf", "field_cw", "field_rf" };
@@ -335,6 +374,37 @@ namespace UndtSim
             catch (Exception ex) when (ex is DllNotFoundException || ex is EntryPointNotFoundException || ex is BadImageFormatException) { return Missing; }
         }
 
+        static int v4 = -1;                // −1 还没查
+        /// <summary>undt.dll 有 ABI 4 的标定入口（查一次）。Check() 不看它：名义模式照样能用旧 dll。</summary>
+        public static bool V4 { get { if (v4 < 0) v4 = UndtNative.HasV4() ? 1 : 0; return v4 == 1; } }
+        public const string NoV4 = "undt.dll 没有标定入口（ABI 4）：标定模式不能算（不会退回名义高斯谱）";
+
+        UndtSpectrum spectrum;             // 当前档案的复谱句柄：档案不变就一直复用（连续重算、GPU 都用这一个），换档案才重建；只在 io 锁里碰
+        CalibrationProfile spectrumOf;
+
+        UndtSpectrum Spectrum(CalibrationProfile p)
+        {
+            if (spectrum != null && spectrumOf == p) return spectrum;
+            if (spectrum != null) spectrum.Dispose();
+            spectrum = null;
+            spectrumOf = null;
+            GCHandle f = GCHandle.Alloc(p.F, GCHandleType.Pinned), re = GCHandle.Alloc(p.Re, GCHandleType.Pinned), im = GCHandle.Alloc(p.Im, GCHandleType.Pinned);
+            try
+            {
+                var d = new UndtSpectrumDesc
+                {
+                    struct_size = Marshal.SizeOf(typeof(UndtSpectrumDesc)), kind = UndtNative.SpectrumFullChain, count = p.F.Length,
+                    f_hz = f.AddrOfPinnedObject(), re = re.AddrOfPinnedObject(), im = im.AddrOfPinnedObject(), interp_delay_s = p.Delay,
+                };
+                UndtSpectrum h;
+                if (UndtNative.undt_spectrum_create_v4(ref d, out h) != UndtNative.Ok || h.IsInvalid) { h.Dispose(); return null; }
+                spectrum = h;
+                spectrumOf = p;
+                return h;
+            }
+            finally { f.Free(); re.Free(); im.Free(); }
+        }
+
         /// <summary>只用 CPU：进程环境变量 UNDT_BACKEND = cpu（顶栏菜单选的，或启动前外面设的；内核同样不分大小写比）。</summary>
         public static bool CpuOnly { get { return string.Equals(Environment.GetEnvironmentVariable("UNDT_BACKEND"), "cpu", StringComparison.OrdinalIgnoreCase); } }
 
@@ -386,6 +456,20 @@ namespace UndtSim
                     if (UndtNative.undt_material_preset(q.Wedge, out job.wedge, out eta) != 0) return UndtResult.Fail("仿真内核没有这种楔块材料：" + q.Wedge);
                     job.speckle_eta = UndtNative.undt_speckle_eta(q.Speckle);
                     if (job.speckle_eta < 0) return UndtResult.Fail("仿真内核没有这个散斑档位：" + q.Speckle);
+                    CalibrationState cal = q.Cal;
+                    UndtSpectrum spec = null;
+                    if (cal != null)
+                    {
+                        // 标定模式：衰减（主波型的 f_ref、n，另一波型已折到同一 f_ref）、连续 η_eff 用档案的；声速、密度仍是材料预设。缺 v4 入口就不算，不退回高斯谱
+                        if (!V4) return UndtResult.Fail(NoV4);
+                        if (!double.IsNaN(cal.AttL)) job.part.att_l = cal.AttL;
+                        if (!double.IsNaN(cal.AttT)) job.part.att_t = cal.AttT;   // 档案缺这一波型（publish 对固体总写两个，不会发生）：留预设值
+                        job.part.f_ref = cal.FRef;
+                        job.part.att_n = cal.AttN;
+                        job.speckle_eta = cal.Eta;
+                        spec = Spectrum(cal.Profile);
+                        if (spec == null) return UndtResult.Fail("内核拒收了档案的整链复谱（undt_spectrum_create_v4：频点要有限、≥ 0、严格递增，至少 2 个）");
+                    }
                     var flaws = (UndtFlaw[])q.Flaws.Clone();
                     for (int i = 0; i < flaws.Length; i++)
                     {
@@ -401,9 +485,11 @@ namespace UndtSim
                     job.flaws = flaws.Length > 0 ? fh.AddrOfPinnedObject() : IntPtr.Zero;
                     job.cancel = cancel;
                     UndtResultNative o;
-                    int rc = UndtNative.undt_compute(reference ? refCtx : ctx, ref job, out o);
+                    IntPtr c0 = reference ? refCtx : ctx;
+                    int rc = spec != null ? UndtNative.undt_compute_v4(c0, ref job, UndtNative.AmpCalibrated, spec, out o) : UndtNative.undt_compute(c0, ref job, out o);
                     if (!reference) Backend = UndtNative.Utf8(UndtNative.undt_backend_info(ctx));
                     UndtResult r = UndtResult.From(rc, ref o, q, !reference);
+                    if (spec != null) r.CalRef = cal.Profile.Amplitude;
                     r.RoundMs = sw.Elapsed.TotalMilliseconds;
                     if (r.Ok) Computed++;
                     return r;
@@ -465,6 +551,8 @@ namespace UndtSim
                 if (ctx != IntPtr.Zero) UndtNative.undt_destroy(ctx);
                 if (refCtx != IntPtr.Zero) UndtNative.undt_destroy(refCtx);
                 ctx = refCtx = IntPtr.Zero;
+                if (spectrum != null) spectrum.Dispose();
+                spectrum = null;
                 Marshal.FreeHGlobal(cancel);
                 cancel = IntPtr.Zero;
             }
