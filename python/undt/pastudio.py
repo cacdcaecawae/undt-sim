@@ -7,6 +7,7 @@
 发射维度：CTFM 第 a 次发射从 tx_first + a·step 号阵元起、连发 tx_count 个；单阵元全矩阵要求 tx_count = 1、step = 1。
 起始阵元 e0 > 0（发射次数少于接收道）时只留接收道 e0 … e0 + 发射次数 − 1，矩阵是方的、收发同一组阵元（互易），meta["elements"] 记下这一段。
 单帧文件不记硬件增益：gain_db 由调用方给，存进 meta["gain_db"]（expcal 按它把各次采集换到同一参考增益）。
+  python -m undt.pastudio to-npy 文件… -o 目录 [--name 前缀]：转成 TpacGrab 的单帧 .npy + .txt（桌面端向导不解析 .mat，见 to_npy）。
 shortcut: 不读 .tpacrec 录播（文件头里有 GainAnalog + GainDigital）；要读时按 newsw Recording.cs 的 v2 头加一个 _read_rec。
 """
 import os
@@ -22,7 +23,8 @@ _BITS = {"Bits8": 8, "Bits12": 12, "Bits16": 16}
 
 
 def load_pastudio(path, gain_db=None):
-    """PaStudio 导出的一帧 FMC → FMCData (N_tx, N_rx, n_t)，采样为浮点 ADC 计数（有符号）。
+    """PaStudio 导出的一帧 FMC → FMCData (N_tx, N_rx, n_t)，采样是原始有符号 ADC 计数：int16 原样不转浮点（.npy / .bin 是只读内存映射，
+    用到才读盘；64 阵元 × 4095 点一帧 int16 33 MB、float64 134 MB），算的时候逐帧 np.asarray(rf, float)。
 
     .mat 带 sim_params 时同时给出 probe（WedgeArray，bw 是名义值 0.6：PaStudio 不存带宽，用 calibrate_system_spectrum 标定）、
     wedge（流体近似）、part（衰减为 0，待标定）和 meta["T"]（板厚）；.npy/.bin 的 .txt 头不全（没有阵元高度、密度），
@@ -52,9 +54,9 @@ def load_pastudio(path, gain_db=None):
     # 同 PwFrame.FullScale：mini / max 的 FMC 数据是 14 位，头里却报 16 位
     if info.get("hardware") in ("OEMPAmini", "OEMPAmax") and bits > 14:
         bits = 14
-    rf = raw.astype(float)
+    rf = raw
     if raw.dtype == np.uint16:
-        rf -= 2.0 ** (bits - 1)
+        rf = raw.astype(np.int32) - 2 ** (bits - 1)
         warns.append("uint16 数据已按位数居中；PaStudio 的 uint16 帧是检波数据，若不是偏移二进制射频，结果没有意义")
     elif raw.dtype != np.int16:
         raise ValueError(f"{name}：采样类型 {raw.dtype}，PaStudio 只存 int16 / uint16")
@@ -84,9 +86,9 @@ def load_pastudio(path, gain_db=None):
     fs_ = 2.0 ** (bits - 1)
     meta = dict(gain_db=None if gain_db is None else float(gain_db), source=name, scan_kind=kind,
                 hardware=info.get("hardware"), bit_size=bit_size, bits=bits, signed=raw.dtype == np.int16,
-                full_scale=fs_, saturated_fraction=float(np.mean(np.abs(rf) >= 0.98 * fs_)),
-                elements=(e0, e0 + n_shot), T=info.get("T"), seq=info.get("seq"), header=info.get("header", {}),
-                warnings=warns)
+                full_scale=fs_, saturated_fraction=float(np.mean((rf >= 0.98 * fs_) | (rf <= -0.98 * fs_))),   # 不用 abs：int16 的 −32768 会溢出
+                elements=(e0, e0 + n_shot), T=info.get("T"), seq=info.get("seq"), simulated=info.get("simulated"),
+                ctfm_with_wedge=(ctfm or {}).get("with_wedge"), header=info.get("header", {}), warnings=warns)
     return FMCData(rf, info["fs"], info["t0"], probe, wedge, part, meta)
 
 
@@ -113,7 +115,7 @@ def _read_mat(path):
         raise ValueError(f"{os.path.basename(path)}：sim.dt = {sim['dt']} 与 fs = {fs} 不一致")
     info = dict(fs=fs, t0=float(sim.get("t0", 0.0)), is_fmc=bool(v.get("is_fmc", 1)), bit_size=v.get("bit_size", "Bits16"),
                 hardware=v.get("hardware", "OEMPAmini"), bytes=v.get("bytes_per_sample", 2), scan_kind=v.get("scan_kind"),
-                seq=v.get("seq"), pwi="pwi" in sp, ctfm=sp.get("ctfm"),
+                seq=v.get("seq"), pwi="pwi" in sp, ctfm=sp.get("ctfm"), simulated=sp.get("simulated"),
                 header={k: _num(x) for k, x in v.items() if not k.startswith("__") and k != "sim_params"})
     if sp.get("probe"):
         p, w, m = sp["probe"], sp.get("wedge", {}), sp.get("metal", {})
@@ -124,7 +126,8 @@ def _read_mat(path):
     return raw.transpose(1, 2, 0), info
 
 
-def _read_raw(path, ext):
+def _txt_header(path):
+    """数据文件旁边同名 .txt 的 key=value（原样字符串）。"""
     hdr = os.path.splitext(path)[0] + ".txt"
     if not os.path.exists(hdr):
         raise ValueError(f"{os.path.basename(path)} 旁边没有同名 .txt 文本头")
@@ -135,11 +138,17 @@ def _read_raw(path, ext):
             if line and not line.startswith("#") and "=" in line:
                 k, x = line.split("=", 1)
                 h[k.strip()] = x.strip()
+    return h
+
+
+def _read_raw(path, ext):
+    hdr = os.path.splitext(path)[0] + ".txt"
+    h = _txt_header(path)
     shape = (int(h["rx"]), int(h["angles"]), int(h["samples"]))
     dtype = {"int16": "<i2", "uint16": "<u2"}.get(h.get("dtype"))
     if dtype is None:
         raise ValueError(f"{os.path.basename(hdr)}：dtype = {h.get('dtype')}，只认 int16 / uint16")
-    raw = np.load(path) if ext == ".npy" else np.fromfile(path, dtype)
+    raw = np.load(path, mmap_mode="r") if ext == ".npy" else np.memmap(path, dtype, mode="r")
     if ext == ".bin":
         if raw.size != np.prod(shape):
             raise ValueError(f"{os.path.basename(path)}：{raw.size} 个采样，和头里的 {shape} 对不上")
@@ -151,7 +160,8 @@ def _read_raw(path, ext):
             if mode.startswith("ctfm") else None)
     info = dict(fs=float(h["fs_hz"]), t0=float(h["t0_s"]) + float(h.get("time_zero_s", 0.0)), is_fmc=h.get("fmc", "1") == "1",
                 bit_size=h.get("bit_size", "Bits16"), hardware=h.get("hardware"), scan_kind=h.get("scan_kind"),
-                seq=_num(h.get("seq")), pwi="alpha_wedge_deg" in h, ctfm=ctfm, header={k: _num(x) for k, x in h.items()},
+                seq=_num(h.get("seq")), pwi="alpha_wedge_deg" in h, ctfm=ctfm, simulated=_num(h.get("simulated")),
+                header={k: _num(x) for k, x in h.items()},
                 tx_offset=[float(x) for x in h["tx_offset_s"].split(",")] if "tx_offset_s" in h else None)
     return raw.transpose(1, 0, 2), info
 
@@ -172,3 +182,73 @@ def _objects(info, e0, n, warns):
     m = info["metal"]
     part = Material("metal", float(m["density"]), float(m["c_L"]), float(m["c_T"]), f_ref=info["f0"]) if m else None
     return probe, wedge, part
+
+
+# ---------------------------------------------------------------- 转成 TpacGrab 单帧格式（桌面端向导不解析 .mat，调这个）
+
+def _fmt(v):
+    if isinstance(v, (float, np.floating)):
+        return str(int(v)) if float(v).is_integer() else repr(float(v))
+    return "" if v is None else str(v)
+
+
+def to_npy(files, out_dir, name=None):
+    """PaStudio .mat / .npy / .bin 单帧 FMC → TpacGrab 的单帧格式，返回各 .npy 的绝对路径：<out_dir>/<name>_NNN.npy（int16 '<i2'、
+    C 序 (接收, 发射, 采样)、NumPy 1.0 头）+ 同名 .txt，键同 grab/src/Core.cs 的 GrabFile.Save（另加 effective_bits、source_file、source_sha256）。
+    读法同 load_pastudio：子孔径裁成方阵，文件里阵元从 0 编号（tx_first = 0），探头上的起始阵元记在 element_offset。
+    规矩：mode 不改写（.txt 里的原样；.mat 没有 mode，按 scan_kind / ctfm.with_wedge 定 ctfm_wedge / ctfm）；模拟、数字增益只在源文件
+    两项都记了时才写——不写，TpacGrab 导入就要操作员给，不默认 0 dB；uint16（PaStudio 当检波数据存，偏移没核实）不转。"""
+    import hashlib
+    from pathlib import Path
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    name = name or Path(files[0]).stem
+    paths = []
+    for i, src in enumerate(files):
+        src = Path(src)
+        d = load_pastudio(str(src))
+        if not d.meta["signed"]:
+            raise ValueError(f"{src.name}：uint16（PaStudio 当检波数据存，偏移二进制没核实），不转成射频")
+        mat = src.suffix.lower() == ".mat"
+        h = {k: _fmt(v) for k, v in d.meta["header"].items()} if mat else _txt_header(str(src))
+        kind = d.meta["scan_kind"]
+        mode = h.get("mode") or ("ctfm_wedge" if kind == "wedge_ctfm" or (kind != "contact_ctfm" and d.meta["ctfm_with_wedge"])
+                                 else "ctfm")
+        n_tx, n_rx, ns = d.rf.shape
+        npy = out / f"{name}_{i:03d}.npy"
+        if npy.resolve() == src.resolve():
+            raise ValueError(f"{npy} 就是源文件：换个输出目录或 --name")
+        with open(npy, "wb") as f:
+            np.lib.format.write_array(f, np.ascontiguousarray(np.transpose(d.rf, (1, 0, 2)), "<i2"), version=(1, 0))
+        pitch = h.get("pitch_m") or (repr(d.probe.pitch) if d.probe is not None else "0")
+        kv = [("data", npy.name), ("dtype", "int16"), ("rx", n_rx), ("angles", n_tx), ("samples", ns), ("fs_hz", repr(float(d.fs))),
+              ("t0_s", repr(float(d.t0))), ("dt_s", repr(1 / float(d.fs))), ("bit_size", d.meta["bit_size"]), ("fmc", 1),
+              ("seq", h.get("seq") or "0"), ("hardware", d.meta["hardware"] or ""), ("serial", h.get("serial", "")),
+              ("simulated", _fmt(d.meta["simulated"]) or "0"), ("pitch_m", pitch), ("tx_first", 0), ("tx_count", 1), ("time_zero_s", 0),
+              ("mode", mode), ("tfm_step", 1)]
+        if all(k in h for k in ("gain_analog_db", "gain_digital_db")):
+            kv += [(k, h[k]) for k in ("gain_analog_db", "gain_digital_db")]
+        kv += [("element_offset", int(float(h.get("element_offset", 0))) + d.meta["elements"][0]), ("effective_bits", d.meta["bits"]),
+               ("source_file", src.name), ("source_sha256", hashlib.sha256(src.read_bytes()).hexdigest())]
+        lines = [f"# FMC 数据，undt.pastudio to-npy 从 {src.name} 转（格式同 TpacGrab / PaStudio PwFile）。数组按 C 顺序 [接收阵元][发射][采样]，小端"]
+        npy.with_suffix(".txt").write_bytes(("\r\n".join(lines + [f"{k}={v}" for k, v in kv]) + "\r\n").encode("utf-8"))
+        paths.append(str(npy.resolve()))
+    return paths
+
+
+def main(argv=None):
+    import argparse
+    import json
+    ap = argparse.ArgumentParser(prog="python -m undt.pastudio", description="PaStudio 单帧 FMC 文件工具")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("to-npy", help="PaStudio .mat / .npy / .bin → TpacGrab 单帧 .npy + .txt；输出一行 JSON {\"files\": [...]}")
+    p.add_argument("files", nargs="+")
+    p.add_argument("-o", "--out", required=True)
+    p.add_argument("--name", help="输出文件名前缀（默认第一个源文件的文件名）")
+    a = ap.parse_args(argv)
+    print(json.dumps(dict(files=to_npy(a.files, a.out, a.name)), ensure_ascii=True))   # 中文路径转义成 \uXXXX：不管控制台编码，调用方都解得对
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,8 +1,9 @@
 """契约 v2 的通用标定机制自检：合成的平底孔块组（examples/make_golden_calibration.py：参考块材料 A、目标件另一批材料 B）走
 fit → validate → publish，核对三维圆盘平底孔、时间门与门内削波、声速 / 零点标定、system / material 解耦与复用、跨增益线性与延迟窗对时、
 重耦合门限与先验 n。数据和拟合同一个正演模型：验证的是推导和代码通路，不说明模型与真机相符。"""
+import copy
 import json
-from dataclasses import replace
+from dataclasses import asdict, replace
 
 import numpy as np
 import pytest
@@ -14,6 +15,7 @@ from undt.data import FMCData
 from undt.expcal import (_attenuated, _flaw_paths, _with_att, check_gain_linearity, check_window_timing, estimate_rf_noise,
                          fit_velocity, noise_at)
 from undt.forward import simulate_fmc
+from undt.materials import REXOLITE
 from undt.scatter import FBH, DiscFBH
 
 
@@ -57,9 +59,18 @@ def test_two_material_calibration_closes_the_loop(blocks):
     assert (acc["fit_tolerance_db"], acc["hole_amplitude_db"], hold["tolerance_db"]) == (2.0, 3.0, 3.0)
     se = doc["scope_evidence"]
     assert se["flaw_size_m"] == [2e-3, 3e-3] and se["flaw_types"] == ["backwall", "fbh"] and se["path_m"][0] == pytest.approx(0.04)
+    # 验证域：fit 只看训练集（Φ3 孔），通过的 Φ2 盲孔由 validate 报、publish 并进去；不给盲测报告就不扩
+    assert snap["scope"]["flaw_size_m"] == [3e-3, 3e-3] and v["scope"]["flaw_size_m"] == [2e-3, 2e-3]
+    assert undtcal.publish(snap)["scope_evidence"]["flaw_size_m"] == [3e-3, 3e-3]
+    # S_cal 用的参考材料衰减有独立观测（三个深度的平底孔谱比法），B 的单次底波绝对法照样 identified
+    ra = doc["system"]["amplitude_reference"]["attenuation"]
+    assert (ra["method"], ra["status"], ra["independent"]) == ("spectral_ratio", "identified", True) and ra["path_m"] == pytest.approx(0.04, rel=0.01)
     # ⑤ 各增益档噪底、增益线性、延迟窗对时
+    # 噪底只用 gate_s 里的样点：−6 dB 档输入端噪声 0.075 LSB，门里（静区）的帧间差分全是 0，量化分辨不了，这档不进表、消息写原因
+    # （以前整条记录都算，回波处的量化抖动被当成了随机噪声）
     nz = doc["system"]["noise"]["by_gain"]
-    assert [r["gain_db"] for r in nz] == [-6.0, G_HI] and abs(nz[1]["rms"] / (SIGMA_IN * 10 ** (G_HI / 20)) - 1) < 0.05
+    assert [r["gain_db"] for r in nz] == [G_HI] and abs(nz[0]["rms"] / (SIGMA_IN * 10 ** (G_HI / 20)) - 1) < 0.05
+    assert any("o-noise-lo" in w and "不到 1 LSB" in w for w in snap["warnings"])
     lin, tim = doc["system"]["checks"]["gain_linearity"], doc["system"]["checks"]["window_timing"]
     assert lin["passed"] and all(abs(s["error_db"]) < 0.1 and abs(s["lag_samples"]) < 0.1 for s in lin["steps"])
     assert tim["passed"] and abs(tim["lag_samples"]) < 0.2 and tim["t_first_sample_s"][1] - tim["t_first_sample_s"][0] == pytest.approx(1e-6)
@@ -97,12 +108,80 @@ def test_frozen_system_is_reused_verbatim_for_another_material_and_other_n_prior
     bad.write_text(json.dumps(m, ensure_ascii=False), encoding="utf-8")
     with pytest.raises(ValueError, match="另一套系统"):
         undtcal.fit(bad, system=cal)
+    # 换仪器、换激励、换探头上的另一段阵元、换楔块材料，都是另一套系统
+    st = json.loads(only.read_text(encoding="utf-8"))["setup"]
+    for k, x in (("instrument", "box-2"), ("excitation", "pulser-2"), ("first_element", 16)):
+        with pytest.raises(ValueError, match="另一套系统"):
+            undtcal._import_system(doc, dict(st, **{k: x}), PROBE)
+    wd = copy.deepcopy(doc)                                     # 楔块式的同一套 system：楔块材料也要一样（名字不算）
+    wd["system"]["acquisition"]["wedge"] = asdict(REXOLITE)
+    wd["system"] = undtcal._seal(wd["system"])
+    assert undtcal._import_system(wd, dict(st, wedge=asdict(replace(REXOLITE, name="另一个名字"))), PROBE)["source"] == "imported"
+    with pytest.raises(ValueError, match="楔块材料"):
+        undtcal._import_system(wd, dict(st, wedge=asdict(replace(REXOLITE, cl=2400.0))), PROBE)
     # 先验 n 不写死 2：n = 1 / 4 各拟合一遍，档案照样合契约（value_used 是先验值）；f_ref 处的 α0 随 n 变（频带重心不在 f_ref 上），对照表把它摆出来
     t = undtcal.sensitivity(only, (1.0, 4.0), system=cal)
     a1, a4 = (r["attenuation"][0]["alpha_db_per_mm"] for r in t["rows"])
     assert [r["fix_n"] for r in t["rows"]] == [1.0, 4.0] and all(r["passed"] for r in t["rows"]) and a1 != a4 and 0.3 < a1 / a4 < 3
     n4 = undtcal.publish(undtcal.fit(only, system=cal, fix_n=4.0)[0])["material"]["modes"]["L"]["n"]
     assert n4 == dict(estimate=None, value_used=4.0, source="fixed_prior", status="fixed_prior", sigma=None)
+
+
+def test_absolute_backwall_of_another_batch_is_apparent_only_without_independent_reference_attenuation(blocks):
+    # 反例：两种材料、只有一块参考块（A0），参考材料上没有 ≥ 3 个深度的孔谱比、也没有阶梯底波。S_cal 按手册衰减标出来，
+    # 手册值的误差被它吃进去；换批次 B 的单次底波绝对法就只是表观值，不能 identified、不能入材料库
+    m = json.loads(blocks["man"].read_text(encoding="utf-8"))
+    keep = lambda x: not x["group_id"].startswith(("A1", "A2"))                    # noqa: E731
+    for k in ("acquisition_groups", "records"):
+        m[k] = [x for x in m[k] if keep(x)]
+    m["observations"] = [o for o in m["observations"] if keep(o) and not (o["role"] == "attenuation" and o["group_id"].startswith("A"))]
+    man = blocks["dir"] / "one-ref-block.undtset.json"
+    man.write_text(json.dumps(m, ensure_ascii=False), encoding="utf-8")
+    snap, _ = undtcal.fit(man)
+    ra, b = snap["system"]["reference"]["attenuation"], snap["materials"]["B"]["attenuation"][0]
+    assert (ra["method"], ra["status"], ra["independent"]) == ("handbook", "fixed_prior", False)
+    assert (b["method"], b["status"]) == ("calibrated_single_echo", "apparent_only") and any("没有独立观测" in w for w in snap["warnings"])
+    doc = undtcal.publish(snap)
+    L = doc["material"]["modes"]["L"]
+    assert L["alpha_ref_np_per_m"]["status"] == "apparent_only" and not L["reusable"] and doc["material"]["status"] == "apparent_only"
+    assert doc["system"]["amplitude_reference"]["attenuation"]["independent"] is False
+
+
+def test_holdout_isolation_catches_relabeled_copied_and_reacquired_features():
+    g = json.loads((undtcal.CONTRACTS / "golden" / "minimal.undtset.json").read_text(encoding="utf-8"))
+    assert not undtcal.check_undtset(g)
+
+    def errs(*obs, records=(), groups=()):
+        d = copy.deepcopy(g)
+        d["observations"] += list(obs)
+        d["records"] += list(records)
+        d["acquisition_groups"] += list(groups)
+        return undtcal.check_undtset(d)
+
+    # 同一帧、同一个门，换个 feature_id 冒充盲孔
+    ref = next(o for o in g["observations"] if o["observation_id"] == "o-ref")
+    assert any("o-fake" in e and "o-ref" in e for e in errs(dict(ref, observation_id="o-fake", feature_id="blind", role="hole", split="holdout")))
+    # 同一帧里互不重叠的独立背景框：一个拟合、一个留出照样可以；框一相交就不行
+    bg = dict(observation_id="o-bg", feature_id="bg-a", role="background", split="fit", group_id="A1-fbh",
+              feature=dict(kind="roi", rois_m=[[-5e-3, 5e-3, 5e-3, 15e-3]]))
+    blind_bg = dict(bg, observation_id="o-bg-hold", feature_id="bg-b", split="holdout", feature=dict(kind="roi", rois_m=[[-5e-3, 5e-3, 20e-3, 28e-3]]))
+    assert not errs(bg, blind_bg)
+    assert any("o-bg-hold" in e for e in errs(bg, dict(blind_bg, feature=dict(kind="roi", rois_m=[[-5e-3, 5e-3, 12e-3, 18e-3]]))))
+    # 同样内容的文件换个记录号、另起一组（内容哈希认得出），重新采的同一个孔（同一试块同一位置）
+    rec = next(r for r in g["records"] if r["group_id"] == "A1-fbh")
+    grp = dict(group_id="copy", specimen_id="X", material_id="A", mount_id="mx", position_id="px")
+    blind = dict(observation_id="o-blind", feature_id="blind-x", role="hole", split="holdout", group_id="copy",
+                 feature=dict(kind="fbh", center_m=[0.0, 35e-3], diameter_m=2e-3))
+    assert any("同一份数据" in e for e in errs(blind, records=[dict(rec, record_id="copy_0", group_id="copy")], groups=[grp]))
+    again = dict(grp, group_id="again", specimen_id="A1", position_id="center")
+    assert any("同一试块同一位置" in e for e in errs(dict(blind, group_id="again"), groups=[again],
+                                                       records=[dict(rec, record_id="again_0", group_id="again", sha256="0" * 64)]))
+    assert not errs(dict(blind, group_id="again", feature=dict(blind["feature"], center_m=[0.0, 25e-3])), groups=[again],
+                    records=[dict(rec, record_id="again_0", group_id="again", sha256="0" * 64)])     # 同一位置的另一个孔：可以
+    # 采集配置里的起始阵元要和 setup.first_element 一致
+    d = copy.deepcopy(g)
+    d["records"][0]["config"] = dict(element_offset=16)
+    assert any("element_offset" in e for e in undtcal.check_undtset(d))
 
 
 def test_gate_is_applied_to_both_sides_and_in_gate_clipping_is_rejected(blocks):

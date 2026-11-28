@@ -49,6 +49,7 @@
           }
         },
         "wedge": {"type": ["object", "null"], "description": "楔块 undt.materials.Material（流体近似）；接触式为 null。"},
+        "first_element": {"type": "integer", "minimum": 0, "description": "探头上起始阵元号（子孔径 = 阵元 first_element … first_element + probe.n_el − 1，缺省 0）：probe 的几何是这一段的。文件头的 element_offset（+ PaStudio CTFM 的 tx_first）、records[].config.element_offset 必须与它相同；沿用已发布 system 时也要相同。"},
         "mode": {"enum": ["L", "T"]},
         "ref_gain_db": {"type": "number"},
         "reference_material_id": {"type": "string", "minLength": 1},

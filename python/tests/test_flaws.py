@@ -1,5 +1,7 @@
 """弹性 Kirchhoff、PTD 尖端衍射与缺陷几何库的自检：与 SDH 精确解互锁、与条带矩量法对比、全角度无奇异、FMC 互易；
 点状缺陷（气孔、平底孔圆盘）的 3D 出平面因子、长裂纹自动分块。"""
+import functools
+
 import numpy as np
 import pytest
 from scipy.special import hankel1
@@ -70,14 +72,21 @@ def test_unsymmetrized_kirchhoff_is_nearly_reciprocal():
         assert abs(fwd - (STEEL.c(mi) / STEEL.c(mo)) ** 1.5 * rev) < 0.05 * abs(fwd)
 
 
-def _mom_soft_strip(L, k, e_i, e_s, N=250):  # N=250 与 N=1200 差 3e-4（相对最大值）
-    """软（Dirichlet）条带 [−L/2, L/2]×{0} 的远场：单层位势 G=(i/4)H0，分片常数 + 中点配点，余弦加密边缘。独立参考解。"""
+@functools.lru_cache(maxsize=None)
+def _mom_matrix(L, k, N):
+    # 阻抗矩阵只跟条带和频率有关、与入射方向无关：各入射角共用一份（50 万次 Hankel，每份约 0.27 s），结果逐位不变
     xe = -L / 2 * np.cos(np.pi * np.arange(N + 1) / N)
     m, h = (xe[1:] + xe[:-1]) / 2, np.diff(xe)
     g, gw = np.polynomial.legendre.leggauss(8)
     xq = m[None, :, None] + 0.5 * h[None, :, None] * g
     Z = (0.25j * hankel1(0, k * np.abs(m[:, None, None] - xq)) * gw * 0.5 * h[None, :, None]).sum(-1)
     Z[np.arange(N), np.arange(N)] = 0.25j * h * (1 + 2j / np.pi * (np.log(k * h / 4) + np.euler_gamma - 1))
+    return m, h, Z
+
+
+def _mom_soft_strip(L, k, e_i, e_s, N=250):  # N=250 与 N=1200 差 3e-4（相对最大值）
+    """软（Dirichlet）条带 [−L/2, L/2]×{0} 的远场：单层位势 G=(i/4)H0，分片常数 + 中点配点，余弦加密边缘。独立参考解。"""
+    m, h, Z = _mom_matrix(L, k, N)
     sig = np.linalg.solve(Z, -np.exp(1j * k * e_i[0] * m))
     return 0.25j * np.sqrt(2 / (np.pi * k)) * np.exp(-1j * np.pi / 4) * (np.exp(-1j * k * np.outer(e_s[:, 0], m)) @ (sig * h))
 

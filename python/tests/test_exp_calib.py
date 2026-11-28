@@ -8,17 +8,20 @@ fit（冻结快照）→ validate（留出盲测）→ publish（.undtcal.json�
 import hashlib
 import json
 import struct
+import tracemalloc
 from dataclasses import asdict, fields, replace
+from pathlib import Path
 
 import numpy as np
 import pytest
 
-from undt import undtcal
+from undt import pastudio, undtcal
 from undt.calib import (FlawShot, calibrate_system_spectrum, fit_attenuation_backwall, fit_attenuation_flaws,
                         fit_electronic_noise, fit_grain_noise, r_loaded, sscan_noise_power, tfm_noise_power)
 from undt.data import FMCData, load_pastudio
-from undt.expcal import (_attenuated, _complex_tfm, _flaw_paths, _grid, _span, background_status, backwall_fmc,
-                         estimate_random_noise, fit_attenuation_joint, spectrum_diagnostics)
+from undt.expcal import (_attenuated, _clipped, _complex_tfm, _flaw_paths, _gate_slice, _gated, _grid, _mean_frame, _rf, _span,
+                         background_status, backwall_fmc, estimate_random_noise, estimate_rf_noise, fit_attenuation_joint,
+                         spectrum_diagnostics)
 from undt.forward import simulate_fmc
 from undt.imaging import _fc, _hilbert_spec, analytic, exit_point, sscan, sscan_geometry, tfm, tof
 from undt.materials import REXOLITE, Material, speckle_grains
@@ -143,6 +146,109 @@ def test_pastudio_mat_npy_bin_roundtrip_and_rejects_non_fmc(tmp_path):
             load_pastudio(str(tmp_path / "x.mat"))
 
 
+GRAB_KEYS = {"data", "dtype", "rx", "angles", "samples", "fs_hz", "t0_s", "dt_s", "bit_size", "fmc", "seq", "hardware", "serial",
+             "simulated", "pitch_m", "tx_first", "tx_count", "time_zero_s", "mode", "tfm_step", "element_offset"}   # GrabFile.Save
+
+
+def test_pastudio_to_npy_writes_the_tpacgrab_frame_and_keeps_mode_gain_and_element_segment(tmp_path, capsys):
+    probe = WedgeArray(n_el=8, pitch=0.6e-3, width=0.5e-3, f0=5e6, wedge_deg=36.0, height=12e-3, x_center=-20e-3)
+    sig = np.random.default_rng(2).integers(-8000, 8000, (8, 8, 64)).astype(np.int16)
+    a, b, out = tmp_path / "a.mat", tmp_path / "b.npy", tmp_path / "out"
+    write_pastudio_mat(a, sig[:6], FS, 4.2e-6, probe, REXOLITE, Material("m", 7800.0, 5900.0, 3230.0), 0.04, tx_first=2)  # 阵元 2–7
+    write_pastudio_npy(b, sig, FS, 3e-6, -0.5e-6, probe, "ctfm_wedge")
+    with open(b.with_suffix(".txt"), "a", encoding="utf-8") as f:                 # TpacGrab 写的头：带增益和探头上的起始阵元
+        f.write("gain_analog_db=12.5\r\ngain_digital_db=3\r\nelement_offset=16\r\n")
+    assert pastudio.main(["to-npy", str(a), str(b), "-o", str(out), "--name", "frame"]) == 0
+    files = json.loads(capsys.readouterr().out)["files"]
+    assert [Path(f).name for f in files] == ["frame_000.npy", "frame_001.npy"] and all(Path(f).is_absolute() for f in files)
+    for f, src in zip(files, (a, b)):
+        x, y = load_pastudio(f), load_pastudio(str(src))
+        assert x.rf.dtype == np.int16 and np.array_equal(x.rf, y.rf) and (x.fs, x.t0) == (y.fs, y.t0)
+        raw = Path(f).read_bytes()
+        assert raw[6:8] == b"\x01\x00" and (10 + struct.unpack("<H", raw[8:10])[0]) % 64 == 0 and b"'<i2'" in raw[:64]
+    hdr = [dict(ln.split("=", 1) for ln in Path(f).with_suffix(".txt").read_bytes().decode("utf-8").split("\r\n")    # CRLF，同 GrabFile
+                if "=" in ln and not ln.startswith("#")) for f in files]
+    for h in hdr:      # TpacGrab import 的要求：int16 方阵、mode = ctfm*、单阵元发射
+        assert GRAB_KEYS <= set(h) and (h["dtype"], h["rx"], h["tx_first"], h["tx_count"], h["tfm_step"], h["fmc"]) == ("int16", h["angles"], "0", "1", "1", "1")
+    # .mat：不记增益就不写（导入时要操作员给），子孔径从 2 号阵元起、裁成 6 × 6；mini / max 的 FMC 有效位 14
+    assert "gain_analog_db" not in hdr[0] and (hdr[0]["mode"], hdr[0]["element_offset"], hdr[0]["rx"], hdr[0]["effective_bits"]) == ("ctfm_wedge", "2", "6", "14")
+    assert (hdr[1]["mode"], hdr[1]["gain_analog_db"], hdr[1]["gain_digital_db"], hdr[1]["element_offset"]) == ("ctfm_wedge", "12.5", "3", "16")
+    assert hdr[0]["source_file"] == "a.mat" and hdr[0]["source_sha256"] == hashlib.sha256(a.read_bytes()).hexdigest()
+    # 清单里的起始阵元要和文件对上：文件是探头上 2–7 号阵元，setup.first_element = 0 就是另一段阵元
+    p = Path(files[0])
+    rec = dict(record_id="r", path=p.name, format="pastudio_npy", sha256=hashlib.sha256(p.read_bytes()).hexdigest(), tcg_on_rf=False,
+               gain_analog_db=dict(value_db=20.0, source="operator_log"), gain_digital_db=dict(value_db=0.0, source="operator_log"),
+               fs_hz=FS, t_first_sample_s=4.2e-6, encoding=dict(dtype="int16", effective_bits=14), frames=[0, 0], averaging=dict(count=1, mode="none"))
+    assert undtcal._load_record(rec, out, {}, first_element=2).meta["elements"] == (0, 6)
+    with pytest.raises(ValueError, match="起始阵元"):
+        undtcal._load_record(rec, out, {}, first_element=0)
+
+
+def test_gate_is_a_closed_interval_and_clipping_just_outside_is_not_in_gate():
+    # 窗起点 0.15 µs、25 MHz：门 [1.2, 2.8] µs 的两端落在第 26.25、66.25 个采样上，门内是第 27–66 个样点；26、67 号（1.19、2.83 µs）削波
+    fs, t0, gate = 25e6, 0.15e-6, (1.2e-6, 2.8e-6)
+    rf = np.zeros((2, 2, 100), np.int16)
+    rf[..., 26], rf[..., 67] = 8191, -32768
+    rf[..., 27] = rf[..., 66] = 100
+    d = FMCData(rf, fs, t0, meta=dict(full_scale=8192.0))
+    warns = []
+    _clipped(d, *gate, warns, "门")                     # 旧写法按 round 取下标，会把 1.19 µs 的削波算进门里
+    assert not warns and _gate_slice(100, fs, t0, gate) == slice(27, 67)
+    g = _gated(rf, fs, t0, gate)
+    assert not g[..., 26].any() and not g[..., 67].any() and (g[..., 27] == 100).all() and (g[..., 66] == 100).all()
+    dg = replace(d, meta=dict(d.meta, gate=gate))       # 门挂在帧上：转浮点时门外置 0，削波检查也只看门里
+    assert np.array_equal(_rf(dg), g)
+    _clipped(dg, 0.0, 4e-6, warns, "门")
+    assert not warns
+    _clipped(d, 2.8e-6, 4e-6, warns, "门")              # 门里只有 −32768：照样认出来（int16 的 abs(−32768) 会溢出成负数）
+    assert len(warns) == 1
+    # 门端正好落在样点上：t0 = 0.12 µs 时 t0 + k/fs 换回下标常差 1 ulp，单样点门 [t_k, t_k] 对每个 k 都要正好留下第 k 个
+    t = 0.12e-6 + np.arange(400) / fs
+    assert all(_gate_slice(400, fs, 0.12e-6, (t[k], t[k])) == slice(k, k + 1) for k in range(400))
+
+
+def test_noise_floor_uses_only_samples_inside_the_gate():
+    rng = np.random.default_rng(5)
+    gate, sig = (1e-6 + 100 / FS, 1e-6 + 299 / FS), 2.0
+    clean = [np.round(sig * rng.standard_normal((4, 4, 400))) for _ in range(3)]
+    dirty = [x.copy() for x in clean]
+    for x in dirty:                                     # 门外各帧不同的 ±100 计数垃圾（激励串扰、别的回波）
+        x[..., :100] += rng.integers(-100, 101, x[..., :100].shape)
+        x[..., 300:] += rng.integers(-100, 101, x[..., 300:].shape)
+    frames = lambda xs: [FMCData(x.astype(np.int16), FS, 1e-6, meta=dict(gain_db=20.0, full_scale=8192.0)) for x in xs]   # noqa: E731
+    o = [dict(observation_id="o-noise", group_id="g", gate_s=list(gate))]
+    got = undtcal._noise_table(o, lambda _: frames(dirty), True, [])
+    assert got == undtcal._noise_table(o, lambda _: frames(clean), True, [])     # 门外的垃圾一点都不进噪底
+    assert got[0]["n_samples"] == 16 * 200 and abs(got[0]["rms"] / sig - 1) < 0.05
+    assert estimate_rf_noise(frames(dirty))["rms"] > 10 * sig                        # 整条记录都算就被垃圾抬高
+
+
+def test_frames_stay_int16_memmaps_and_stream_to_the_batch_result(tmp_path):
+    # 8 帧 (8, 8, 2000) int16：整组叠成 float64 是 8 MB，一帧 1 MB。流式的均值、帧间方差与整组叠起来算的一致，峰值内存只有几帧
+    # （旧写法整组叠两次，16 帧实测峰值 49 MB）
+    rng = np.random.default_rng(3)
+    echo = 3000 * np.sin(np.arange(2000) * 0.3) * np.hanning(2000)
+    fr = []
+    for i in range(8):
+        write_pastudio_npy(tmp_path / f"f{i}.npy", np.round(echo + 4 * rng.standard_normal((8, 8, 2000))).astype(np.int16), FS, 1e-6)
+        fr.append(load_pastudio(str(tmp_path / f"f{i}.npy"), gain_db=6.0))
+    assert isinstance(fr[0].rf, np.memmap) and fr[0].rf.dtype == np.int16       # 原始帧不转浮点、不读进内存
+    gate = (1e-6 + 500 / FS, 1e-6 + 1499 / FS)
+    x = np.stack([np.asarray(f.rf, float) for f in fr])                          # 旧的整组算法，作对照
+    s = slice(500, 1500)
+    ok = np.all(np.abs(x[..., s]) < 0.98 * 8192, 0)
+    rms = np.sqrt((((x[..., s] - x[..., s].mean(0)) ** 2).sum(0) / (len(fr) - 1))[ok].mean())
+    tracemalloc.start()
+    e = estimate_rf_noise(fr, gate)
+    m = _mean_frame(fr, [])
+    mg = _mean_frame([replace(f, meta=dict(f.meta, gate=gate)) for f in fr], [])
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    assert e["rms"] == pytest.approx(rms, rel=1e-12) and e["n_samples"] == ok.sum()
+    assert np.allclose(m.rf, x.mean(0), rtol=1e-13, atol=0) and np.allclose(mg.rf, _gated(x.mean(0), FS, 1e-6, gate), rtol=1e-13, atol=0)
+    assert peak < 5 * x[0].nbytes, peak                                          # 叠整组就是 8 帧
+
+
 # ---------------------------------------------------------------- ① 电子噪声
 
 def air_shot(probe, sig, n_t, rng, bad=(3, 9)):
@@ -231,6 +337,18 @@ def test_backwall_attenuation_contact_wedge_and_zero():
     k, n_w = int(round(24.6e-6 * FS)), 64
     short = backwall_fmc(pw, REXOLITE, NOM, T, "L", FS, 3 * n_w, (k - n_w) / FS, (2,))[..., n_w:2 * n_w]
     assert np.abs(short - full[..., k:k + n_w]).max() < 1e-4 * np.abs(full).max()
+
+
+def test_stepped_backwall_cuts_the_same_gate_samples_from_measured_and_model():
+    # 两个台阶、门长不同（第一个门截在回波拖尾上，第二个门宽）：实测在门外已置 0（同 undtcal._prep），模型按同一个门取同一组样点，
+    # 两边再都补零到同一 FFT 长度。数据就是 α = 0 的模型本身，所以 α̂ 应该是 0；旧写法按最长的门统一截，短门那一路的模型多出门外拖尾
+    part0 = replace(NOM, att_l=0.0)
+    T = [20e-3, 30e-3]
+    gates = [(2 * T[0] / NOM.cl - 0.9e-6, 2 * T[0] / NOM.cl + 0.25e-6), (2 * T[1] / NOM.cl - 0.9e-6, 2 * T[1] / NOM.cl + 1.2e-6)]
+    fr = [FMCData(_gated(backwall_fmc(CONTACT, None, part0, t, "L", FS, 512, 2e-6, (1,)), FS, 2e-6, g), FS, 2e-6, meta=dict(gain_db=0.0))
+          for t, g in zip(T, gates)]
+    a = fit_attenuation_backwall(fr, CONTACT, None, part0, T, "L", windows=gates, fix_n=2.0)
+    assert abs(a.alpha_db_per_mm) < 5e-6, a.alpha_db_per_mm     # 实测 4.4e-7（模型另起 FFT 长度合成的舍入）；旧写法 −6.3e-4 dB/mm
 
 
 def test_sdh_attenuation_from_shots_at_different_gains():

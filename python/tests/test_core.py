@@ -77,7 +77,8 @@ def test_elevation_factor_matches_direct_integral():
     # 闭式 G/H vs 直接对两个阵元的 Fresnel 衍射因子乘积沿 y 数值积分（R_t ≠ R_r，近场到远场过渡区）
     from scipy.special import fresnel
     H, k, Rt, Rr = 10e-3, 2 * np.pi / 2.8e-3, 12e-3, 30e-3
-    y = np.linspace(-0.3, 0.3, 600001)
+    # 5 µm 步长：±0.3 m 处 Fresnel 振荡一周仍有约 45 个点；实测与闭式相对差 1.139e-7（1 µm 步长 1.154e-7，门限 2e-3），快 5 倍
+    y = np.linspace(-0.3, 0.3, 120001)
 
     def E(R):  # 阵元的出平面衍射因子，深近场 → 1
         s = np.sqrt(k / (np.pi * R))
@@ -98,7 +99,8 @@ def test_beam_pulse_matches_frequency_sum_including_skip():
     spec = probe.spectrum(f)
     f, spec = f[spec > 1e-3], spec[spec > 1e-3]
     delays = focal_law(probe, REXOLITE, STEEL, 60.0, "T")
-    X, Z = np.meshgrid(np.arange(-25, 30, 0.5) * 1e-3, np.arange(0.25, 2 * T * 1e3, 1.0) * 1e-3)
+    # 逐点对照，网格疏密不改判据：x 步长 1 mm 与 0.5 mm 实测相对误差同为 1.17 / 1.36 / 1.53 %（门限 5 %）、峰位都对，参考解少算一半
+    X, Z = np.meshgrid(np.arange(-25, 30, 1.0) * 1e-3, np.arange(0.25, 2 * T * 1e3, 1.0) * 1e-3)
     pts = np.c_[X.ravel(), Z.ravel()]
     up = pts[:, 1] <= T
     ref = np.zeros((len(f), len(pts)), complex)
