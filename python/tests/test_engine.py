@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 
 from undt.__main__ import main
-from undt.engine import Engine, backwall_combos, flaw_views, run, section_flaws
+from undt.engine import Engine, backwall_combos, cal_late, flaw_views, run, section_flaws
 from undt.forward import _band, simulate_fmc, split_flaw
 from undt.imaging import sscan, sscan_grid, tfm, tfm_views, tof, tof_path
 from undt.physics import exit_point, focal_law
@@ -458,6 +458,31 @@ def test_calibrated_mode_is_linear_in_the_spectrum_and_keeps_the_noise_absolute(
         e.compute(dict(job, noise_rms=nr))
         d.append(e._fmc[1] - clean)
     assert np.abs(d[0] - d[1]).max() < 1e-12 * nr and abs(d[1].std() / nr - 1) < 0.03
+
+
+def test_calibrated_delay_extends_the_window():
+    # #11（SPEC §12.6）：S_cal 自带 13.96 μs（349 个样点）整体延时、深 25 mm 的横通孔。旧窗只按几何定 n_t = 512（20.48 μs），
+    # 22.72 μs 的回波折返到 2.24 μs；窗尾加 cal_late 后 n_t = 1024，回波正好比 τ = 0 晚 349 点，整段 FMC 与平移后的 τ = 0 一致
+    # （两个窗的频率格不同，只差带边跳变的泄漏，实测 1.3e-4）。cal_late 的闭式矩：纯延时谱正好是 τ、名义探头 0；
+    # 与细网格（20001 点）上插值谱的数值微分独立算的 t̄ + 3σ 一致（实测 1.6e-5）
+    f, s = _s_cal(0.0)
+    x = np.linspace(f[0], f[-1], 20001)
+    d = CalibratedProbe(f_cal=f, s_cal=s).spectrum(x)
+    g = np.gradient(d, x[1] - x[0])
+    m1, m2 = (d.conj() * g).imag.sum() / (2 * np.pi * (np.abs(d) ** 2).sum()), (np.abs(g) ** 2).sum() / (4 * np.pi ** 2 * (np.abs(d) ** 2).sum())
+    assert cal_late(CalibratedProbe(f_cal=f, s_cal=s)) == pytest.approx(m1 + 3 * np.sqrt(m2 - m1 ** 2), rel=1e-4)
+    assert cal_late(CalibratedProbe(f_cal=f, s_cal=2 * np.exp(2j * np.pi * f * 13.96e-6), interp_delay=13.96e-6)) == 13.96e-6
+    assert cal_late(WedgeArray()) == 0.0
+    job = dict(CAL_JOB, probe=dict(CAL_JOB["probe"], n_el=4), part=dict(CAL_JOB["part"], T=26e-3),
+               flaws=[dict(type="sdh", center=[0.0, 25e-3], radius=1e-3, y=[-1, 1])], grid=dict(x=[-1e-3, 1e-3], z=[24e-3, 26e-3], step=1e-3))
+    out = []
+    for tau in (0.0, 13.96e-6):
+        e = Engine()
+        out.append((e.compute(dict(job, **_cal(*_s_cal(tau), tau))), e._fmc[1]))
+    (r0, a), (r1, b) = out
+    assert (r0["n_t"], r1["n_t"], r0["t0"], r1["t0"]) == (512, 1024, 0.0, 0.0)
+    assert np.abs(b).max((0, 1)).argmax() == np.abs(a).max((0, 1)).argmax() + 349
+    assert np.abs(b[..., 349:349 + 512] - a).max() < 1e-3 * np.abs(a).max()
 
 
 def test_calibrated_mode_rejections():
