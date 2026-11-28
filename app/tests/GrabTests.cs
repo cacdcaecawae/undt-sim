@@ -1,5 +1,7 @@
-// bin\TpacGrab.exe 的进程级测试（全部 --mock，走它的 stdio 协议）：延迟开窗、设置文件强制项（离线）、存盘（.npy / .txt 头 / 记录片段 / SHA-256）、
-// 削波只按门内判、三档 6 dB 增益线性、延迟窗对时、帧间差分噪底、PRF 减半查鬼波、出错不退进程、关 stdin 后自己退出、没有 SDK 时非 mock 报清楚的错。
+// bin\TpacGrab.exe 的进程级测试（全部 --mock，走它的 stdio 协议）：延迟开窗（含连接前、25 MHz）、设置文件强制项（离线）、存盘（.npy / .txt 头 / 记录片段 / SHA-256 / 批号）、
+// 同名不覆盖、失败或取消的这一批删干净、门是闭区间（门外紧挨着的削波不算门内）、多个门、读回检查三态与 mismatch 拒采、取消（正在采的、排着的、不漏到之后的）、
+// quit / EOF / --parent 退出、import 的 .npy 头 / mode / 增益来源 / effective_bits / source_*、换 25 MHz、削波只按门内判、三档 6 dB 增益线性、延迟窗对时、
+// 帧间差分噪底、PRF 减半查鬼波、出错不退进程、没有 SDK 时非 mock 报清楚的错。
 // --mock 的确定性部分调 TpacGrab.exe 旁边的 undt.dll（要有 ABI 4 标定入口）；没有时那几项打印 SKIP 并通过（同 UndtTests 的约定）。
 //   build.bat grab，再 build.bat test GrabTests
 using System;
@@ -11,6 +13,7 @@ using System.Linq;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
 using System.Web.Script.Serialization;
 
 static class GrabTests
@@ -20,6 +23,7 @@ static class GrabTests
     static readonly string Bin = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
     static readonly string Exe = Path.Combine(Bin, "TpacGrab.exe");
     static readonly JavaScriptSerializer Js = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+    static readonly string[] CheckKeys = { "tgc_off", "averaging_off", "raw_rf", "ctfm_tx1", "rx_aperture", "window", "high_voltage_v" };
     const double Fs = 50e6, Cl = 5900;
 
     static Process serve;
@@ -41,28 +45,58 @@ static class GrabTests
         return d;
     }
 
-    static Dictionary<string, object> Rq(Dictionary<string, object> q)
+    static void Send(Process p, Dictionary<string, object> q)
     {
-        serve.StandardInput.WriteLine(Js.Serialize(q));
-        serve.StandardInput.Flush();
-        string line = serve.StandardOutput.ReadLine();
+        p.StandardInput.WriteLine(Js.Serialize(q));
+        p.StandardInput.Flush();
+    }
+
+    static Dictionary<string, object> Recv(Process p)
+    {
+        string line = p.StandardOutput.ReadLine();
         if (line == null) throw new IOException("TpacGrab 没有回应（进程退出了）");
         return (Dictionary<string, object>)Js.DeserializeObject(line);
     }
 
+    static Dictionary<string, object> Rq(Dictionary<string, object> q, Process p = null)
+    {
+        Send(p ?? serve, q);
+        return Recv(p ?? serve);
+    }
+
     static bool Ok(Dictionary<string, object> r) { return (bool)r["ok"]; }
+    static bool Cancelled(Dictionary<string, object> r) { return !Ok(r) && r.ContainsKey("cancelled") && (bool)r["cancelled"] && (string)r["error"] == "已取消"; }
     static double N(object d, string k) { return Convert.ToDouble(((Dictionary<string, object>)d)[k], CultureInfo.InvariantCulture); }
-    static object O(object d, string k) { return ((Dictionary<string, object>)d)[k]; }
+    static object O(object d, string k) { object v; return d is Dictionary<string, object> m && m.TryGetValue(k, out v) ? v : null; }
+    static string Err(Dictionary<string, object> r) { return Ok(r) ? "" : (string)r["error"]; }
+    static string Sha(string path) { using (var h = SHA256.Create()) return string.Concat(h.ComputeHash(File.ReadAllBytes(path)).Select(x => x.ToString("x2"))); }
+    static string TempDir(string tag) { return Path.Combine(Path.GetTempPath(), "undt_grab_" + tag + "_" + Process.GetCurrentProcess().Id); }
+    static void Clean(string dir) { if (Directory.Exists(dir)) Directory.Delete(dir, true); }
+    static bool NoData(string dir) { return !Directory.Exists(dir) || Directory.GetFiles(dir).Length == 0; }
+
+    // 等到 dir 里至少有 n 个 .npy（慢 grab 已经在写了），最多 5 s
+    static int WaitFiles(string dir, int n)
+    {
+        for (var t = Stopwatch.StartNew(); t.ElapsedMilliseconds < 5000; Thread.Sleep(20))
+            if (Directory.Exists(dir) && Directory.GetFiles(dir, "*.npy").Length >= n) break;
+        return Directory.Exists(dir) ? Directory.GetFiles(dir, "*.npy").Length : 0;
+    }
+
+    static Dictionary<string, object> Probe(int pointFactor)
+    {
+        return D("cmd", "configure", "probe", D("n_el", 16, "pitch", 6e-4, "width", 5e-4, "f0", 5e6, "bw", 0.7, "elevation", 0.01, "first_element", 0), "point_factor", pointFactor);
+    }
 
     // 测试场景：一种材料、一块 70 mm 厚的试块，50 mm 深 Φ3 平底孔 + 65 mm 深 Φ15 台阶面 + 底面；没有散斑、没有耦合起伏（比值、时刻都是确定的）
-    static Dictionary<string, object> Scene(double gainStepErr = 0, int timingErr = 0, bool ghost = false)
+    static Dictionary<string, object> Scene(double gainStepErr = 0, int timingErr = 0, bool ghost = false, Dictionary<string, object> checks = null)
     {
         return D("cmd", "scene",
             "truth", D("f0_scale", 0.93, "bw", 0.6, "delay_s", 3e-7, "ripple", 0.2, "counts_per_unit", 3e6, "noise_input_rms", 0.03, "adc_noise_rms", 0.4,
                        "coupling_sd_db", 0.0, "gain_step_error_db", gainStepErr, "timing_error_samples", timingErr, "ghost", ghost, "seed", 7),
             "materials", D("A", D("rho", 7850, "cl", Cl, "ct", 3230, "att_l", 0.02, "att_t", 0, "f_ref", 5e6, "att_n", 2, "eta", 0)),
             "specimens", D("blk", D("material", "A", "thickness_m", 0.07, "backwall", true, "sidewall_e_m", null,
-                                    "flaws", new object[] { D("kind", "fbh", "x_m", 0, "z_m", 0.05, "diameter_m", 0.003), D("kind", "fbh", "x_m", 0, "z_m", 0.065, "diameter_m", 0.015) })));
+                                    "flaws", new object[] { D("kind", "fbh", "x_m", 0, "z_m", 0.05, "diameter_m", 0.003), D("kind", "fbh", "x_m", 0, "z_m", 0.065, "diameter_m", 0.015) })),
+            "checks", checks);
     }
 
     static readonly double TFbh = 2 * 0.05 / Cl + 3e-7;      // 平底孔回波时刻（含真谱的整体延时）
@@ -73,12 +107,31 @@ static class GrabTests
         return D("cmd", cmd, "gain_analog_db", gain, "start_s", start, "range_s", range, "gate_s", Gate, "mock", D("specimen", "blk", "mount", 1));
     }
 
+    // 慢 grab：mock 每帧 50 ms，200 帧（10 s）——测取消、quit、EOF、父进程没了
+    static Dictionary<string, object> SlowGrab(string dir, string name, string batch = null)
+    {
+        Dictionary<string, object> q = Shot("grab", 40);
+        q["frames"] = 200; q["dir"] = dir; q["name"] = name; q["batch"] = batch;
+        q["mock"] = D("specimen", "blk", "mount", 1, "frame_time_s", 0.05);
+        return q;
+    }
+
+    static void Time(string name, Action a)
+    {
+        var sw = Stopwatch.StartNew();
+        a();
+        Console.WriteLine("  " + name + " " + sw.ElapsedMilliseconds + " ms");
+    }
+
     static int Main()
     {
         if (!File.Exists(Exe)) { Console.WriteLine("FAILED: 没有 " + Exe + "（先 build.bat grab）"); return 2; }
-        Offline();
-        NoSdk();
+        var total = Stopwatch.StartNew();
+        Time("Offline", Offline);
+        Time("NoSdk", NoSdk);
+        Time("BadParent", BadParent);
         serve = Start("--mock serve");
+        bool mock = false;
         try
         {
             Dictionary<string, object> r = Rq(D("cmd", "status"));
@@ -86,22 +139,51 @@ static class GrabTests
                 Console.WriteLine("SKIP: " + r["error"]);
             else
             {
-                Protocol();
-                Files();
-                Linearity();
-                Timing();
-                Noise();
-                Ghost();
-                Errors();
+                mock = true;
+                Time("Protocol", Protocol);
+                Time("Files", Files);
+                Time("Gates", Gates);
+                Time("Import", ImportChecks);
+                Time("Checks", Checks);
+                Time("NoOverwrite", NoOverwrite);
+                Time("Cancel", Cancel);
+                Time("Reconfigure", Reconfigure);
+                Time("Linearity", Linearity);
+                Time("Timing", Timing);
+                Time("Noise", Noise);
+                Time("Ghost", Ghost);
+                Time("Errors", Errors);
             }
-            ExitOnEof();
+            Time("ExitOnEof", () => ExitOnEof(mock));
         }
         finally { if (!serve.HasExited) serve.Kill(); }
+        if (mock)
+        {
+            Time("Quit", Quit);
+            Time("ParentGone", ParentGone);
+        }
+        Console.WriteLine("  total " + total.ElapsedMilliseconds + " ms");
         Console.WriteLine(fails == 0 ? "GRAB TESTS PASSED" : fails + " FAILED");
         return fails == 0 ? 0 : 1;
     }
 
-    // ---- 离线：设置文件的强制项（反射调 TpacGrab.exe 里的 PwSetup）、一次性模式的 window ----
+    // 一次性模式：请求从 @文件 读，打印一行
+    static Dictionary<string, object> OneShot(string cmd, string json, out int exit)
+    {
+        string f = Path.Combine(Path.GetTempPath(), "undt_grab_rq_" + Process.GetCurrentProcess().Id + ".json");
+        File.WriteAllText(f, json);
+        try
+        {
+            Process w = Start("--mock " + cmd + " --json \"@" + f + "\"");
+            var r = (Dictionary<string, object>)Js.DeserializeObject(w.StandardOutput.ReadToEnd());
+            w.WaitForExit();
+            exit = w.ExitCode;
+            return r;
+        }
+        finally { File.Delete(f); }
+    }
+
+    // ---- 离线：设置文件的强制项（反射调 TpacGrab.exe 里的 PwSetup）、一次性模式的 window（连接前，没有采集源） ----
     static void Offline()
     {
         Assembly a = Assembly.LoadFrom(Exe);
@@ -124,16 +206,17 @@ static class GrabTests
             Check(q > 0 && lines[q + 2] == "Element.count=16" && lines[q + 3] == "Element_0=24;25;26;27;28;29;30;31" && lines[q + 4] == "Element_8=32;33;34;35;36;37;38;39", "设置文件：cycle " + c + " 收整个子孔径");
         }
 
-        // 一次性模式：请求从 @文件 读，打印一行，退出码 0
-        string f = Path.Combine(Path.GetTempPath(), "undt_grab_rq.json");
-        File.WriteAllText(f, "{\"t_s\": [100e-6, 150e-6]}");
-        Process w = Start("--mock window --json \"@" + f + "\"");
-        var r = (Dictionary<string, object>)Js.DeserializeObject(w.StandardOutput.ReadToEnd());
-        w.WaitForExit();
-        File.Delete(f);
+        int exit;
+        Dictionary<string, object> r = OneShot("window", "{\"t_s\": [100e-6, 150e-6]}", out exit);
         // 4095 点 @ 50 MHz（81.88 µs）：[100, 150] µs 前后各留 4 µs 装得下，起点 96 µs
-        Check(w.ExitCode == 0 && Ok(r) && (bool)r["fits"] && Math.Abs(N(r, "start_s") - 96e-6) < 1e-12 && Math.Abs(N(r, "range_s") - 58e-6) < 1e-12 && (int)r["points"] == 2901 && (int)r["suggest_point_factor"] == 1,
+        Check(exit == 0 && Ok(r) && (bool)r["fits"] && Math.Abs(N(r, "start_s") - 96e-6) < 1e-12 && Math.Abs(N(r, "range_s") - 58e-6) < 1e-12 && (int)r["points"] == 2901 && (int)r["suggest_point_factor"] == 1,
             "window：[100, 150] µs 装得下，起点 96 µs、58 µs、2901 点");
+        // 连接前的预检：请求里的 point_factor 2 按 25 MHz、4095 点算（[0, 160] µs 在 50 MHz 装不下，25 MHz 装得下）
+        r = OneShot("window", "{\"t_s\": [0, 160e-6], \"point_factor\": 2}", out exit);
+        Check(exit == 0 && Ok(r) && (bool)r["fits"] && N(r, "fs_hz") == 25e6 && N(r, "start_s") == 0 && (int)r["points"] <= 4095 && (int)r["suggest_point_factor"] == 2,
+            "window（连接前）：point_factor 2 按 25 MHz 算，[0, 160] µs 装得下");
+        r = OneShot("window", "{\"t_s\": [0, 160e-6], \"point_factor\": 3}", out exit);
+        Check(exit == 1 && !Ok(r) && Err(r).Contains("point_factor"), "window：point_factor 只认 1 / 2");
     }
 
     // 非 mock、没有 SDK：一行 ok:false + 清楚的原因，退出码 1，不崩
@@ -146,20 +229,36 @@ static class GrabTests
         Check(p.ExitCode == 1 && r != null && !Ok(r) && ((string)r["error"]).Contains("SDK") && ((string)r["error"]).Contains("--mock"), "没有 SDK 时非 mock：ok:false、说明要 ext\\tpac 或 --mock、退出码 1（实际 " + p.ExitCode + "：" + o.Trim() + "）");
     }
 
+    // --parent 给的进程不在（Windows 的进程号是 4 的倍数，奇数的一定没有）或不是数：一行 ok:false，退出码 1
+    static void BadParent()
+    {
+        foreach (string pid in new[] { "999999", "abc" })
+        {
+            Process p = Start("--mock --parent " + pid + " serve");
+            string o = p.StandardOutput.ReadToEnd();
+            bool exited = p.WaitForExit(3000);
+            var r = Js.DeserializeObject(o) as Dictionary<string, object>;
+            Check(exited && p.ExitCode == 1 && r != null && !Ok(r) && Err(r).Contains("--parent"), "--parent " + pid + "：报错、退出码 1（" + o.Trim() + "）");
+        }
+    }
+
     static void Protocol()
     {
         Dictionary<string, object> r = Rq(D("cmd", "status"));
         Check(Ok(r) && (bool)r["connected"] && !(bool)r["configured"] && (bool)r["simulated"] && r["checks"] == null, "status：没配置时 configured = false、没有 checks");
         Check(!Ok(Rq(Shot("preview", 30))), "没 configure 不能采");
         r = Rq(D("cmd", "connect", "address", "ignored", "hardware", "OEMPAmini"));
-        Check(Ok(r) && (int)r["max_points"] == 4095 && N(r, "fs_max_hz") == 50e6 && (bool)r["simulated"], "connect（mock）：设备信息、4095 点、50 MHz");
+        Check(Ok(r) && (int)r["max_points"] == 4095 && N(r, "fs_max_hz") == 50e6 && (bool)r["simulated"] && (int)r["aperture"] == 64, "connect（mock）：设备信息、aperture 64、4095 点、50 MHz");
         Check(!Ok(Rq(D("cmd", "configure", "probe", D("n_el", 16, "pitch", 6e-4, "width", 5e-4, "f0", 5e6, "bw", 0.7), "point_factor", 3))), "configure：point_factor 只能 1 / 2");
-        r = Rq(D("cmd", "configure", "probe", D("n_el", 16, "pitch", 6e-4, "width", 5e-4, "f0", 5e6, "bw", 0.7, "elevation", 0.01, "first_element", 0), "point_factor", 1));
+        r = Rq(Probe(1));
         Check(Ok(r) && N(r, "fs_hz") == Fs && (int)r["tx_count"] == 1 && (string)r["mode"] == "ctfm" && Math.Abs(N(r, "pulse_width_s") - 1e-7) < 1e-15, "configure：回显并锁定（CTFM、单阵元发射、50 MHz、默认半周期脉宽）");
         r = Rq(D("cmd", "status"));
         var checks = (Dictionary<string, object>)r["checks"];
-        Check(Ok(r) && (bool)r["configured"] && new[] { "tgc_off", "averaging_off", "raw_rf", "ctfm_tx1" }.All(k => (bool)O(checks[k], "ok") && O(checks[k], "source") != null) && (int)O(O(r["locked"], "probe"), "n_el") == 16,
-            "status：四项检查都带 ok 和 source，locked 是锁定的参数");
+        Check(Ok(r) && (bool)r["configured"] && checks.Count == CheckKeys.Length && CheckKeys.All(k => checks.ContainsKey(k) && (string)O(checks[k], "state") == "confirmed" && (string)O(checks[k], "source") == "mock"
+                && ((Dictionary<string, object>)checks[k]).ContainsKey("value") && ((Dictionary<string, object>)checks[k]).ContainsKey("expected") && O(checks[k], "note") != null && O(checks[k], "ok") == null)
+            && (int)O(O(r["locked"], "probe"), "n_el") == 16, "status：七项检查都是 {state, value, expected, source, note}（mock = confirmed），没有旧的 ok 布尔；locked 是锁定的参数");
+        Check((int)O(O(checks["window"], "value"), "points") == 1001 && (int)O(O(checks["window"], "expected"), "device_point_factor") == 2 && ((object[])O(O(checks["ctfm_tx1"], "value"), "tx_elements")).Length == 16,
+            "status：window 读回 configure 写的 20 µs（1001 点、PointFactor 2），ctfm_tx1 逐 cycle 16 个发射阵元");
         // 延迟开窗
         r = Rq(D("cmd", "window", "t_s", new object[] { 0, 160e-6 }));
         Check(Ok(r) && !(bool)r["fits"] && (int)r["suggest_point_factor"] == 2 && N(r, "start_s") == 0 && (int)r["points"] == 4095, "window：[0, 160] µs 在 50 MHz 装不下，建议 point_factor 2");
@@ -176,68 +275,291 @@ static class GrabTests
     // grab 8 帧：文件、头、记录片段一致；40 dB 下门外的台阶面 / 底面削波、门内的平底孔不削波 → clip_gate = 0、clip_any > 0
     static void Files()
     {
-        string dir = Path.Combine(Path.GetTempPath(), "undt_grab_test_" + Process.GetCurrentProcess().Id);
+        string dir = TempDir("files");
         try
         {
             Dictionary<string, object> q = Shot("grab", 40);
-            q["frames"] = 8; q["dir"] = dir; q["name"] = "blk_fbh_40dB";
+            q["frames"] = 8; q["dir"] = dir; q["name"] = "blk_fbh_40dB"; q["batch"] = "t1";
             Dictionary<string, object> r = Rq(q);
-            Check(Ok(r), "grab：" + (Ok(r) ? "" : (string)r["error"]));
+            Check(Ok(r), "grab：" + Err(r));
             if (!Ok(r)) return;
             object[] recs = (object[])r["records"];
             var m = (Dictionary<string, object>)r["metrics"];
-            Check(recs.Length == 8 && Directory.GetFiles(dir, "*.npy").Length == 8 && Directory.GetFiles(dir, "*.txt").Length == 8, "grab：8 帧各一个 .npy + .txt");
+            var by = (object[])r["metrics_by_gate"];
+            Check((string)r["batch"] == "t1" && recs.Length == 8 && Directory.GetFiles(dir, "*.npy").Length == 8 && Directory.GetFiles(dir, "*.txt").Length == 8 && Directory.GetFiles(dir, "*.part").Length == 0,
+                "grab：8 帧各一个 .npy + .txt，没有留下 .part 临时文件，回 batch");
+            Check(by.Length == 1 && N(by[0], "clip_gate") == N(m, "clip_gate") && N(by[0], "peak_gate") == N(m, "peak_gate") && N(by[0], "rms_gate") == N(m, "rms_gate") && N(m, "rms_gate") > 0 && N(m, "rms_gate") < N(m, "peak_gate"),
+                "grab：metrics_by_gate[0] = metrics（只给了 gate_s），带 rms_gate（0 < rms < peak）");
             int points = (int)Math.Round(40e-6 * Fs) + 1;
             for (int k = 0; k < recs.Length; k += 7)
             {
                 string name = (string)O(recs[k], "path"), path = Path.Combine(dir, name);
-                Check(name == "blk_fbh_40dB_00" + k + ".npy" && File.Exists(path), "grab：文件名 <name>_<三位帧号>.npy，path 相对 dir");
+                Check(name == "blk_fbh_40dB_t1_00" + k + ".npy" && File.Exists(path), "grab：文件名 <name>_<batch>_<三位帧号>.npy，path 相对 dir");
                 byte[] b = File.ReadAllBytes(path);
                 int hl = BitConverter.ToUInt16(b, 8);
                 string head = Encoding.ASCII.GetString(b, 10, hl);
                 Check(b[0] == 0x93 && Encoding.ASCII.GetString(b, 1, 5) == "NUMPY" && (10 + hl) % 64 == 0 && head.Contains("'descr': '<i2'") && head.Contains("'fortran_order': False") && head.Contains("'shape': (16, 16, " + points + ")"), ".npy 头：int16、C 序、(16, 16, " + points + ")");
                 Check(b.Length == 10 + hl + 2 * 16 * 16 * points, ".npy 大小 = 头 + 2 字节 × 16 × 16 × 点数");
-                using (var h = SHA256.Create()) Check(string.Concat(h.ComputeHash(b).Select(x => x.ToString("x2"))) == (string)O(recs[k], "sha256"), "记录的 sha256 = 文件的");
+                Check(Sha(path) == (string)O(recs[k], "sha256"), "记录的 sha256 = 文件的");
                 Dictionary<string, string> t = File.ReadAllLines(Path.ChangeExtension(path, ".txt")).Where(l => !l.StartsWith("#") && l.Contains("=")).ToDictionary(l => l.Substring(0, l.IndexOf('=')), l => l.Substring(l.IndexOf('=') + 1));
                 Func<string, double> num = key => double.Parse(t[key], CultureInfo.InvariantCulture);
                 Check(t["dtype"] == "int16" && t["rx"] == "16" && t["angles"] == "16" && t["samples"] == points.ToString() && t["fmc"] == "1" && t["mode"] == "ctfm" && t["tx_first"] == "0" && t["tx_count"] == "1" && t["tfm_step"] == "1"
-                      && t["simulated"] == "1" && t["element_offset"] == "0" && t["time_zero_s"] == "0" && t["data"] == name, ".txt 头：形状、单阵元全矩阵、模拟数据标记");
+                      && t["simulated"] == "1" && t["element_offset"] == "0" && t["time_zero_s"] == "0" && t["data"] == name && t["batch"] == "t1" && t["effective_bits"] == "14" && t["tcg_on_rf"] == "0",
+                    ".txt 头：形状、单阵元全矩阵、模拟数据标记、批号、有效位数、TCG 关");
                 Check(num("fs_hz") == N(recs[k], "fs_hz") && num("fs_hz") == Fs && num("t0_s") == N(recs[k], "t_first_sample_s") && num("gain_analog_db") == 40 && num("gain_analog_db") == N(O(recs[k], "gain_analog_db"), "value_db"),
                     ".txt 头与记录片段：采样率、首样本时刻（t_first_sample_s = t0_s）、增益逐位相同");
                 Check((string)O(recs[k], "format") == "pastudio_npy" && (int)O(O(recs[k], "encoding"), "effective_bits") == 14 && !(bool)O(recs[k], "tcg_on_rf") && (string)O(O(recs[k], "tx_rx_map"), "kind") == "ctfm_single_element"
                       && (string)O(O(recs[k], "gain_analog_db"), "source") == "file_header" && (int)O(O(recs[k], "averaging"), "count") == 1, "记录片段：契约字段（格式、14 位、不开 TCG、单阵元发射、增益来源、不平均）");
+                object cf = O(recs[k], "config"), rb = O(cf, "readback");
+                Check((string)O(O(rb, "tcg_on_rf"), "state") == "confirmed" && (string)O(O(rb, "tcg_on_rf"), "source") == "mock" && (bool)O(O(rb, "tcg_on_rf"), "value") == false
+                      && (string)O(O(rb, "averaging"), "state") == "confirmed" && (string)O(O(rb, "gain_analog_db"), "source") == "mock" && (string)O(cf, "batch") == "t1" && (int)O(cf, "element_offset") == 0
+                      && (string)O(cf, "hardware") == "OEMPAmini" && ((Dictionary<string, object>)O(cf, "checks")).Count == CheckKeys.Length,
+                    "记录的 config：读回来源（tcg_on_rf、averaging、增益）、整份读回检查、子孔径起点、设备、批号");
             }
             double peak = N(m, "peak_gate");
             Check(N(m, "clip_gate") == 0 && N(m, "clip_any") > 0, "削波只按门内判：门外的台阶面 / 底面削波（clip_any " + N(m, "clip_any").ToString("0.####") + "），门内 clip_gate = 0");
             Check(peak > 0.2 * 8192 && peak < 0.8 * 8192 && N(r, "full_scale") == 8192, "门内峰值在满刻度的 20–80 %（" + peak.ToString("0") + " / 8192）");
             Check(N(m, "snr_gate_db") > 40 && N(m, "frame_corr_min") > 0.99 && N(m, "jitter_samples") < 0.1, "原地重复帧：信噪比、帧间相关、抖动（" + N(m, "snr_gate_db").ToString("0.0") + " dB、" + N(m, "frame_corr_min").ToString("0.0000") + "、" + N(m, "jitter_samples").ToString("0.000") + " 采样）");
             Check(((object[])r["ascan"]).Length == points && N(r, "t0_s") == 0 && N(r, "dt_s") == 1 / Fs, "grab 回平均帧的 A 扫（整个窗）");
-            // import：把刚才存的 8 帧当成已有文件导入（向导的「导入文件夹」）——同样的记录、同样的门内指标；数据逐字节相同（sha256 不变）
+            // import：把刚才存的 8 帧当成已有文件导入（向导的「导入文件夹」）——同样的记录、同样的门内指标；数据逐字节相同（sha256 不变），读回来源从 .txt 头带回来
             var files = recs.Select(o => (object)Path.Combine(dir, (string)O(o, "path"))).ToArray();
             Dictionary<string, object> im = Rq(D("cmd", "import", "files", files, "dir", Path.Combine(dir, "imp"), "name", "again", "gate_s", q["gate_s"]));
-            Check(Ok(im), "import：" + (Ok(im) ? "" : (string)im["error"]));
+            Check(Ok(im), "import：" + Err(im));
             if (Ok(im))
             {
                 object[] ir = (object[])im["records"];
                 var mm = (Dictionary<string, object>)im["metrics"];
-                Check(ir.Length == 8 && Enumerable.Range(0, 8).All(k => (string)O(ir[k], "sha256") == (string)O(recs[k], "sha256") && (string)O(ir[k], "path") == "again_00" + k + ".npy"
-                    && N(ir[k], "t_first_sample_s") == N(recs[k], "t_first_sample_s") && (string)O(O(ir[k], "gain_analog_db"), "source") == "file_header"), "import：记录与原采集一致（数据、窗起点、增益来源）");
-                Check(N(mm, "peak_gate") == N(m, "peak_gate") && N(mm, "clip_gate") == 0 && Math.Abs(N(mm, "noise_rms") / N(m, "noise_rms") - 1) < 1e-9, "import：门内指标与 grab 相同");
-                // 文件头没记增益（PaStudio 的单帧导出）：必须在请求里给，记录里标 operator_log，不冒充文件头
+                string ib = (string)im["batch"];
+                Check(!string.IsNullOrEmpty(ib) && ib != "t1" && ir.Length == 8 && Enumerable.Range(0, 8).All(k => (string)O(ir[k], "sha256") == (string)O(recs[k], "sha256") && (string)O(ir[k], "path") == "again_" + ib + "_00" + k + ".npy"
+                    && N(ir[k], "t_first_sample_s") == N(recs[k], "t_first_sample_s") && (string)O(O(ir[k], "gain_analog_db"), "source") == "file_header"
+                    && (string)O(O(O(O(ir[k], "config"), "readback"), "tcg_on_rf"), "state") == "confirmed" && (string)O(O(O(O(ir[k], "config"), "readback"), "tcg_on_rf"), "source") == "mock"),
+                    "import：记录与原采集一致（数据、窗起点、增益来源、读回来源），批号是新生成的");
+                Check(N(mm, "peak_gate") == N(m, "peak_gate") && N(mm, "clip_gate") == 0 && N(mm, "rms_gate") == N(m, "rms_gate") && Math.Abs(N(mm, "noise_rms") / N(m, "noise_rms") - 1) < 1e-9, "import：门内指标与 grab 相同");
+                // 文件头没记增益（PaStudio 的单帧导出）：每一项都要在请求里给，记录里标 operator_log，不冒充文件头、不默认 0 dB
                 string bare = Path.Combine(dir, "bare.npy");
                 File.Copy((string)files[0], bare);
                 File.WriteAllLines(Path.ChangeExtension(bare, ".txt"), File.ReadAllLines(Path.ChangeExtension((string)files[0], ".txt")).Where(l => !l.StartsWith("gain_")));
                 Check(!Ok(Rq(D("cmd", "import", "files", new object[] { bare }, "dir", Path.Combine(dir, "imp"), "name", "bare"))), "import：文件头没增益、请求也没给 → 拒收");
-                Dictionary<string, object> ib = Rq(D("cmd", "import", "files", new object[] { bare }, "dir", Path.Combine(dir, "imp"), "name", "bare", "gain_analog_db", 40));
-                Check(Ok(ib) && (string)O(O(((object[])ib["records"])[0], "gain_analog_db"), "source") == "operator_log" && N(O(((object[])ib["records"])[0], "gain_analog_db"), "value_db") == 40, "import：请求给的增益标 operator_log");
+                Dictionary<string, object> e = Rq(D("cmd", "import", "files", new object[] { bare }, "dir", Path.Combine(dir, "imp"), "name", "bare", "gain_analog_db", 40));
+                Check(!Ok(e) && Err(e).Contains("gain_digital_db"), "import：只给了模拟增益 → 拒收，点名缺 gain_digital_db（不再默认数字增益 0）");
+                Dictionary<string, object> ok = Rq(D("cmd", "import", "files", new object[] { bare }, "dir", Path.Combine(dir, "imp"), "name", "bare", "gain_analog_db", 40, "gain_digital_db", 0));
+                object rec0 = Ok(ok) ? ((object[])ok["records"])[0] : null;
+                Check(Ok(ok) && (string)O(O(rec0, "gain_analog_db"), "source") == "operator_log" && (string)O(O(rec0, "gain_digital_db"), "source") == "operator_log" && N(O(rec0, "gain_analog_db"), "value_db") == 40 && !(bool)ok["gain_readback"],
+                    "import：请求给的两项增益都标 operator_log");
                 Check(!Ok(Rq(D("cmd", "import", "files", new object[] { Path.Combine(dir, "nope.npy") }, "dir", dir, "name", "x"))), "import：文件不存在报错");
             }
-            // 门内也削波时要报出来
+            // 门内也削波时要报出来；preview 回单帧的 rms 和逐门的 peak / clip / rms
             q = Shot("preview", 62);
+            q["gates_s"] = new object[] { new object[] { 4e-6, 12e-6 } };
             r = Rq(q);
             Check(Ok(r) && N(r, "clip_gate") > 0, "增益加到门内也削波：clip_gate > 0");
+            Check(Ok(r) && new[] { "peak_gate_by_gate", "clip_gate_by_gate", "rms_gate_by_gate" }.All(k => ((object[])r[k]).Length == 2) && N(r, "rms_gate") == Convert.ToDouble(((object[])r["rms_gate_by_gate"])[0])
+                && Convert.ToDouble(((object[])r["clip_gate_by_gate"])[1]) == 0 && Convert.ToDouble(((object[])r["rms_gate_by_gate"])[1]) < N(r, "rms_gate"),
+                "preview：gate_s + gates_s 两个门各一份 peak / clip / rms，第一个 = 顶层的（回波前那个门不削波、rms 小）");
         }
-        finally { if (Directory.Exists(dir)) Directory.Delete(dir, true); }
+        finally { Clean(dir); }
+    }
+
+    // ---- 合成的 2 × 2 FMC：200 点 @ 50 MHz，t0 = 10 ns（门边 1.2 / 2.8 µs 正好落在两个采样中间）；按 [接收][发射][采样] 写 .npy（NumPy 1.0 头）+ .txt ----
+    static string Synth(string dir, string name, Action<short[]> fill, string npyDict = null, int extraBytes = 0, string mode = "ctfm", string[] drop = null, params string[] extra)
+    {
+        var data = new short[2 * 2 * 200];
+        if (fill != null) fill(data);
+        string dict = npyDict ?? "{'descr': '<i2', 'fortran_order': False, 'shape': (2, 2, 200), }";
+        int len = 10 + dict.Length + 1;
+        dict = dict.PadRight(dict.Length + (64 - len % 64) % 64) + "\n";
+        Directory.CreateDirectory(dir);
+        string path = Path.Combine(dir, name + ".npy");
+        using (var w = new BinaryWriter(File.Create(path)))
+        {
+            w.Write((byte)0x93); w.Write(Encoding.ASCII.GetBytes("NUMPY")); w.Write((byte)1); w.Write((byte)0);
+            w.Write((ushort)dict.Length); w.Write(Encoding.ASCII.GetBytes(dict));
+            foreach (short s in data) w.Write(s);
+            for (int i = 0; i < extraBytes; i++) w.Write((byte)0);
+        }
+        var h = new List<string> { "dtype=int16", "rx=2", "angles=2", "samples=200", "fs_hz=50000000", "t0_s=1E-08", "hardware=OEMPAmini", "mode=" + mode,
+                                   "tx_first=0", "tx_count=1", "tfm_step=1", "fmc=1", "gain_analog_db=30", "gain_digital_db=0", "pitch_m=0.0006" };
+        h.RemoveAll(l => drop != null && drop.Contains(l.Substring(0, l.IndexOf('='))));
+        h.AddRange(extra);
+        File.WriteAllLines(Path.ChangeExtension(path, ".txt"), h);
+        return path;
+    }
+
+    // 四个发收对的 k = 100–119（2.01–2.39 µs）是 100 计数的方块；clip 里的采样（发收对 0）削到 8191
+    static Action<short[]> Block(params int[] clip)
+    {
+        return d => { for (int p = 0; p < 4; p++) for (int k = 100; k < 120; k++) d[p * 200 + k] = 100; foreach (int k in clip) d[k] = 8191; };
+    }
+
+    static Dictionary<string, object> Import(string path, string dir, params object[] kv)
+    {
+        Dictionary<string, object> q = D(kv);
+        q["cmd"] = "import"; q["files"] = new object[] { path }; q["dir"] = dir; q["name"] = Path.GetFileNameWithoutExtension(path);
+        return Rq(q);
+    }
+
+    // 门是闭区间（起 ≤ t0 + k·dt ≤ 止）：门边不在采样格上时，门外紧挨着的那个采样不算门内（原来 floor / ceil 两头各多算一个）；多个门按 gate_s、gates_s 的顺序
+    static void Gates()
+    {
+        string dir = TempDir("gates");
+        try
+        {
+            object[] g = { 1.2e-6, 2.8e-6 };
+            string outside = Synth(dir, "outside", Block(59, 140)), inside = Synth(dir, "inside", Block(60));
+            Dictionary<string, object> r = Import(outside, Path.Combine(dir, "o"), "gate_s", g);
+            Check(Ok(r) && N(r["metrics"], "clip_gate") == 0 && N(r["metrics"], "clip_any") > 0,
+                "门是闭区间：门外紧挨着的削波（1.19、2.81 µs）不算门内（clip_gate " + (Ok(r) ? N(r["metrics"], "clip_gate").ToString() : Err(r)) + "）");
+            Check(Ok(r) && N(r["metrics"], "rms_gate") == 50 && N(r["metrics"], "peak_gate") == 100 && O(r["metrics"], "noise_rms") == null,
+                "rms_gate：门内 80 点里 20 点是 100 → 50（单帧没有帧间噪声 → null）");
+            r = Import(inside, Path.Combine(dir, "i"), "gate_s", g);
+            Check(Ok(r) && N(r["metrics"], "clip_gate") > 0, "门内第一个采样（1.21 µs）削波：clip_gate > 0");
+            // gate_s 在前、gates_s 接着：[1.0, 1.195] µs 含 1.19 µs 那个削波；[2.0, 2.4] µs 正好是方块
+            r = Import(outside, Path.Combine(dir, "m"), "gate_s", g, "gates_s", new object[] { new object[] { 1.0e-6, 1.195e-6 }, new object[] { 2.0e-6, 2.4e-6 } });
+            object[] by = Ok(r) ? (object[])r["metrics_by_gate"] : new object[0];
+            Check(by.Length == 3 && N(by[0], "clip_gate") == N(r["metrics"], "clip_gate") && N(by[0], "rms_gate") == N(r["metrics"], "rms_gate")
+                  && N(by[1], "clip_gate") > 0 && N(by[2], "clip_gate") == 0 && N(by[2], "peak_gate") == 100 && N(by[2], "rms_gate") == 100,
+                "多个门：metrics_by_gate 三份按顺序，第一份 = metrics；1.19 µs 的削波只进第二个门；第三个门正好是方块（rms 100）");
+            r = Import(outside, Path.Combine(dir, "x"), "gate_s", new object[] { 5e-6, 6e-6 });
+            Check(!Ok(r) && Err(r).Contains("门"), "门整个在采集窗外：报错");
+            Check(NoData(Path.Combine(dir, "x")), "报错的 import 不留文件");
+        }
+        finally { Clean(dir); }
+    }
+
+    // import 的入口检查：.npy 头逐项查、mode 只收 ctfm、增益逐项来源、effective_bits、source_* 进 config
+    static void ImportChecks()
+    {
+        string dir = TempDir("import"), o = Path.Combine(dir, "out");
+        try
+        {
+            Func<Dictionary<string, object>, string, bool> bad = (x, word) => !Ok(x) && Err(x).Contains(word);
+            Check(bad(Import(Synth(dir, "wedge", null, mode: "ctfm_wedge"), o), "ctfm_wedge"), "import：mode = ctfm_wedge 拒收（不当成接触式 CTFM）");
+            Check(bad(Import(Synth(dir, "nomode", null, drop: new[] { "mode" }), o), "mode"), "import：没写 mode 拒收");
+            Check(bad(Import(Synth(dir, "be", null, "{'descr': '>i2', 'fortran_order': False, 'shape': (2, 2, 200), }"), o), ">i2"), "import：大端 int16（'>i2'）拒收");
+            Check(bad(Import(Synth(dir, "f4", null, "{'descr': '<f4', 'fortran_order': False, 'shape': (2, 2, 200), }"), o), "<f4"), "import：float32 拒收");
+            Check(bad(Import(Synth(dir, "fort", null, "{'descr': '<i2', 'fortran_order': True, 'shape': (2, 2, 200), }"), o), "fortran_order"), "import：Fortran 顺序拒收");
+            Check(bad(Import(Synth(dir, "shape", null, "{'descr': '<i2', 'fortran_order': False, 'shape': (2, 2, 199), }"), o), "形状"), "import：.npy 的形状和 .txt 对不上拒收");
+            Check(bad(Import(Synth(dir, "tail", null, extraBytes: 1), o), "字节"), "import：文件比头 + 数据多一个字节拒收");
+            Check(bad(Import(Synth(dir, "avg", null, null, 0, "ctfm", null, "averaging_count=4"), o), "平均"), "import：文件头记着做了平均拒收");
+            string nod = Synth(dir, "nod", Block(), drop: new[] { "gain_digital_db" });
+            Check(bad(Import(nod, o), "gain_digital_db"), "import：文件头缺数字增益、请求也没给 → 拒收，点名 gain_digital_db");
+            Dictionary<string, object> r = Import(nod, o, "gain_digital_db", 6);
+            object rec = Ok(r) ? ((object[])r["records"])[0] : null;
+            Check(Ok(r) && (string)O(O(rec, "gain_analog_db"), "source") == "file_header" && N(O(rec, "gain_analog_db"), "value_db") == 30
+                  && (string)O(O(rec, "gain_digital_db"), "source") == "operator_log" && N(O(rec, "gain_digital_db"), "value_db") == 6 && N(r, "gain_digital_db") == 6 && !(bool)r["gain_readback"],
+                "import：增益逐项定来源（模拟 file_header、数字 operator_log）");
+            Check(Ok(r) && (string)O(O(O(O(rec, "config"), "readback"), "tcg_on_rf"), "source") == "unknown" && (int)O(O(rec, "encoding"), "effective_bits") == 14 && N(r, "full_scale") == 8192,
+                "import：PaStudio 的头没有读回来源（source = unknown）；没写 effective_bits 时 mini 按 14 位");
+            r = Import(Synth(dir, "conv", Block(), null, 0, "ctfm", null, "effective_bits=12", "source_file=probe scan.mat", "source_sha256=abc123"), o);
+            rec = Ok(r) ? ((object[])r["records"])[0] : null;
+            Check(Ok(r) && N(r, "full_scale") == 2048 && (int)O(O(rec, "encoding"), "effective_bits") == 12 && (string)O(O(rec, "config"), "source_file") == "probe scan.mat" && (string)O(O(rec, "config"), "source_sha256") == "abc123",
+                "import：文件头的 effective_bits 优先；source_* 原样进 record.config");
+            if (Ok(r))
+            {
+                string txt = Path.ChangeExtension(Path.Combine(o, (string)O(rec, "path")), ".txt");
+                string[] lines = File.ReadAllLines(txt);
+                Check(lines.Contains("source_file=probe scan.mat") && lines.Contains("effective_bits=12"), "import：存下来的 .txt 也带着 source_* 和 effective_bits（再导入不丢）");
+            }
+        }
+        finally { Clean(dir); }
+    }
+
+    // 读回检查三态：场景能强制；mismatch 时 preview / grab 拒采并点名、不写文件；unsupported 不拦
+    static void Checks()
+    {
+        string dir = TempDir("checks");
+        try
+        {
+            Check(Ok(Rq(Scene(checks: D("raw_rf", "mismatch", "averaging_off", "unsupported")))), "scene：强制 raw_rf mismatch、averaging_off unsupported");
+            Dictionary<string, object> r = Rq(D("cmd", "status"));
+            var c = (Dictionary<string, object>)r["checks"];
+            Check((string)O(c["raw_rf"], "state") == "mismatch" && O(c["raw_rf"], "value") == null && O(c["raw_rf"], "expected") != null && (string)O(c["averaging_off"], "state") == "unsupported" && (string)O(c["tgc_off"], "state") == "confirmed",
+                "status：强制的状态照实报（mismatch 不冒充一致，没强制的仍是 confirmed）");
+            r = Rq(Shot("preview", 40));
+            Check(!Ok(r) && Err(r).Contains("raw_rf") && !Err(r).Contains("averaging_off"), "mismatch：preview 拒采，报错点名 raw_rf（unsupported 的不点）：" + Err(r));
+            Dictionary<string, object> q = Shot("grab", 40);
+            q["frames"] = 2; q["dir"] = dir; q["name"] = "mm";
+            r = Rq(q);
+            Check(!Ok(r) && Err(r).Contains("raw_rf") && NoData(dir), "mismatch：grab 拒采、不写文件");
+            Check(Ok(Rq(Scene(checks: D("averaging_off", "unsupported")))) && Ok(Rq(Shot("preview", 40))), "只有 unsupported：照常能采（不拦，只靠设置文件保证）");
+            Check(!Ok(Rq(Scene(checks: D("nope", "mismatch")))) && !Ok(Rq(Scene(checks: D("raw_rf", "maybe")))), "scene：checks 不认识的键 / 状态拒收");
+            Check(Ok(Rq(Scene())), "scene：换回测试场景");
+        }
+        finally { Clean(dir); }
+    }
+
+    // 不覆盖：同一批号再采报错、已有文件逐字节不变；半路撞上已有文件时只删这一批自己写的；不给批号时每次生成新的
+    static void NoOverwrite()
+    {
+        string dir = TempDir("rep");
+        try
+        {
+            Func<string, int, Dictionary<string, object>> grab = (batch, frames) =>
+            {
+                Dictionary<string, object> q = Shot("grab", 40);
+                q["frames"] = frames; q["dir"] = dir; q["name"] = "rep"; q["batch"] = batch;
+                return Rq(q);
+            };
+            Dictionary<string, object> r = grab("b1", 2);
+            Check(Ok(r) && (string)r["batch"] == "b1" && ((object[])r["records"]).Select(x => (string)O(x, "path")).SequenceEqual(new[] { "rep_b1_000.npy", "rep_b1_001.npy" }), "grab：文件名带批号");
+            Dictionary<string, string> first = Directory.GetFiles(dir).ToDictionary(f => f, Sha);
+            r = grab("b1", 2);
+            Check(!Ok(r) && Err(r).Contains("已经有了"), "同一批号再采：报错、不覆盖：" + Err(r));
+            Check(Directory.GetFiles(dir).Length == 4 && first.All(kv => File.Exists(kv.Key) && Sha(kv.Key) == kv.Value), "同一批号再采：第一批 4 个文件逐字节不变（sha256 相同）");
+            // 半路失败：第 1 帧的目标已经有人占着 → 报错；这一批已写的第 0 帧删掉，占着的那个文件不动
+            string junk = Path.Combine(dir, "rep_b2_001.npy");
+            File.WriteAllText(junk, "junk");
+            r = grab("b2", 3);
+            Check(!Ok(r) && !File.Exists(Path.Combine(dir, "rep_b2_000.npy")) && !File.Exists(Path.Combine(dir, "rep_b2_000.txt")) && File.ReadAllText(junk) == "junk" && !File.Exists(Path.Combine(dir, "rep_b2_002.npy"))
+                  && Directory.GetFiles(dir, "*.part").Length == 0, "半路失败：删掉这一批已写的，不碰别人的文件，不留 .part");
+            Check(first.All(kv => File.Exists(kv.Key) && Sha(kv.Key) == kv.Value), "半路失败：第一批仍逐字节不变");
+            Dictionary<string, object> a = grab(null, 1), b = grab(null, 1);
+            Check(Ok(a) && Ok(b) && (string)a["batch"] != (string)b["batch"] && File.Exists(Path.Combine(dir, (string)O(((object[])a["records"])[0], "path"))) && File.Exists(Path.Combine(dir, (string)O(((object[])b["records"])[0], "path"))),
+                "不给批号：两次同名 grab 各生成一个批号，两批都在（" + (Ok(a) ? (string)a["batch"] : Err(a)) + "、" + (Ok(b) ? (string)b["batch"] : Err(b)) + "）");
+            Check(!Ok(grab("a/b", 1)), "批号带路径分隔符：拒收");
+        }
+        finally { Clean(dir); }
+    }
+
+    // 取消：读线程当场收 cancel、不回行；正在采的在帧与帧之间停、删掉这一批；cancel 之前排着的开头就回「已取消」；不漏到 cancel 之后的请求
+    static void Cancel()
+    {
+        string dir = TempDir("cancel");
+        try
+        {
+            Send(serve, D("cmd", "cancel"));
+            Check(Ok(Rq(D("cmd", "status"))), "空闲时的 cancel：不回行，也不取消之后的请求");
+            Send(serve, SlowGrab(dir, "slow", "c1"));
+            Send(serve, Shot("preview", 40));
+            int written = WaitFiles(dir, 2);
+            var sw = Stopwatch.StartNew();
+            Send(serve, D("cmd", "cancel"));
+            Dictionary<string, object> r1 = Recv(serve);
+            double ms = sw.Elapsed.TotalMilliseconds;
+            Dictionary<string, object> r2 = Recv(serve);
+            Check(written >= 2 && Cancelled(r1) && ms < 1000, "cancel：正在采的 grab（已写 " + written + " 帧）" + ms.ToString("0") + " ms 内回「已取消」");
+            Check(Cancelled(r2), "cancel 之前就排着的 preview：开头就回「已取消」");
+            Check(NoData(dir), "取消的这一批：已写的 .npy / .txt 都删了，不留 .part");
+            Check(Ok(Rq(Shot("preview", 40))), "取消之后照常能采（cancel 不漏到之后的请求）");
+        }
+        finally { Clean(dir); }
+    }
+
+    // 已经配置过时换 25 MHz（向导确认后的受控切换），再换回来
+    static void Reconfigure()
+    {
+        Dictionary<string, object> r = Rq(Probe(2));
+        Check(Ok(r) && N(r, "fs_hz") == 25e6 && (int)r["point_factor"] == 2, "再 configure：point_factor 2 → 25 MHz");
+        r = Rq(D("cmd", "status"));
+        Check(Ok(r) && N(r, "fs_hz") == 25e6 && (int)O(r["locked"], "point_factor") == 2 && (int)O(O(O(r["checks"], "window"), "expected"), "device_point_factor") == 4, "status：锁定 25 MHz，读回检查按 PointFactor 4");
+        r = Rq(D("cmd", "window", "t_s", new object[] { 0, 160e-6 }));
+        Check(Ok(r) && (bool)r["fits"] && N(r, "fs_hz") == 25e6, "window：不给 point_factor 时用已配置的 25 MHz");
+        r = Rq(Shot("preview", 40, 0, 160e-6));
+        Check(Ok(r) && N(r, "dt_s") == 4e-8 && ((object[])r["ascan"]).Length == 4001, "25 MHz：160 µs 窗 4001 点、40 ns 一个采样：" + Err(r));
+        r = Rq(Shot("preview", 40, 0, 4095 / 25e6));
+        Check(!Ok(r) && Err(r).Contains("4095"), "25 MHz 下也是最多 4095 点");
+        r = Rq(Probe(1));
+        Check(Ok(r) && N(r, "fs_hz") == Fs && Ok(Rq(Shot("preview", 40))), "换回 50 MHz 照常能采");
     }
 
     static double GatePeak(double gain, double start = 0, double range = 40e-6)
@@ -285,7 +607,7 @@ static class GrabTests
     // 原地重复帧差分估的噪声 rms ≈ noise_input_rms·10^(G/20)（ADC 噪声、量化只占百分之一二）
     static void Noise()
     {
-        string dir = Path.Combine(Path.GetTempPath(), "undt_grab_noise_" + Process.GetCurrentProcess().Id);
+        string dir = TempDir("noise");
         try
         {
             Dictionary<string, object> q = Shot("grab", 46);
@@ -296,7 +618,7 @@ static class GrabTests
             Check(Math.Abs(got / want - 1) < 0.1, "帧间差分噪底 " + got.ToString("0.00") + " 计数，应为 " + want.ToString("0.00") + "（±10 %）");
             Check(Ok(r) && N(r["metrics"], "frame_corr_min") < 0.9, "只有噪声的门：帧间相关低");
         }
-        finally { if (Directory.Exists(dir)) Directory.Delete(dir, true); }
+        finally { Clean(dir); }
     }
 
     // 鬼波场景（上一次发射的回波晚 20 µs / PRF 倍数再出现）：PRF 减半（prf_scale = 0.5）后那个回波挪走，真回波不动
@@ -333,7 +655,7 @@ static class GrabTests
         Check(!Ok(Rq(D("cmd", "nonsense"))) && !Ok(Rq(D("x", 1))), "不认识的命令、没有 cmd：报错");
         serve.StandardInput.WriteLine("{not json");
         serve.StandardInput.Flush();
-        Check(!Ok((Dictionary<string, object>)Js.DeserializeObject(serve.StandardOutput.ReadLine())), "请求不是 JSON：报错");
+        Check(!Ok(Recv(serve)), "请求不是 JSON：报错");
         Dictionary<string, object> q = Shot("grab", 30);
         q["dir"] = Path.GetTempPath(); q["name"] = "a\\b";
         Check(!Ok(Rq(q)), "grab 的 name 带路径分隔符：拒收");
@@ -343,11 +665,64 @@ static class GrabTests
         Check(Ok(Rq(D("cmd", "status"))) && !serve.HasExited, "出错之后进程还在、还能用");
     }
 
-    // 关 stdin（父进程退出时管道也是这样断的）：3 s 内自己退出，不留僵尸进程
-    static void ExitOnEof()
+    // 关 stdin（父进程退出时管道也是这样断的）：正在采的回「已取消」、删掉这一批，3 s 内退出（退出码 0），不留僵尸进程
+    static void ExitOnEof(bool mock)
     {
-        serve.StandardInput.Close();
-        bool exited = serve.WaitForExit(3000);
-        Check(exited && serve.ExitCode == 0, "关 stdin 后 3 s 内退出（退出码 0）");
+        string dir = TempDir("eof");
+        try
+        {
+            if (mock) { Send(serve, SlowGrab(dir, "eof")); WaitFiles(dir, 1); }
+            serve.StandardInput.Close();
+            if (mock) Check(Cancelled(Recv(serve)), "stdin 关了：正在采的 grab 回「已取消」");
+            bool exited = serve.WaitForExit(3000);
+            Check(exited && serve.ExitCode == 0, "关 stdin 后 3 s 内退出（退出码 0）");
+            if (mock) Check(NoData(dir), "stdin 关了：这一批已写的文件删了");
+        }
+        finally { Clean(dir); }
+    }
+
+    // 单独一个进程：quit 也取消正在采的，再按顺序回 bye、退出
+    static void Quit()
+    {
+        string dir = TempDir("quit");
+        Process p = Start("--mock serve");
+        try
+        {
+            Check(Ok(Rq(Scene(), p)) && Ok(Rq(Probe(1), p)), "quit：新进程配置好");
+            Send(p, SlowGrab(dir, "q"));
+            WaitFiles(dir, 1);
+            var sw = Stopwatch.StartNew();
+            Send(p, D("cmd", "quit"));
+            Dictionary<string, object> r1 = Recv(p), r2 = Recv(p);
+            bool exited = p.WaitForExit(3000);
+            Check(Cancelled(r1) && r2.ContainsKey("bye") && (bool)r2["bye"] && exited && p.ExitCode == 0 && NoData(dir),
+                "quit：正在采的 grab 回「已取消」，再回 {bye:true}，" + sw.ElapsedMilliseconds + " ms 内退出（退出码 0），这一批删了");
+        }
+        finally { if (!p.HasExited) p.Kill(); Clean(dir); }
+    }
+
+    // --parent：父进程没了 = 取消正在采的、关发射、退出
+    static void ParentGone()
+    {
+        string dir = TempDir("parent");
+        Process parent = Start("--mock serve"), p = null;   // 「父进程」：一个空等 stdin 的 TpacGrab
+        try
+        {
+            p = Start("--mock --parent " + parent.Id + " serve");
+            Check(Ok(Rq(Scene(), p)) && Ok(Rq(Probe(1), p)), "--parent：新进程配置好");
+            Send(p, SlowGrab(dir, "p"));
+            WaitFiles(dir, 1);
+            var sw = Stopwatch.StartNew();
+            parent.Kill();
+            Dictionary<string, object> r = Recv(p);
+            bool exited = p.WaitForExit(3000);
+            Check(Cancelled(r) && exited && NoData(dir), "--parent：父进程没了，正在采的 grab 回「已取消」、这一批删了，" + sw.ElapsedMilliseconds + " ms 内退出");
+        }
+        finally
+        {
+            if (!parent.HasExited) parent.Kill();
+            if (p != null && !p.HasExited) p.Kill();
+            Clean(dir);
+        }
     }
 }

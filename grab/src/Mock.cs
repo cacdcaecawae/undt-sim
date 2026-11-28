@@ -1,12 +1,15 @@
 // --mock：用 bin\undt.dll 当「真机」的可编程合成源。确定性部分（缺陷、底面、晶粒散斑）调 undt_compute_v4 的标定线性幅值模式，
 // 真谱 S(f) 当整链复谱句柄传进去，所以数据和 Python 黄金模型是同一套物理（标定拟合能在 mock 数据上闭环）；
-// 逐帧只加噪声、量化、削波。场景（真谱、材料、试块）可编程：scene 请求或 --scene 文件，不给时用 DefaultScene。
+// 逐帧只加噪声、量化、削波。场景（真谱、材料、试块）可编程：scene 请求或 --scene 文件，不给时用 DefaultScene；
+// 场景的 checks（{键: "mismatch"|"unsupported"}）强制读回检查的状态，向导和测试拿它演拒采；shot.mock.frame_time_s 模拟设备出帧的节拍（测取消用）。
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace TpacGrab
@@ -39,6 +42,7 @@ namespace TpacGrab
         IntPtr ctx, spec;
         readonly Dictionary<string, float[]> cache = new Dictionary<string, float[]>();
         long frameNo;
+        double lastStart, lastRange = 20e-6;   // 「设备里」现在的窗：同真机，configure 写 0 / 20 µs，之后是最近一次采集的
 
         public MockSource(string sceneJson)
         {
@@ -53,7 +57,7 @@ namespace TpacGrab
 
         public Dictionary<string, object> Connect(string address, string hardware)
         {
-            return new Dictionary<string, object> { { "hardware", "OEMPAmini" }, { "serial", "MOCK" }, { "elements", 128 }, { "sdk_version", "mock (undt.dll)" }, { "simulated", true } };
+            return new Dictionary<string, object> { { "hardware", "OEMPAmini" }, { "serial", "MOCK" }, { "elements", 128 }, { "aperture", PwSetup.MaxRx }, { "sdk_version", "mock (undt.dll)" }, { "simulated", true } };
         }
 
         /// <summary>换场景（scene 请求）：先整份校验，不合格报错、原场景不动。</summary>
@@ -69,30 +73,53 @@ namespace TpacGrab
                 Material(mats, Json.Str(kv.Value, "material"));
                 Flaws(kv.Value, kv.Key);
             }
+            object ck = Json.Get(s, "checks");
+            if (ck != null && !(ck is Dictionary<string, object> cd && cd.All(kv => Readback.Keys.Contains(kv.Key) && Readback.States.Contains(kv.Value as string))))
+                throw new ArgumentException("场景的 checks：键只认 " + string.Join("、", Readback.Keys) + "，值只认 " + string.Join(" / ", Readback.States));
             scene = s;
             cache.Clear();
-            if (cfg != null) BuildSpectrum();
+            if (cfg != null) BuildSpectrum(cfg);
         }
 
         public void Configure(GrabConfig c)
         {
-            cfg = c;
+            cfg = null;
             cache.Clear();
-            BuildSpectrum();
+            lastStart = 0; lastRange = 20e-6;
+            BuildSpectrum(c);
+            cfg = c;
         }
 
+        /// <summary>同真机的七项、同样的 value / expected 形状；读回就是设置（confirmed、source = mock），场景的 checks 可以强制成 mismatch / unsupported。</summary>
         public Dictionary<string, object> Checks()
         {
-            Func<Dictionary<string, object>> ok = () => new Dictionary<string, object> { { "ok", true }, { "source", "mock" } };
-            return new Dictionary<string, object> { { "tgc_off", ok() }, { "averaging_off", ok() }, { "raw_rf", ok() }, { "ctfm_tx1", ok() } };
+            if (cfg == null) throw new InvalidOperationException("先 configure");
+            var p = new PwSetup { Elements = cfg.NEl, ElementOffset = cfg.FirstElement, PointFactor = cfg.PointFactor, Start = lastStart, Range = lastRange };
+            int first, last;
+            p.GroupRange(0, out first, out last);
+            var want = new Dictionary<string, object>
+            {
+                { "tgc_off", false }, { "averaging_off", false },
+                { "raw_rf", new Dictionary<string, object> { { "rectification", "csSigned" }, { "compression", "csDecimation" } } },
+                { "ctfm_tx1", new Dictionary<string, object> { { "fmc", true }, { "cycles", p.CycleCount }, { "tx_elements", Enumerable.Range(0, p.CycleCount).Select(c => cfg.FirstElement + c / p.CyclesPerAngle).ToArray() } } },
+                { "rx_aperture", new Dictionary<string, object> { { "count", last - first + 1 }, { "first", cfg.FirstElement + first }, { "last", cfg.FirstElement + last }, { "aperture_max", PwSetup.MaxRx } } },
+                { "window", Readback.Window(p.Start, p.Range, p.Points + 1, 2 * p.PointFactor) },
+                { "high_voltage_v", cfg.VoltageV },
+            };
+            object forced = Json.Get(scene, "checks");
+            return want.ToDictionary(kv => kv.Key, kv =>
+            {
+                string st = Json.Str(forced, kv.Key) ?? "confirmed";
+                return (object)Readback.Item(st, st == "confirmed" ? kv.Value : null, kv.Value, "mock", st == "confirmed" ? "mock：读回就是设置" : "mock：场景强制 " + st);
+            });
         }
 
         double Truth(string k, double dflt) { return Json.Num(Json.Get(scene, "truth"), k, dflt); }
 
         // 真谱 S(f) = counts_per_unit·exp(−(f − f0_true)²/2σ²)·(1 + ripple·cos(2πf/1.5 MHz))·e^{+i2πf·delay}（e^{-iωt} 约定：延时 ↔ 正相位）
-        void BuildSpectrum()
+        void BuildSpectrum(GrabConfig c)
         {
-            double f0 = Truth("f0_scale", 1) * cfg.F0, sig = Truth("bw", cfg.Bw) * f0 / (2 * Math.Sqrt(2 * Math.Log(2)));
+            double f0 = Truth("f0_scale", 1) * c.F0, sig = Truth("bw", c.Bw) * f0 / (2 * Math.Sqrt(2 * Math.Log(2)));
             double delay = Truth("delay_s", 0), ripple = Truth("ripple", 0), cpu = Truth("counts_per_unit", 1);
             int n = 1001;
             double[] f = new double[n], re = new double[n], im = new double[n];
@@ -221,6 +248,13 @@ namespace TpacGrab
             double fs = cfg.Fs, G = shot.GainAnalog + shot.GainDigital;
             int points = (int)Math.Round(shot.Range * fs) + 1, k0 = (int)Math.Round(shot.Start * fs), n = cfg.NEl;
             int seed = (int)Truth("seed", 1);
+            double frameTime = Json.Num(shot.Mock, "frame_time_s", 0);
+            if (!(frameTime >= 0 && frameTime <= 10)) throw new ArgumentException("mock.frame_time_s 要在 0–10 s");
+            // 同真机：设置「写进设备」、读回，有 mismatch 不开发射
+            lastStart = shot.Start; lastRange = shot.Range;
+            Dictionary<string, object> checks = Checks();
+            string bad = Readback.Mismatch(checks);
+            if (bad != null) throw new InvalidOperationException("设备读回和设置不符，不开发射：" + bad);
             // 可编程的故障：延迟窗对时偏差（只在 start > 0 时）、增益步进误差（每 6 dB 多出这么多）
             int i0 = k0 + (k0 > 0 ? (int)Truth("timing_error_samples", 0) : 0);
             float[] det = Deterministic(id, sps[id], Json.Num(shot.Mock, "x_m", 0), Json.Num(shot.Mock, "y_m", 0), i0, points, shot.PrfScale);
@@ -232,6 +266,14 @@ namespace TpacGrab
             double sigma = Math.Sqrt(Math.Pow(Truth("noise_input_rms", 0) * Math.Pow(10, G / 20), 2) + Math.Pow(Truth("adc_noise_rms", 0), 2));
             for (int m = 0; m < frames; m++)
             {
+                // 设备出帧的节拍：分成 ≤ 50 ms 的小段睡，每段看一次取消（同真机等帧时的 0.1 s）
+                for (var sw = Stopwatch.StartNew(); ; )
+                {
+                    shot.ThrowIfCancelled();
+                    double left = frameTime * 1e3 - sw.ElapsedMilliseconds;
+                    if (left <= 0) break;
+                    Thread.Sleep((int)Math.Min(50, Math.Ceiling(left)));
+                }
                 long no = ++frameNo;
                 var data = new short[det.Length];
                 Parallel.For(0, n, rx =>
@@ -248,7 +290,7 @@ namespace TpacGrab
                 sink(new GrabFrame
                 {
                     N = n, Samples = points, T0 = k0 / fs, Dt = 1 / fs, GainAnalog = shot.GainAnalog, GainDigital = shot.GainDigital, GainReadback = true,
-                    Data = data, Seq = no, Hardware = "OEMPAmini", Serial = "MOCK", Simulated = true, EffectiveBits = 14,
+                    Data = data, Seq = no, Hardware = "OEMPAmini", Serial = "MOCK", Simulated = true, EffectiveBits = 14, Checks = checks,
                 });
             }
         }

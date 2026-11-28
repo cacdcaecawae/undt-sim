@@ -1,6 +1,6 @@
 // 从 F:\我的工作\TPAC\software\src\Sdk\PwCapture.cs 移植（真机 td-test-2 的 mini 64:128 上跑通的版本）。改动只有：命名空间；
 // 子孔径（PwSetup.ElementOffset）：回调里的绝对阵元号减去它再拼帧，换遍的 SetFMCElement 加上它；Start 加 pulse 参数
-// （false = 只写设置、读回、不开发射：configure 时先把设置写进设备给 status 读回用）；读回的接收范围先落到局部变量（消 CS0420）。
+// （false = 只写设置、读回、不开发射：调用方读回核对过设置再调 Pulse 开发射，或调 Stop 收尾）；读回的接收范围先落到局部变量（消 CS0420）。
 // 其余（含实测结论的注释）原样。
 // 原文件头：
 // 平面波采集（SDK 这一侧）：设置写进设备 → 锁里读回 → 开发射 → 回调里按（角度 = cycle / 每个角度的 cycle 数，接收阵元号）拼帧（PwAssembler）
@@ -23,6 +23,7 @@ namespace TpacGrab.Sdk
     public sealed class PwCapture
     {
         volatile PwAssembler armed;
+        PwSetup armedSetup;
         PwAssembler last;                 // 停了以后诊断还能看
         volatile int cyclesPerAngle = 1, elementOffset;
         volatile bool fmcOn;   // 读回的 FMC 开关（0x0203 回调里没有 bFullMatrixCapture）
@@ -125,8 +126,18 @@ namespace TpacGrab.Sdk
             switchError = null;
             stopping = false;
             last = asm;
+            armedSetup = setup;
             armed = asm;
-            if (!pulse) return shape;   // armed 留着：调用方接着调 Stop 收尾
+            if (pulse) await Pulse(s);   // pulse = false：armed 留着，调用方接着调 Pulse 或 Stop
+            return shape;
+        }
+
+        /// <summary>开发射（Start(pulse: false) 之后，调用方读回核对过设置再调）。开不了时 Stop 再报错。</summary>
+        public async Task Pulse(DeviceSession s)
+        {
+            PwAssembler asm = armed;
+            PwSetup setup = armedSetup;
+            if (asm == null) throw new InvalidOperationException("还没 Start，不能开发射");
             try { await s.Run(d => DeviceSession.Check(d.GetSWDevice().EnablePulser(true), "开发射")); }
             catch { await Stop(s); throw; }
             if (asm.Passes > 1)
@@ -134,7 +145,6 @@ namespace TpacGrab.Sdk
                 switcher = new Thread(() => Switch(s, setup, asm)) { IsBackground = true, Name = "换遍" };
                 switcher.Start();
             }
-            return shape;
         }
 
         // 换遍线程：等第 k 遍齐了（看只增不减的完成次数），换下一遍。出错就停下不换，记在 Status 里（采集线程等不到帧会超时报出来）
