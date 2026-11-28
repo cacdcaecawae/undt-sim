@@ -1,16 +1,17 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:undt:calibration:undtset:1",
-  "title": "UNDT 实验数据集清单 .undtset.json（v3 第 10.1 节）",
-  "description": "三级结构：records（文件与采集配置）→ acquisition_groups（安装 mount_id / 母材位置 position_id）→ observations（物理孔或母材位置的观测，带 role 与 split）。同一采集组 = 同一安装、同一位置，组里的多条记录就是原地重复帧；拿起重放换 mount_id，平移采新母材换 position_id。留出单位是物理孔 / 位置观测而不是文件。单位 SI，路径相对清单所在目录。只用关键字子集 type / const / enum / minimum / exclusiveMinimum / minLength / pattern / items / minItems / maxItems / properties / required / additionalProperties / $ref。",
+  "$id": "urn:undt:calibration:undtset:2",
+  "title": "UNDT 实验数据集清单 .undtset.json（契约 v2）",
+  "description": "三级结构：records（文件与采集配置）→ acquisition_groups（试块 specimen_id、材料 material_id、安装 mount_id、位置 position_id）→ observations（物理特征的观测，带 role 与 split）。同一采集组 = 同一安装、同一位置，组里的多条记录就是原地重复帧（inplace：求随机噪底）；同一 feature_id 在不同 mount_id 的采集组上的多条观测是重耦合重复（remount：求耦合不确定度，定验收门限）。留出单位是物理特征（孔 / 位置），不是文件。系统量（整链复谱、系统零点、各增益档噪底）与材料量（声速、衰减、晶粒）分开：每个采集组指向 materials 里的一种材料，setup.reference_material_id 是参考试块的材料（标系统用），setup.target_material_id 是档案发布的材料（缺省 = 参考材料，即同批一步标定）。单位 SI，时间相对触发时刻，路径相对清单所在目录。只用关键字子集 type / const / enum / minimum / exclusiveMinimum / minLength / pattern / items / minItems / maxItems / properties / required / additionalProperties / $ref。",
   "type": "object",
-  "required": ["schema_version", "dataset_id", "setup", "records", "acquisition_groups", "observations"],
+  "required": ["schema_version", "dataset_id", "setup", "materials", "records", "acquisition_groups", "observations"],
   "additionalProperties": false,
   "properties": {
-    "schema_version": {"const": "undtset/1"},
+    "schema_version": {"const": "undtset/2"},
     "dataset_id": {"type": "string", "minLength": 1},
     "description": {"type": "string"},
     "setup": {"$ref": "#/$defs/setup"},
+    "materials": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/material"}},
     "acceptance": {"$ref": "#/$defs/acceptance"},
     "records": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/record"}},
     "acquisition_groups": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/group"}},
@@ -20,18 +21,18 @@
     "number_pair": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
     "setup": {
       "type": "object",
-      "description": "实验配置：探头、楔块、手册名义材料（声速已知，衰减为手册值，同时是公平基线的材料）、波型、参考增益与读法。",
-      "required": ["probe", "wedge", "material", "mode", "ref_gain_db"],
+      "description": "实验配置（系统侧）：探头、楔块、波型、参考增益与读法；材料在 materials 里。",
+      "required": ["probe", "wedge", "mode", "ref_gain_db", "reference_material_id"],
       "additionalProperties": false,
       "properties": {
         "profile_id": {"type": "string", "minLength": 1},
+        "system_id": {"type": "string", "minLength": 1, "description": "探头 + 仪器 + 激励这套系统的标识；缺省 = probe_id@instrument。"},
         "probe_id": {"type": "string", "minLength": 1},
         "instrument": {"type": "string"},
         "excitation": {"type": "string"},
-        "material_batch": {"type": "string"},
         "probe": {
           "type": "object",
-          "description": "undt.probe.WedgeArray 的字段（SI；wedge_deg 为度）。",
+          "description": "undt.probe.WedgeArray 的字段（SI；wedge_deg 为度）。平底孔（fbh）是三维圆盘，要求 elevation > 0。",
           "required": ["n_el", "pitch", "width", "f0", "bw", "wedge_deg", "height", "x_center"],
           "properties": {
             "n_el": {"type": "integer", "minimum": 1},
@@ -48,7 +49,44 @@
           }
         },
         "wedge": {"type": ["object", "null"], "description": "楔块 undt.materials.Material（流体近似）；接触式为 null。"},
-        "material": {
+        "mode": {"enum": ["L", "T"]},
+        "ref_gain_db": {"type": "number"},
+        "reference_material_id": {"type": "string", "minLength": 1},
+        "target_material_id": {"type": "string", "minLength": 1},
+        "thickness_m": {"type": "number", "exclusiveMinimum": 0},
+        "fix_n": {"type": ["number", "null"], "description": "衰减频率指数先验（如 1 / 2 / 4）；null = 一起拟合（辨识不了时按 2.0）。"},
+        "reading": {
+          "type": "object",
+          "description": "孔幅值读法：缺陷中心 ±box 框、step_m 网格上 TFM 包络最大值，再在峰附近 ±0.6 mm、0.1 mm 细读。box 默认按时间域自适应：半宽 = c/2 · max(k_pulse / (bw·f0), 到时不确定度)，到时不确定度来自声速 / 零点标定（没标时按 velocity_rel_unc × 到时）；给了 box_m 就固定用它。",
+          "additionalProperties": false,
+          "properties": {
+            "box_m": {"type": "number", "exclusiveMinimum": 0},
+            "step_m": {"type": "number", "exclusiveMinimum": 0},
+            "k_pulse": {"type": "number", "exclusiveMinimum": 0},
+            "velocity_rel_unc": {"type": "number", "minimum": 0}
+          }
+        },
+        "grain": {
+          "type": "object",
+          "description": "晶粒模型：随机种子、ROI 像素网格、每 λ² 散射体数、参考强度 η0（1/m）。",
+          "properties": {
+            "seeds": {"type": "array", "items": {"type": "integer"}, "minItems": 1},
+            "step_m": {"type": "number", "exclusiveMinimum": 0},
+            "per_cell": {"type": "number", "exclusiveMinimum": 0},
+            "eta0_per_m": {"type": "number", "exclusiveMinimum": 0}
+          }
+        }
+      }
+    },
+    "material": {
+      "type": "object",
+      "description": "一种材料（一个批次 / 热处理状态）：nominal 是手册名义值（声速、衰减的初值，也是公平基线的材料）。",
+      "required": ["material_id", "nominal"],
+      "additionalProperties": false,
+      "properties": {
+        "material_id": {"type": "string", "minLength": 1},
+        "batch": {"type": "string"},
+        "nominal": {
           "type": "object",
           "description": "undt.materials.Material 的字段；att_l / att_t 为 f_ref 处 dB/mm。",
           "required": ["name", "rho", "cl", "ct"],
@@ -63,41 +101,24 @@
             "att_n": {"type": "number", "exclusiveMinimum": 0},
             "dispersion": {"type": "boolean"}
           }
-        },
-        "mode": {"enum": ["L", "T"]},
-        "ref_gain_db": {"type": "number"},
-        "thickness_m": {"type": "number", "exclusiveMinimum": 0},
-        "fix_n": {"type": ["number", "null"], "description": "衰减频率指数先验；null = 一起拟合（辨识不了时按 2.0）。"},
-        "reading": {
-          "type": "object",
-          "description": "孔幅值读法：缺陷中心 ±box_m 框、step_m 网格上 TFM 包络最大值，再在峰附近 ±0.6 mm、0.1 mm 细读。",
-          "properties": {"box_m": {"type": "number", "exclusiveMinimum": 0}, "step_m": {"type": "number", "exclusiveMinimum": 0}}
-        },
-        "grain": {
-          "type": "object",
-          "description": "晶粒模型：随机种子、ROI 像素网格、每 λ² 散射体数、参考强度 η0（1/m）。",
-          "properties": {
-            "seeds": {"type": "array", "items": {"type": "integer"}, "minItems": 1},
-            "step_m": {"type": "number", "exclusiveMinimum": 0},
-            "per_cell": {"type": "number", "exclusiveMinimum": 0},
-            "eta0_per_m": {"type": "number", "exclusiveMinimum": 0}
-          }
         }
       }
     },
     "acceptance": {
       "type": "object",
-      "description": "解盲前写定的工程可接受绝对误差（dB）：孔幅值 20 lg(A_pred/A_meas)、背景功率 10 lg(P_pred/P_meas)。",
-      "required": ["hole_amplitude_db", "background_power_db"],
+      "description": "解盲前写定的验收规则（dB）。默认门限 = max(下限, k_remount × 拟合集重耦合散差)：拟合自回放用 fit_floor_db（默认 2.0），留出盲测的孔幅值 20 lg(A_pred/A_meas) 和背景功率 10 lg(P_pred/P_meas) 用 holdout_floor_db（默认 3.0），k_remount 默认 2。hole_amplitude_db / background_power_db 给了就直接用（清单覆写）。",
       "additionalProperties": false,
       "properties": {
+        "fit_floor_db": {"type": "number", "exclusiveMinimum": 0},
+        "holdout_floor_db": {"type": "number", "exclusiveMinimum": 0},
+        "k_remount": {"type": "number", "minimum": 0},
         "hole_amplitude_db": {"type": "number", "exclusiveMinimum": 0},
         "background_power_db": {"type": "number", "exclusiveMinimum": 0}
       }
     },
     "gain": {
       "type": "object",
-      "description": "增益与来源；单帧 .mat / .npy 不记增益时 source = operator_log（操作记录）或 unknown，绝不默认 0 dB。",
+      "description": "增益与来源；文件头不记增益时 source = operator_log（操作记录）或 unknown，绝不默认 0 dB。记录的总增益 gain_db = 模拟 + 数字。",
       "required": ["value_db", "source"],
       "additionalProperties": false,
       "properties": {
@@ -129,7 +150,7 @@
             "offset_verified": {"type": "boolean", "description": "uint16 偏移二进制已用能区分 Tx/Rx 的已知样本核实（否则不许减 2^(B−1)）。"}
           }
         },
-        "axis_order": {"enum": ["pastudio"], "description": "PaStudio 原生布局（.mat sensor_data (采样, 发射, 接收)；.npy/.bin (接收, 发射, 采样)），undt.pastudio 解成 (发射, 接收, 采样)。"},
+        "axis_order": {"enum": ["pastudio"], "description": "PaStudio / TpacGrab 原生布局（.mat sensor_data (采样, 发射, 接收)；.npy/.bin (接收, 发射, 采样)），undt.pastudio 解成 (发射, 接收, 采样)。"},
         "tx_rx_map": {
           "type": "object",
           "required": ["kind"],
@@ -140,7 +161,7 @@
           }
         },
         "fs_hz": {"type": "number", "exclusiveMinimum": 0},
-        "t_first_sample_s": {"type": "number", "description": "首样本相对触发时刻（PaStudio sim.t0 = A 扫起点 + 时间零点）。"},
+        "t_first_sample_s": {"type": "number", "description": "采集窗起点：首样本相对触发时刻（= A 扫起点 Start + 时间零点）。延迟开窗的数据 > 0，直接拟合，不补零。"},
         "gain_analog_db": {"$ref": "#/$defs/gain"},
         "gain_digital_db": {"$ref": "#/$defs/gain"},
         "filter": {"type": ["string", "object"]},
@@ -156,12 +177,12 @@
     },
     "group": {
       "type": "object",
-      "required": ["group_id", "specimen_id", "material_batch", "mount_id", "position_id"],
+      "required": ["group_id", "specimen_id", "material_id", "mount_id", "position_id"],
       "additionalProperties": false,
       "properties": {
         "group_id": {"type": "string", "minLength": 1},
         "specimen_id": {"type": "string", "minLength": 1},
-        "material_batch": {"type": "string", "minLength": 1},
+        "material_id": {"type": ["string", "null"], "description": "这块试块的材料（materials 里的编号）；对空采集为 null。"},
         "mount_id": {"type": "string", "minLength": 1},
         "position_id": {"type": "string", "minLength": 1},
         "pose": {"type": ["string", "object"]}
@@ -169,35 +190,41 @@
     },
     "observation": {
       "type": "object",
+      "description": "role：air 对空诊断；noise 原地重复帧求这档增益的 RF 噪底；linearity 同一回波几档增益（同一 feature_id 的几条观测）；timing 同一回波两个采集窗起点（同一 feature_id 的两条观测）；velocity 已知声程的反射体到时（标声速和系统零点）；attenuation / reference / hole / background 同 v1。",
       "required": ["observation_id", "feature_id", "role", "split", "group_id", "feature"],
       "additionalProperties": false,
       "properties": {
         "observation_id": {"type": "string", "minLength": 1},
         "feature_id": {"type": "string", "minLength": 1},
-        "role": {"enum": ["air", "attenuation", "reference", "hole", "background"]},
+        "role": {"enum": ["air", "noise", "linearity", "timing", "velocity", "attenuation", "reference", "hole", "background"]},
         "split": {"enum": ["fit", "qc", "holdout"]},
         "group_id": {"type": "string", "minLength": 1},
+        "repeat": {"enum": ["inplace", "remount"], "description": "inplace（默认）：这条观测的多条记录是同一安装的原地重复帧；remount：它是同一 feature_id 的又一次重耦合（另一个 mount_id）。"},
         "records": {"type": "array", "items": {"type": "string"}, "minItems": 1, "description": "默认是采集组里的全部记录。"},
         "feature": {"$ref": "#/$defs/feature"},
-        "gate_s": {"$ref": "#/$defs/number_pair"},
+        "gate_s": {"$ref": "#/$defs/number_pair", "description": "时间门 [t_a, t_b]（相对触发）：同一个门同时加在实测和仿真预测上，把模型外的到达波（侧壁、台阶、多次底波）挡在外面；缺省时由预测到时 + 脉宽自动生成。削波只在门内判。"},
         "channels": {"type": "array", "items": {"type": "integer", "minimum": 0}}
       }
     },
     "feature": {
       "type": "object",
+      "description": "sdh 横通孔；fbh 平底孔（三维圆盘，引擎的 DiscFBH）；backwall 平行底面；plane 垂直声轴的平面反射体（台阶面、底面，只用到时）；roi 母材背景框；echo 任意稳定回波（只用门）；air 对空。",
       "required": ["kind"],
       "additionalProperties": false,
       "properties": {
-        "kind": {"enum": ["sdh", "fbh", "backwall", "roi", "air"]},
+        "kind": {"enum": ["sdh", "fbh", "backwall", "plane", "roi", "echo", "air"]},
         "center_m": {"$ref": "#/$defs/number_pair"},
         "radius_m": {"type": "number", "exclusiveMinimum": 0},
         "diameter_m": {"type": "number", "exclusiveMinimum": 0},
         "angle_deg": {"type": "number"},
+        "y_center_m": {"type": "number", "description": "fbh 圆盘中心相对探头的出平面位置（默认 0）。"},
         "thickness_m": {"type": "number", "exclusiveMinimum": 0},
+        "depth_m": {"type": "number", "exclusiveMinimum": 0, "description": "plane：反射面深度。"},
+        "sidewall_e_m": {"type": "number", "exclusiveMinimum": 0, "description": "声轴到最近侧壁的距离：只用来算最早侧壁波到时 Δt = (√(z² + 4e²) − z)/c 的护栏线（自动门收在它之前，显式门越线告警）；侧壁波本身不建模。"},
         "orders": {"type": "array", "items": {"type": "integer", "minimum": 1}, "minItems": 1},
         "interface": {
           "type": "object",
-          "description": "独立表征的接触界面往返反射 |R_top·R_bot|(f)（v3 第 5.2 节 B1b）。",
+          "description": "独立表征的接触界面往返反射 |R_top·R_bot|(f)。",
           "required": ["f_hz", "r_abs"],
           "additionalProperties": false,
           "properties": {

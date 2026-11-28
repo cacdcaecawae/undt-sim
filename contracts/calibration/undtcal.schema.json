@@ -1,10 +1,10 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:undt:calibration:undtcal:1",
-  "title": "UNDT 自包含标定档案 .undtcal.json（v3 第 10.2 节）",
-  "description": "六个分组 identity / acquisition / chain_response / material_background / amplitude_reference / scope_evidence，各带 status。参数项一律 {estimate, value_used, source, status, sigma}：辨识不了时 estimate = null、value_used 为正演实际用的值（n 为 2.0、source = fixed_prior）。chain_response 是直接替换名义谱的最终双程整链物理相量 S_cal（e^{-iωt}），不是待乘的修正量。语义约束（频率严格递增、数组等长、状态与取值一致、validated ⇔ 盲测全部通过）由 undt.undtcal.check_undtcal 校验。只用关键字子集 type / const / enum / minimum / exclusiveMinimum / minLength / pattern / items / minItems / maxItems / properties / required / additionalProperties / $ref。",
+  "$id": "urn:undt:calibration:undtcal:2",
+  "title": "UNDT 自包含标定档案 .undtcal.json（契约 v2）",
+  "description": "四节：identity / system / material / scope_evidence。system 随探头和仪器走（采集配置、整链复谱 G0·S(f)、系统零点、各增益档噪底、参考幅值、体检结果），material 随工件走（声速、频变衰减、等效晶粒散斑）；两节各带独立编号和 SHA-256（节内容去掉 sha256 字段后按规范化 JSON——键排序、紧凑分隔、UTF-8——算），同一个 system 可以配另一批材料的 material。参数项一律 {estimate, value_used, source, status, sigma}：辨识不了时 estimate = null、value_used 为正演实际用的值（source = fixed_prior）。chain_response 是直接替换名义谱的最终双程整链物理相量 S_cal（e^{-iωt}），不是待乘的修正量；系统零点已经在它的线性相位里，t_zero 只作记录和到时核对，正演不另加。语义约束（频率严格递增、数组等长、状态与取值一致、节哈希相符、validated ⇔ 盲测全部通过且体检没有不合格项）由 undt.undtcal.check_undtcal 校验。只用关键字子集 type / const / enum / minimum / exclusiveMinimum / minLength / pattern / items / minItems / maxItems / properties / required / additionalProperties / $ref。",
   "type": "object",
-  "required": ["identity", "acquisition", "chain_response", "material_background", "amplitude_reference", "scope_evidence"],
+  "required": ["identity", "system", "material", "scope_evidence"],
   "additionalProperties": false,
   "properties": {
     "identity": {
@@ -12,7 +12,7 @@
       "required": ["schema_version", "profile_id", "tool_version", "model_contract_id", "required_features", "status"],
       "additionalProperties": false,
       "properties": {
-        "schema_version": {"const": "undtcal/1"},
+        "schema_version": {"const": "undtcal/2"},
         "profile_id": {"type": "string", "minLength": 1},
         "tool_version": {"type": "string", "minLength": 1},
         "model_contract_id": {"type": "string", "minLength": 1, "description": "物理归一化版本：测量模型、相量约定、共轭出口。"},
@@ -27,100 +27,162 @@
         "status": {"$ref": "#/$defs/release"}
       }
     },
-    "acquisition": {
+    "system": {
       "type": "object",
-      "required": ["instrument", "probe_id", "probe", "wedge", "excitation", "filter", "fs_hz", "time_zero", "gain_analog_db",
-                   "gain_digital_db", "ref_gain_db", "tcg_on_rf", "averaging", "channel_mask", "status"],
+      "required": ["system_id", "sha256", "acquisition", "chain_response", "noise", "amplitude_reference", "checks", "status"],
       "additionalProperties": false,
       "properties": {
-        "instrument": {"type": "string"},
-        "probe_id": {"type": "string", "minLength": 1},
-        "probe": {"type": "object", "required": ["n_el", "pitch", "width", "f0", "bw", "wedge_deg", "height", "x_center"]},
-        "wedge": {"type": ["object", "null"]},
-        "excitation": {"type": "string"},
-        "filter": {"type": ["string", "object"]},
-        "fs_hz": {"type": "number", "exclusiveMinimum": 0},
-        "time_zero": {"type": "string"},
-        "gain_analog_db": {"type": "number"},
-        "gain_digital_db": {"type": "number"},
-        "ref_gain_db": {"type": "number"},
-        "tcg_on_rf": {"const": false},
-        "averaging": {
+        "system_id": {"type": "string", "minLength": 1},
+        "sha256": {"$ref": "#/$defs/sha256"},
+        "acquisition": {
           "type": "object",
-          "required": ["count", "mode"],
-          "properties": {"count": {"type": "integer", "minimum": 1}, "mode": {"enum": ["none", "block", "moving"]}}
+          "required": ["instrument", "probe_id", "probe", "wedge", "excitation", "filter", "fs_hz", "time_zero", "t_zero_s", "gain_analog_db",
+                       "gain_digital_db", "ref_gain_db", "tcg_on_rf", "averaging", "channel_mask", "status"],
+          "additionalProperties": false,
+          "properties": {
+            "instrument": {"type": "string"},
+            "probe_id": {"type": "string", "minLength": 1},
+            "probe": {"type": "object", "required": ["n_el", "pitch", "width", "f0", "bw", "wedge_deg", "height", "x_center"]},
+            "wedge": {"type": ["object", "null"]},
+            "excitation": {"type": "string"},
+            "filter": {"type": ["string", "object"]},
+            "fs_hz": {"type": "number", "exclusiveMinimum": 0},
+            "time_zero": {"type": "string"},
+            "t_zero_s": {"$ref": "#/$defs/param", "description": "系统零点（含脉冲包络群延时）：已知声程反射体的到时回归 t = t0 + L/c 的截距（value_used 是平面类反射体的；by_kind 给各类反射体各自的截距——零点含脉冲包络群延时，随反射体的频率加权略有不同）。已含在 chain_response 的线性相位里，正演不另加。"},
+            "gain_analog_db": {"type": "number"},
+            "gain_digital_db": {"type": "number"},
+            "ref_gain_db": {"type": "number"},
+            "tcg_on_rf": {"const": false},
+            "averaging": {
+              "type": "object",
+              "required": ["count", "mode"],
+              "properties": {"count": {"type": "integer", "minimum": 1}, "mode": {"enum": ["none", "block", "moving"]}}
+            },
+            "channel_mask": {"type": "array", "minItems": 1, "items": {"type": "array", "items": {"enum": [0, 1]}}},
+            "status": {"$ref": "#/$defs/status"}
+          }
         },
-        "channel_mask": {"type": "array", "minItems": 1, "items": {"type": "array", "items": {"enum": [0, 1]}}},
+        "chain_response": {
+          "type": "object",
+          "required": ["kind", "f_hz", "re", "im", "phasor_convention", "reference_time_s", "fft_normalization", "fs_hz", "n_t", "band_hz",
+                       "interpolation", "interp_delay_s", "status"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": {"const": "full_two_way_chain"},
+            "f_hz": {"$ref": "#/$defs/numbers"},
+            "re": {"$ref": "#/$defs/numbers"},
+            "im": {"$ref": "#/$defs/numbers"},
+            "phasor_convention": {"const": "exp(-i*omega*t)"},
+            "reference_time_s": {"type": "number"},
+            "fft_normalization": {"type": "string"},
+            "fs_hz": {"type": "number", "exclusiveMinimum": 0},
+            "n_t": {"type": "integer", "minimum": 2},
+            "band_hz": {"type": "array", "items": {"type": "number", "minimum": 0}, "minItems": 2, "maxItems": 2},
+            "interpolation": {"type": "string"},
+            "interp_delay_s": {"type": "number", "description": "只用于去线性相位后插值，不额外叠加传播延时。"},
+            "status": {"$ref": "#/$defs/status"}
+          }
+        },
+        "noise": {
+          "type": "object",
+          "description": "电子随机噪底。by_gain：各增益档原地重复帧差分的单帧 RF rms（那一档增益下的 ADC 计数；输入端噪声随增益变、量化噪声不变，所以分档存、查表用）。noise_rms_rf_equiv：仿真注入用的参考增益下等效白噪声输入（只注入一次），equiv_gain_db 是估它的那组数据的采集增益。",
+          "required": ["by_gain", "noise_rms_rf_equiv", "p_rand_img_single"],
+          "additionalProperties": false,
+          "properties": {
+            "by_gain": {"type": "array", "items": {
+              "type": "object",
+              "required": ["gain_db", "rms", "frames"],
+              "additionalProperties": false,
+              "properties": {"gain_db": {"type": "number"}, "rms": {"type": "number", "exclusiveMinimum": 0},
+                             "frames": {"type": "integer", "minimum": 2}, "n_samples": {"type": "integer", "minimum": 1}}}},
+            "equiv_gain_db": {"$ref": "#/$defs/number_or_null"},
+            "noise_rms_rf_equiv": {"$ref": "#/$defs/noise_item"},
+            "p_rand_img_single": {"$ref": "#/$defs/noise_item"}
+          }
+        },
+        "amplitude_reference": {
+          "type": "object",
+          "required": ["unit", "reference_id", "amplitude", "reading", "normalization", "fsh_mapping", "status"],
+          "additionalProperties": false,
+          "properties": {
+            "unit": {"enum": ["adc_count_at_ref_gain"]},
+            "reference_id": {"type": "string", "minLength": 1},
+            "material_id": {"type": "string"},
+            "feature": {"type": "object", "description": "参考反射体的几何（清单里的 feature 原样）：回放它应落在 0 dB。"},
+            "amplitude": {"type": "number", "exclusiveMinimum": 0, "description": "冻结的实测参考幅值（重耦合各次的平均）：实测参考 dB = 20 lg(A / amplitude)。"},
+            "reading": {"type": "object", "required": ["operator", "view", "box_m", "step_m"]},
+            "normalization": {"type": "string"},
+            "fsh_mapping": {"type": ["object", "null"], "description": "台架实测验证过的 %FSH 映射；未验证留 null，不从 ADC 位数猜。"},
+            "status": {"$ref": "#/$defs/status"}
+          }
+        },
+        "checks": {
+          "type": "object",
+          "description": "系统体检；没做的项为 null。任何一项 passed = false 时档案不能是 validated。",
+          "required": ["gain_linearity", "window_timing"],
+          "additionalProperties": false,
+          "properties": {
+            "gain_linearity": {"type": ["object", "null"], "required": ["passed", "steps"],
+                               "description": "同一回波几档增益：相邻两档幅值比 − 增益差（dB）、群延时偏移（采样）。"},
+            "window_timing": {"type": ["object", "null"], "required": ["passed", "lag_samples"],
+                              "description": "同一回波两个采集窗起点：换成绝对时间后的偏差（采样）。"}
+          }
+        },
         "status": {"$ref": "#/$defs/status"}
       }
     },
-    "chain_response": {
+    "material": {
       "type": "object",
-      "required": ["kind", "f_hz", "re", "im", "phasor_convention", "reference_time_s", "fft_normalization", "fs_hz", "n_t", "band_hz",
-                   "interpolation", "interp_delay_s", "status"],
+      "required": ["material_id", "sha256", "name", "material_batch", "rho", "velocity", "modes", "dispersion", "eta_eff_per_m",
+                   "batch_comparison", "status"],
       "additionalProperties": false,
       "properties": {
-        "kind": {"const": "full_two_way_chain"},
-        "f_hz": {"$ref": "#/$defs/numbers"},
-        "re": {"$ref": "#/$defs/numbers"},
-        "im": {"$ref": "#/$defs/numbers"},
-        "phasor_convention": {"const": "exp(-i*omega*t)"},
-        "reference_time_s": {"type": "number"},
-        "fft_normalization": {"type": "string"},
-        "fs_hz": {"type": "number", "exclusiveMinimum": 0},
-        "n_t": {"type": "integer", "minimum": 2},
-        "band_hz": {"type": "array", "items": {"type": "number", "minimum": 0}, "minItems": 2, "maxItems": 2},
-        "interpolation": {"type": "string"},
-        "interp_delay_s": {"type": "number", "description": "只用于去线性相位后插值，不额外叠加传播延时。"},
-        "status": {"$ref": "#/$defs/status"}
-      }
-    },
-    "material_background": {
-      "type": "object",
-      "required": ["material_batch", "modes", "dispersion", "eta_eff_per_m", "p_rand_img_single", "noise_rms_rf_equiv", "status"],
-      "additionalProperties": false,
-      "properties": {
+        "material_id": {"type": "string", "minLength": 1},
+        "sha256": {"$ref": "#/$defs/sha256"},
+        "name": {"type": "string"},
         "material_batch": {"type": "string"},
+        "rho": {"type": "number", "exclusiveMinimum": 0},
+        "velocity": {
+          "type": "object",
+          "description": "各波型声速（m/s）：标了的 source = fit，没标的是手册值（fixed_prior）。",
+          "required": ["L"],
+          "additionalProperties": {"$ref": "#/$defs/param"}
+        },
         "modes": {"type": "object", "additionalProperties": {"$ref": "#/$defs/mode_params"}},
         "dispersion": {"type": "string"},
         "eta_eff_per_m": {"$ref": "#/$defs/eta"},
-        "p_rand_img_single": {"$ref": "#/$defs/noise_item"},
-        "noise_rms_rf_equiv": {"$ref": "#/$defs/noise_item"},
-        "status": {"$ref": "#/$defs/status"}
-      }
-    },
-    "amplitude_reference": {
-      "type": "object",
-      "required": ["unit", "reference_id", "amplitude", "reading", "normalization", "fsh_mapping", "status"],
-      "additionalProperties": false,
-      "properties": {
-        "unit": {"enum": ["adc_count_at_ref_gain"]},
-        "reference_id": {"type": "string", "minLength": 1},
-        "amplitude": {"type": "number", "exclusiveMinimum": 0, "description": "冻结的实测参考幅值：实测参考 dB = 20 lg(A / amplitude)。"},
-        "reading": {"type": "object", "required": ["operator", "view", "box_m", "step_m"]},
-        "normalization": {"type": "string"},
-        "fsh_mapping": {"type": ["object", "null"], "description": "台架实测验证过的 %FSH 映射；未验证留 null，不从 ADC 位数猜。"},
+        "batch_comparison": {
+          "type": ["object", "null"],
+          "description": "目标材料与参考试块材料的对比（两者不同才有）：声速、衰减的相对差和结论 consistent / different / undetermined。",
+          "required": ["reference_material_id", "verdict"]
+        },
         "status": {"$ref": "#/$defs/status"}
       }
     },
     "scope_evidence": {
       "type": "object",
-      "required": ["probe_id", "mode", "band_hz", "path_m", "angles_deg", "flaw_types", "imaging", "fit_ids", "holdout_ids", "results",
-                   "baseline", "acceptance", "n_samples", "interval_type", "manifest_sha256", "snapshot_sha256", "status"],
+      "required": ["probe_id", "mode", "band_hz", "path_m", "angles_deg", "flaw_types", "flaw_size_m", "imaging", "fit_ids", "holdout_ids",
+                   "results", "fit_results", "baseline", "acceptance", "n_samples", "interval_type", "manifest_sha256", "snapshot_sha256",
+                   "status"],
       "additionalProperties": false,
       "properties": {
         "probe_id": {"type": "string"},
         "mode": {"enum": ["L", "T"]},
         "band_hz": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
-        "path_m": {"type": "array", "items": {"type": "number", "minimum": 0}, "minItems": 2, "maxItems": 2},
+        "path_m": {"type": "array", "items": {"type": "number", "minimum": 0}, "minItems": 2, "maxItems": 2,
+                   "description": "实测覆盖的工件内往返声程范围（采集窗和反射体深度决定）：仿真这个范围以外的缺陷是外推。"},
         "angles_deg": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
         "flaw_types": {"type": "array", "items": {"type": "string"}},
+        "flaw_size_m": {"type": ["array", "null"], "items": {"type": "number", "minimum": 0}, "minItems": 2, "maxItems": 2,
+                        "description": "实测过的孔类反射体直径范围 [最小, 最大]；比最小的还小是外推。"},
         "imaging": {"type": "object", "required": ["kind", "view"]},
         "fit_ids": {"type": "array", "items": {"type": "string"}},
         "holdout_ids": {"type": "array", "items": {"type": "string"}},
         "results": {"type": "array", "items": {"$ref": "#/$defs/result"}},
+        "fit_results": {"type": "array", "items": {"$ref": "#/$defs/result"}, "description": "拟合集孔类特征的自回放（冻结参数预测 vs 实测）：参考孔应在 0 dB 附近。"},
         "baseline": {"type": "object", "required": ["material", "gain", "background_power"]},
-        "acceptance": {"type": "object", "required": ["hole_amplitude_db", "background_power_db"]},
+        "acceptance": {"type": "object", "required": ["fit_tolerance_db", "hole_amplitude_db", "background_power_db"],
+                       "description": "解盲前定下的门限：max(下限, k_remount × 重耦合散差 remount_sd_db)，或清单覆写的值。"},
         "n_samples": {"type": "object"},
         "interval_type": {"type": "string"},
         "manifest_sha256": {"$ref": "#/$defs/sha256"},
@@ -131,7 +193,7 @@
   },
   "$defs": {
     "status": {"enum": ["identified", "fixed_prior", "below_detection", "clutter_contaminated", "not_identified", "apparent_only"]},
-    "release": {"enum": ["validated", "research_only"], "description": "首轮留出盲测全部在门限里才是 validated；否则 research_only（照样可存）。"},
+    "release": {"enum": ["validated", "research_only"], "description": "首轮留出盲测全部在门限里、系统体检没有不合格项才是 validated；否则 research_only（照样可存）。"},
     "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
     "numbers": {"type": "array", "items": {"type": "number"}, "minItems": 2},
     "number_or_null": {"type": ["number", "null"]},
@@ -155,7 +217,7 @@
         "f_ref_hz": {"type": "number", "exclusiveMinimum": 0},
         "n": {"$ref": "#/$defs/param"},
         "method": {"enum": ["handbook", "stepped_first_echo", "known_interface", "single_plate_multi_echo", "spectral_ratio",
-                            "amplitude_approx", "joint"]},
+                            "amplitude_approx", "joint", "calibrated_single_echo"]},
         "reusable": {"type": "boolean", "description": "能否写入可复用材料库：只有 identified 的衰减可以。"}
       }
     },
@@ -203,7 +265,7 @@
         "predicted": {"$ref": "#/$defs/number_or_null"},
         "baseline": {"$ref": "#/$defs/number_or_null"},
         "error_db": {"type": "number"},
-        "baseline_error_db": {"type": "number"},
+        "baseline_error_db": {"type": ["number", "null"]},
         "tolerance_db": {"$ref": "#/$defs/number_or_null"},
         "passed": {"type": ["boolean", "null"]}
       }

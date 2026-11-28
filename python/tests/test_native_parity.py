@@ -1028,3 +1028,30 @@ def test_calibrated_fmc_cache_keys_on_handle_id(lib, backends):
             assert _native(lib, ctx, job)["res"].fmc_ms > 0, be
         finally:
             lib.undt_destroy(ctx)
+
+
+def test_calibration_disc_fbh_matches_native(lib, backends, monkeypatch):
+    """标定内核的平底孔（undtcal._flaw：三维圆盘 DiscFBH）与 undt.dll 的 UNDT_FLAW_FBH 是同一个模型：拟合用的正演 = 引擎回放。
+    接触式纵波、声轴上 Φ3 深 30 mm。引擎给了板厚会多算经底面的跳跃声路（约 20 µs 才到），所以只比 15 µs 之前的直达回波。"""
+    import undt.engine as E
+    from undt import undtcal
+    from undt.forward import simulate_fmc
+    seen, real = {}, E.simulate_fmc
+    monkeypatch.setattr(E, "simulate_fmc", lambda *a, **k: seen.update(a=a, k=k) or real(*a, **k))
+    job = _contact(mode="tfm", backwall=False, part=dict(T=60e-3), grid=dict(x=[-0.01, 0.01], z=[25e-3, 35e-3], step=0.5e-3),
+                   flaws=[dict(type="fbh", center=[0.0, 0.03], diameter=3e-3, angle_deg=0.0, y_center=CONTACT["probe"]["y"])])
+    r, img = _python(Engine(), job)
+    probe, wedge, part, _, flaws, wave, fs, n_t = seen["a"][:8]
+    fl = undtcal._flaw(dict(kind="fbh", center_m=[0.0, 0.03], diameter_m=3e-3))
+    assert wedge is None and wave == "L" and type(flaws[0]) is type(fl) and (flaws[0].center, flaws[0].diameter) == (fl.center, fl.diameter)
+    t0 = seen["k"].get("t0", 0.0)
+    cal = simulate_fmc(probe, None, part, None, [fl], "L", fs, n_t, t0=t0)       # 标定内核的调用方式：没有板厚、y = y_center = 0
+    k = int((15e-6 - t0) * fs)
+    assert np.abs(cal[..., :k]).max() > 0.5 * np.abs(cal).max()
+    for be in backends:
+        ctx, _ = _ctx(lib, be)
+        try:
+            nat = _native(lib, ctx, job)
+            assert _relerr(nat["fmc"][..., :k], cal[..., :k]) < TOL and _relerr(nat["image"], img) < TOL
+        finally:
+            lib.undt_destroy(ctx)

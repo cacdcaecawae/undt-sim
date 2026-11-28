@@ -1,81 +1,1053 @@
 {
- "schema_version": "undtset/1",
- "dataset_id": "golden-minimal",
- "description": "最小自检黄金样例（只做结构与语义校验；文件不随样例提供，SHA-256 是占位）：对空 qc、单板底面回波、参考孔所在位置原地 2 帧（同时是背景位置）、另一背景位置 2 帧、留出位置上的盲孔与盲背景。",
+ "schema_version": "undtset/2",
+ "dataset_id": "golden-blocks-A",
+ "description": "合成自洽的平底孔块组（examples/make_golden_calibration.py）；数据文件不随样例入库。",
  "setup": {
-  "profile_id": "golden-minimal-L",
+  "profile_id": "golden-blocks-A",
+  "system_id": "16el-5MHz-contact@synthetic",
   "probe_id": "16el-5MHz-contact",
-  "instrument": "OEMPAmax",
-  "excitation": "negative square 100 ns",
-  "material_batch": "steel-batch-A",
-  "probe": {"n_el": 16, "pitch": 0.0006, "width": 0.0005, "f0": 5000000.0, "bw": 0.7, "wedge_deg": 0.0, "height": 0.0, "x_center": 0.0},
+  "instrument": "synthetic",
+  "excitation": "synthetic",
+  "probe": {
+   "n_el": 16,
+   "pitch": 0.0006,
+   "width": 0.0005,
+   "f0": 5000000.0,
+   "bw": 0.7,
+   "wedge_deg": 0.0,
+   "height": 0.0,
+   "x_center": 0.0,
+   "n_seg": 1,
+   "elevation": 0.01,
+   "miller_pursey": true
+  },
   "wedge": null,
-  "material": {"name": "steel", "rho": 7850.0, "cl": 5920.0, "ct": 3240.0, "att_l": 0.01, "att_t": 0.0, "f_ref": 5000000.0, "att_n": 2.0},
   "mode": "L",
-  "ref_gain_db": 0.0,
-  "thickness_m": 0.03,
+  "ref_gain_db": 30.0,
+  "reference_material_id": "A",
   "fix_n": 2.0,
-  "reading": {"box_m": 0.004, "step_m": 0.0002},
-  "grain": {"seeds": [0, 1, 2, 3], "step_m": 0.00025, "per_cell": 2, "eta0_per_m": 1.0}
+  "reading": {
+   "step_m": 0.0002
+  }
  },
- "acceptance": {"hole_amplitude_db": 1.0, "background_power_db": 1.5},
+ "materials": [
+  {
+   "material_id": "A",
+   "batch": "heat-A",
+   "nominal": {
+    "name": "steel",
+    "rho": 7850.0,
+    "cl": 5920.0,
+    "ct": 3240.0,
+    "att_l": 0.01,
+    "att_t": 0.0,
+    "f_ref": 5000000.0,
+    "att_n": 2.0,
+    "dispersion": true
+   }
+  }
+ ],
  "records": [
-  {"record_id": "air", "group_id": "g-air", "path": "air.npy", "sha256": "0000000000000000000000000000000000000000000000000000000000000001",
-   "format": "pastudio_npy", "format_version": 1, "frames": [0, 0], "encoding": {"dtype": "int16", "effective_bits": 14}, "axis_order": "pastudio",
-   "tx_rx_map": {"kind": "ctfm_single_element", "tx_first": 0}, "fs_hz": 25000000.0, "t_first_sample_s": 0.0,
-   "gain_analog_db": {"value_db": 18.0, "source": "operator_log"}, "gain_digital_db": {"value_db": 0.0, "source": "operator_log"},
-   "filter": "none", "tcg_on_rf": false, "averaging": {"count": 1, "mode": "none"}},
-  {"record_id": "bw", "group_id": "g-bw", "path": "backwall.npy", "sha256": "0000000000000000000000000000000000000000000000000000000000000002",
-   "format": "pastudio_npy", "format_version": 1, "frames": [0, 0], "encoding": {"dtype": "int16", "effective_bits": 14}, "axis_order": "pastudio",
-   "tx_rx_map": {"kind": "ctfm_single_element", "tx_first": 0}, "fs_hz": 25000000.0, "t_first_sample_s": 0.0,
-   "gain_analog_db": {"value_db": -6.0, "source": "operator_log"}, "gain_digital_db": {"value_db": 0.0, "source": "operator_log"},
-   "filter": "none", "tcg_on_rf": false, "averaging": {"count": 1, "mode": "none"}},
-  {"record_id": "ref-0", "group_id": "g-ref", "path": "ref_0.npy", "sha256": "0000000000000000000000000000000000000000000000000000000000000003",
-   "format": "pastudio_npy", "format_version": 1, "frames": [0, 0], "encoding": {"dtype": "int16", "effective_bits": 14}, "axis_order": "pastudio",
-   "tx_rx_map": {"kind": "ctfm_single_element", "tx_first": 0}, "fs_hz": 25000000.0, "t_first_sample_s": 0.0,
-   "gain_analog_db": {"value_db": 0.0, "source": "operator_log"}, "gain_digital_db": {"value_db": 0.0, "source": "operator_log"},
-   "filter": "none", "tcg_on_rf": false, "averaging": {"count": 1, "mode": "none"}},
-  {"record_id": "ref-1", "group_id": "g-ref", "path": "ref_1.npy", "sha256": "0000000000000000000000000000000000000000000000000000000000000004",
-   "format": "pastudio_npy", "format_version": 1, "frames": [0, 0], "encoding": {"dtype": "int16", "effective_bits": 14}, "axis_order": "pastudio",
-   "tx_rx_map": {"kind": "ctfm_single_element", "tx_first": 0}, "fs_hz": 25000000.0, "t_first_sample_s": 0.0,
-   "gain_analog_db": {"value_db": 0.0, "source": "operator_log"}, "gain_digital_db": {"value_db": 0.0, "source": "operator_log"},
-   "filter": "none", "tcg_on_rf": false, "averaging": {"count": 1, "mode": "none"}},
-  {"record_id": "bg1-0", "group_id": "g-bg1", "path": "bg1_0.npy", "sha256": "0000000000000000000000000000000000000000000000000000000000000005",
-   "format": "pastudio_npy", "format_version": 1, "frames": [0, 0], "encoding": {"dtype": "int16", "effective_bits": 14}, "axis_order": "pastudio",
-   "tx_rx_map": {"kind": "ctfm_single_element", "tx_first": 0}, "fs_hz": 25000000.0, "t_first_sample_s": 0.0,
-   "gain_analog_db": {"value_db": 0.0, "source": "operator_log"}, "gain_digital_db": {"value_db": 0.0, "source": "operator_log"},
-   "filter": "none", "tcg_on_rf": false, "averaging": {"count": 1, "mode": "none"}},
-  {"record_id": "bg1-1", "group_id": "g-bg1", "path": "bg1_1.npy", "sha256": "0000000000000000000000000000000000000000000000000000000000000006",
-   "format": "pastudio_npy", "format_version": 1, "frames": [0, 0], "encoding": {"dtype": "int16", "effective_bits": 14}, "axis_order": "pastudio",
-   "tx_rx_map": {"kind": "ctfm_single_element", "tx_first": 0}, "fs_hz": 25000000.0, "t_first_sample_s": 0.0,
-   "gain_analog_db": {"value_db": 0.0, "source": "operator_log"}, "gain_digital_db": {"value_db": 0.0, "source": "operator_log"},
-   "filter": "none", "tcg_on_rf": false, "averaging": {"count": 1, "mode": "none"}},
-  {"record_id": "hold-0", "group_id": "g-hold", "path": "hold_0.npy", "sha256": "0000000000000000000000000000000000000000000000000000000000000007",
-   "format": "pastudio_npy", "format_version": 1, "frames": [0, 0], "encoding": {"dtype": "int16", "effective_bits": 14}, "axis_order": "pastudio",
-   "tx_rx_map": {"kind": "ctfm_single_element", "tx_first": 0}, "fs_hz": 25000000.0, "t_first_sample_s": 0.0,
-   "gain_analog_db": {"value_db": 6.0, "source": "operator_log"}, "gain_digital_db": {"value_db": 0.0, "source": "operator_log"},
-   "filter": "none", "tcg_on_rf": false, "averaging": {"count": 1, "mode": "none"}}
+  {
+   "record_id": "A0-fbh_0",
+   "group_id": "A0-fbh",
+   "path": "A0-fbh_0.npy",
+   "sha256": "31d95bd76a2776901353b14c866b9a39834c6d17547de1a8ebef696cce837059",
+   "format": "pastudio_npy",
+   "format_version": 1,
+   "frames": [
+    0,
+    0
+   ],
+   "encoding": {
+    "dtype": "int16",
+    "effective_bits": 14
+   },
+   "axis_order": "pastudio",
+   "tx_rx_map": {
+    "kind": "ctfm_single_element",
+    "tx_first": 0
+   },
+   "fs_hz": 25000000.0,
+   "t_first_sample_s": 3.88e-06,
+   "gain_analog_db": {
+    "value_db": 30.0,
+    "source": "file_header"
+   },
+   "gain_digital_db": {
+    "value_db": 0.0,
+    "source": "file_header"
+   },
+   "filter": "none",
+   "tcg_on_rf": false,
+   "averaging": {
+    "count": 1,
+    "mode": "none"
+   }
+  },
+  {
+   "record_id": "A0-fbh_1",
+   "group_id": "A0-fbh",
+   "path": "A0-fbh_1.npy",
+   "sha256": "caa61f9d62b670196b432e138336f6c7d351f9e9232cf0e5780ba2e12333e421",
+   "format": "pastudio_npy",
+   "format_version": 1,
+   "frames": [
+    0,
+    0
+   ],
+   "encoding": {
+    "dtype": "int16",
+    "effective_bits": 14
+   },
+   "axis_order": "pastudio",
+   "tx_rx_map": {
+    "kind": "ctfm_single_element",
+    "tx_first": 0
+   },
+   "fs_hz": 25000000.0,
+   "t_first_sample_s": 3.88e-06,
+   "gain_analog_db": {
+    "value_db": 30.0,
+    "source": "file_header"
+   },
+   "gain_digital_db": {
+    "value_db": 0.0,
+    "source": "file_header"
+   },
+   "filter": "none",
+   "tcg_on_rf": false,
+   "averaging": {
+    "count": 1,
+    "mode": "none"
+   }
+  },
+  {
+   "record_id": "A0-step_0",
+   "group_id": "A0-step",
+   "path": "A0-step_0.npy",
+   "sha256": "15c93a6b73610fd0cbbb9a5366128e2ce785548f33dbd9bc8e1140dda62a990f",
+   "format": "pastudio_npy",
+   "format_version": 1,
+   "frames": [
+    0,
+    0
+   ],
+   "encoding": {
+    "dtype": "int16",
+    "effective_bits": 14
+   },
+   "axis_order": "pastudio",
+   "tx_rx_map": {
+    "kind": "ctfm_single_element",
+    "tx_first": 0
+   },
+   "fs_hz": 25000000.0,
+   "t_first_sample_s": 3.88e-06,
+   "gain_analog_db": {
+    "value_db": -6.0,
+    "source": "file_header"
+   },
+   "gain_digital_db": {
+    "value_db": 0.0,
+    "source": "file_header"
+   },
+   "filter": "none",
+   "tcg_on_rf": false,
+   "averaging": {
+    "count": 1,
+    "mode": "none"
+   }
+  },
+  {
+   "record_id": "A0-step_1",
+   "group_id": "A0-step",
+   "path": "A0-step_1.npy",
+   "sha256": "6855aaae906761e649ac5a826608c1a5ec3f505b43bdd8e3801c0bf50ba08e24",
+   "format": "pastudio_npy",
+   "format_version": 1,
+   "frames": [
+    0,
+    0
+   ],
+   "encoding": {
+    "dtype": "int16",
+    "effective_bits": 14
+   },
+   "axis_order": "pastudio",
+   "tx_rx_map": {
+    "kind": "ctfm_single_element",
+    "tx_first": 0
+   },
+   "fs_hz": 25000000.0,
+   "t_first_sample_s": 3.88e-06,
+   "gain_analog_db": {
+    "value_db": -6.0,
+    "source": "file_header"
+   },
+   "gain_digital_db": {
+    "value_db": 0.0,
+    "source": "file_header"
+   },
+   "filter": "none",
+   "tcg_on_rf": false,
+   "averaging": {
+    "count": 1,
+    "mode": "none"
+   }
+  },
+  {
+   "record_id": "A0-fbh-m1_0",
+   "group_id": "A0-fbh-m1",
+   "path": "A0-fbh-m1_0.npy",
+   "sha256": "e516fca33996ae8161a89224b6b89595d78cd1e60df6fb7a6d6be0aa7922fbb3",
+   "format": "pastudio_npy",
+   "format_version": 1,
+   "frames": [
+    0,
+    0
+   ],
+   "encoding": {
+    "dtype": "int16",
+    "effective_bits": 14
+   },
+   "axis_order": "pastudio",
+   "tx_rx_map": {
+    "kind": "ctfm_single_element",
+    "tx_first": 0
+   },
+   "fs_hz": 25000000.0,
+   "t_first_sample_s": 3.88e-06,
+   "gain_analog_db": {
+    "value_db": 30.0,
+    "source": "file_header"
+   },
+   "gain_digital_db": {
+    "value_db": 0.0,
+    "source": "file_header"
+   },
+   "filter": "none",
+   "tcg_on_rf": false,
+   "averaging": {
+    "count": 1,
+    "mode": "none"
+   }
+  },
+  {
+   "record_id": "A0-fbh-m2_0",
+   "group_id": "A0-fbh-m2",
+   "path": "A0-fbh-m2_0.npy",
+   "sha256": "782cb871a00bcd874cf306a1d31c99b2848f00c768efdd5ed65fb70a46005b7a",
+   "format": "pastudio_npy",
+   "format_version": 1,
+   "frames": [
+    0,
+    0
+   ],
+   "encoding": {
+    "dtype": "int16",
+    "effective_bits": 14
+   },
+   "axis_order": "pastudio",
+   "tx_rx_map": {
+    "kind": "ctfm_single_element",
+    "tx_first": 0
+   },
+   "fs_hz": 25000000.0,
+   "t_first_sample_s": 3.88e-06,
+   "gain_analog_db": {
+    "value_db": 30.0,
+    "source": "file_header"
+   },
+   "gain_digital_db": {
+    "value_db": 0.0,
+    "source": "file_header"
+   },
+   "filter": "none",
+   "tcg_on_rf": false,
+   "averaging": {
+    "count": 1,
+    "mode": "none"
+   }
+  },
+  {
+   "record_id": "lin-12_0",
+   "group_id": "lin-12",
+   "path": "lin-12_0.npy",
+   "sha256": "9714d2226805bc60f549de7e4d57f90af9d195ea1c8198ba0d7ebeb84f893c05",
+   "format": "pastudio_npy",
+   "format_version": 1,
+   "frames": [
+    0,
+    0
+   ],
+   "encoding": {
+    "dtype": "int16",
+    "effective_bits": 14
+   },
+   "axis_order": "pastudio",
+   "tx_rx_map": {
+    "kind": "ctfm_single_element",
+    "tx_first": 0
+   },
+   "fs_hz": 25000000.0,
+   "t_first_sample_s": 3.88e-06,
+   "gain_analog_db": {
+    "value_db": -12.0,
+    "source": "file_header"
+   },
+   "gain_digital_db": {
+    "value_db": 0.0,
+    "source": "file_header"
+   },
+   "filter": "none",
+   "tcg_on_rf": false,
+   "averaging": {
+    "count": 1,
+    "mode": "none"
+   }
+  },
+  {
+   "record_id": "lin+0_0",
+   "group_id": "lin+0",
+   "path": "lin+0_0.npy",
+   "sha256": "63fa3003018eba8400e7cfd1c47a02d595bb235b99ac4474978e90b33815ce82",
+   "format": "pastudio_npy",
+   "format_version": 1,
+   "frames": [
+    0,
+    0
+   ],
+   "encoding": {
+    "dtype": "int16",
+    "effective_bits": 14
+   },
+   "axis_order": "pastudio",
+   "tx_rx_map": {
+    "kind": "ctfm_single_element",
+    "tx_first": 0
+   },
+   "fs_hz": 25000000.0,
+   "t_first_sample_s": 3.88e-06,
+   "gain_analog_db": {
+    "value_db": 0.0,
+    "source": "file_header"
+   },
+   "gain_digital_db": {
+    "value_db": 0.0,
+    "source": "file_header"
+   },
+   "filter": "none",
+   "tcg_on_rf": false,
+   "averaging": {
+    "count": 1,
+    "mode": "none"
+   }
+  },
+  {
+   "record_id": "tim_0",
+   "group_id": "tim",
+   "path": "tim_0.npy",
+   "sha256": "a5d0b17b54a3649666bbd4d7facc0e09f2459c782005f005331988ad770f892b",
+   "format": "pastudio_npy",
+   "format_version": 1,
+   "frames": [
+    0,
+    0
+   ],
+   "encoding": {
+    "dtype": "int16",
+    "effective_bits": 14
+   },
+   "axis_order": "pastudio",
+   "tx_rx_map": {
+    "kind": "ctfm_single_element",
+    "tx_first": 0
+   },
+   "fs_hz": 25000000.0,
+   "t_first_sample_s": 4.88e-06,
+   "gain_analog_db": {
+    "value_db": -6.0,
+    "source": "file_header"
+   },
+   "gain_digital_db": {
+    "value_db": 0.0,
+    "source": "file_header"
+   },
+   "filter": "none",
+   "tcg_on_rf": false,
+   "averaging": {
+    "count": 1,
+    "mode": "none"
+   }
+  },
+  {
+   "record_id": "A1-fbh_0",
+   "group_id": "A1-fbh",
+   "path": "A1-fbh_0.npy",
+   "sha256": "19358c8d14d0b712ea484524a3ac0635b03af867790e5ef7aeb487c555906533",
+   "format": "pastudio_npy",
+   "format_version": 1,
+   "frames": [
+    0,
+    0
+   ],
+   "encoding": {
+    "dtype": "int16",
+    "effective_bits": 14
+   },
+   "axis_order": "pastudio",
+   "tx_rx_map": {
+    "kind": "ctfm_single_element",
+    "tx_first": 0
+   },
+   "fs_hz": 25000000.0,
+   "t_first_sample_s": 8.96e-06,
+   "gain_analog_db": {
+    "value_db": 30.0,
+    "source": "file_header"
+   },
+   "gain_digital_db": {
+    "value_db": 0.0,
+    "source": "file_header"
+   },
+   "filter": "none",
+   "tcg_on_rf": false,
+   "averaging": {
+    "count": 1,
+    "mode": "none"
+   }
+  },
+  {
+   "record_id": "A1-fbh_1",
+   "group_id": "A1-fbh",
+   "path": "A1-fbh_1.npy",
+   "sha256": "a9f1c00ccad3004fd95be9844a461ee6db451d287af90001f2b8285da50fd6b7",
+   "format": "pastudio_npy",
+   "format_version": 1,
+   "frames": [
+    0,
+    0
+   ],
+   "encoding": {
+    "dtype": "int16",
+    "effective_bits": 14
+   },
+   "axis_order": "pastudio",
+   "tx_rx_map": {
+    "kind": "ctfm_single_element",
+    "tx_first": 0
+   },
+   "fs_hz": 25000000.0,
+   "t_first_sample_s": 8.96e-06,
+   "gain_analog_db": {
+    "value_db": 30.0,
+    "source": "file_header"
+   },
+   "gain_digital_db": {
+    "value_db": 0.0,
+    "source": "file_header"
+   },
+   "filter": "none",
+   "tcg_on_rf": false,
+   "averaging": {
+    "count": 1,
+    "mode": "none"
+   }
+  },
+  {
+   "record_id": "A1-step_0",
+   "group_id": "A1-step",
+   "path": "A1-step_0.npy",
+   "sha256": "3c3c3bbd6560ddc50ea662a97681a78d47dc30fe11088a41a1bb150bff3f2313",
+   "format": "pastudio_npy",
+   "format_version": 1,
+   "frames": [
+    0,
+    0
+   ],
+   "encoding": {
+    "dtype": "int16",
+    "effective_bits": 14
+   },
+   "axis_order": "pastudio",
+   "tx_rx_map": {
+    "kind": "ctfm_single_element",
+    "tx_first": 0
+   },
+   "fs_hz": 25000000.0,
+   "t_first_sample_s": 8.96e-06,
+   "gain_analog_db": {
+    "value_db": -6.0,
+    "source": "file_header"
+   },
+   "gain_digital_db": {
+    "value_db": 0.0,
+    "source": "file_header"
+   },
+   "filter": "none",
+   "tcg_on_rf": false,
+   "averaging": {
+    "count": 1,
+    "mode": "none"
+   }
+  },
+  {
+   "record_id": "A2-fbh_0",
+   "group_id": "A2-fbh",
+   "path": "A2-fbh_0.npy",
+   "sha256": "531705202f2a80b771c35afcb8102a21fa58ae0e87b90a12820235779fccb019",
+   "format": "pastudio_npy",
+   "format_version": 1,
+   "frames": [
+    0,
+    0
+   ],
+   "encoding": {
+    "dtype": "int16",
+    "effective_bits": 14
+   },
+   "axis_order": "pastudio",
+   "tx_rx_map": {
+    "kind": "ctfm_single_element",
+    "tx_first": 0
+   },
+   "fs_hz": 25000000.0,
+   "t_first_sample_s": 1.4040000000000001e-05,
+   "gain_analog_db": {
+    "value_db": 30.0,
+    "source": "file_header"
+   },
+   "gain_digital_db": {
+    "value_db": 0.0,
+    "source": "file_header"
+   },
+   "filter": "none",
+   "tcg_on_rf": false,
+   "averaging": {
+    "count": 1,
+    "mode": "none"
+   }
+  },
+  {
+   "record_id": "A2-fbh_1",
+   "group_id": "A2-fbh",
+   "path": "A2-fbh_1.npy",
+   "sha256": "7bfbb7058c47d3b0bd1bfb6a132da0d1b778b2d9e379b7644e6f199ed1fccd9f",
+   "format": "pastudio_npy",
+   "format_version": 1,
+   "frames": [
+    0,
+    0
+   ],
+   "encoding": {
+    "dtype": "int16",
+    "effective_bits": 14
+   },
+   "axis_order": "pastudio",
+   "tx_rx_map": {
+    "kind": "ctfm_single_element",
+    "tx_first": 0
+   },
+   "fs_hz": 25000000.0,
+   "t_first_sample_s": 1.4040000000000001e-05,
+   "gain_analog_db": {
+    "value_db": 30.0,
+    "source": "file_header"
+   },
+   "gain_digital_db": {
+    "value_db": 0.0,
+    "source": "file_header"
+   },
+   "filter": "none",
+   "tcg_on_rf": false,
+   "averaging": {
+    "count": 1,
+    "mode": "none"
+   }
+  },
+  {
+   "record_id": "A2-step_0",
+   "group_id": "A2-step",
+   "path": "A2-step_0.npy",
+   "sha256": "53c6a3fd326de1adcd357869be103593bb0157060ad5566a6187dab4e649bc5a",
+   "format": "pastudio_npy",
+   "format_version": 1,
+   "frames": [
+    0,
+    0
+   ],
+   "encoding": {
+    "dtype": "int16",
+    "effective_bits": 14
+   },
+   "axis_order": "pastudio",
+   "tx_rx_map": {
+    "kind": "ctfm_single_element",
+    "tx_first": 0
+   },
+   "fs_hz": 25000000.0,
+   "t_first_sample_s": 1.4040000000000001e-05,
+   "gain_analog_db": {
+    "value_db": -6.0,
+    "source": "file_header"
+   },
+   "gain_digital_db": {
+    "value_db": 0.0,
+    "source": "file_header"
+   },
+   "filter": "none",
+   "tcg_on_rf": false,
+   "averaging": {
+    "count": 1,
+    "mode": "none"
+   }
+  },
+  {
+   "record_id": "A3-fbh_0",
+   "group_id": "A3-fbh",
+   "path": "A3-fbh_0.npy",
+   "sha256": "e70e81ff071db6ac3037997cf08a8cd25ca4daac253cd4e1731dd63fd36debef",
+   "format": "pastudio_npy",
+   "format_version": 1,
+   "frames": [
+    0,
+    0
+   ],
+   "encoding": {
+    "dtype": "int16",
+    "effective_bits": 14
+   },
+   "axis_order": "pastudio",
+   "tx_rx_map": {
+    "kind": "ctfm_single_element",
+    "tx_first": 0
+   },
+   "fs_hz": 25000000.0,
+   "t_first_sample_s": 1.132e-05,
+   "gain_analog_db": {
+    "value_db": 36.0,
+    "source": "file_header"
+   },
+   "gain_digital_db": {
+    "value_db": 0.0,
+    "source": "file_header"
+   },
+   "filter": "none",
+   "tcg_on_rf": false,
+   "averaging": {
+    "count": 1,
+    "mode": "none"
+   }
+  },
+  {
+   "record_id": "A3-fbh_1",
+   "group_id": "A3-fbh",
+   "path": "A3-fbh_1.npy",
+   "sha256": "ab3c658b932f2564b196217b3a2c589ae00a0129362218ca6cbd9ef24c696326",
+   "format": "pastudio_npy",
+   "format_version": 1,
+   "frames": [
+    0,
+    0
+   ],
+   "encoding": {
+    "dtype": "int16",
+    "effective_bits": 14
+   },
+   "axis_order": "pastudio",
+   "tx_rx_map": {
+    "kind": "ctfm_single_element",
+    "tx_first": 0
+   },
+   "fs_hz": 25000000.0,
+   "t_first_sample_s": 1.132e-05,
+   "gain_analog_db": {
+    "value_db": 36.0,
+    "source": "file_header"
+   },
+   "gain_digital_db": {
+    "value_db": 0.0,
+    "source": "file_header"
+   },
+   "filter": "none",
+   "tcg_on_rf": false,
+   "averaging": {
+    "count": 1,
+    "mode": "none"
+   }
+  }
  ],
  "acquisition_groups": [
-  {"group_id": "g-air", "specimen_id": "air", "material_batch": "none", "mount_id": "m0", "position_id": "air"},
-  {"group_id": "g-bw", "specimen_id": "plate-30", "material_batch": "steel-batch-A", "mount_id": "m1", "position_id": "p-bw"},
-  {"group_id": "g-ref", "specimen_id": "block-A", "material_batch": "steel-batch-A", "mount_id": "m2", "position_id": "p0"},
-  {"group_id": "g-bg1", "specimen_id": "block-A", "material_batch": "steel-batch-A", "mount_id": "m2", "position_id": "p1"},
-  {"group_id": "g-hold", "specimen_id": "block-A", "material_batch": "steel-batch-A", "mount_id": "m3", "position_id": "p3"}
+  {
+   "group_id": "A0-fbh",
+   "specimen_id": "A0",
+   "material_id": "A",
+   "mount_id": "m0",
+   "position_id": "center"
+  },
+  {
+   "group_id": "A0-step",
+   "specimen_id": "A0",
+   "material_id": "A",
+   "mount_id": "m0",
+   "position_id": "center"
+  },
+  {
+   "group_id": "A0-fbh-m1",
+   "specimen_id": "A0",
+   "material_id": "A",
+   "mount_id": "m1",
+   "position_id": "center"
+  },
+  {
+   "group_id": "A0-fbh-m2",
+   "specimen_id": "A0",
+   "material_id": "A",
+   "mount_id": "m2",
+   "position_id": "center"
+  },
+  {
+   "group_id": "lin-12",
+   "specimen_id": "A0",
+   "material_id": "A",
+   "mount_id": "m0",
+   "position_id": "center"
+  },
+  {
+   "group_id": "lin+0",
+   "specimen_id": "A0",
+   "material_id": "A",
+   "mount_id": "m0",
+   "position_id": "center"
+  },
+  {
+   "group_id": "tim",
+   "specimen_id": "A0",
+   "material_id": "A",
+   "mount_id": "m0",
+   "position_id": "center"
+  },
+  {
+   "group_id": "A1-fbh",
+   "specimen_id": "A1",
+   "material_id": "A",
+   "mount_id": "m0",
+   "position_id": "center"
+  },
+  {
+   "group_id": "A1-step",
+   "specimen_id": "A1",
+   "material_id": "A",
+   "mount_id": "m0",
+   "position_id": "center"
+  },
+  {
+   "group_id": "A2-fbh",
+   "specimen_id": "A2",
+   "material_id": "A",
+   "mount_id": "m0",
+   "position_id": "center"
+  },
+  {
+   "group_id": "A2-step",
+   "specimen_id": "A2",
+   "material_id": "A",
+   "mount_id": "m0",
+   "position_id": "center"
+  },
+  {
+   "group_id": "A3-fbh",
+   "specimen_id": "A3",
+   "material_id": "A",
+   "mount_id": "m0",
+   "position_id": "center"
+  }
  ],
  "observations": [
-  {"observation_id": "o-air", "feature_id": "air", "role": "air", "split": "qc", "group_id": "g-air", "feature": {"kind": "air"}},
-  {"observation_id": "o-bw", "feature_id": "plate-30-bw", "role": "attenuation", "split": "fit", "group_id": "g-bw",
-   "feature": {"kind": "backwall", "thickness_m": 0.03, "orders": [1, 2]}},
-  {"observation_id": "o-ref", "feature_id": "sdh-ref", "role": "reference", "split": "fit", "group_id": "g-ref",
-   "feature": {"kind": "sdh", "center_m": [0.009, 0.018], "radius_m": 0.001}},
-  {"observation_id": "o-bg0", "feature_id": "roi-p0", "role": "background", "split": "fit", "group_id": "g-ref",
-   "feature": {"kind": "roi", "rois_m": [[-0.009, 0.004, 0.004, 0.014], [-0.009, 0.004, 0.015, 0.026]]}},
-  {"observation_id": "o-bg1", "feature_id": "roi-p1", "role": "background", "split": "fit", "group_id": "g-bg1",
-   "feature": {"kind": "roi", "rois_m": [[-0.009, 0.004, 0.004, 0.014], [-0.009, 0.004, 0.015, 0.026]]}},
-  {"observation_id": "o-hold-hole", "feature_id": "sdh-hold", "role": "hole", "split": "holdout", "group_id": "g-hold",
-   "feature": {"kind": "sdh", "center_m": [0.012, 0.024], "radius_m": 0.001}},
-  {"observation_id": "o-hold-bg", "feature_id": "roi-p3", "role": "background", "split": "holdout", "group_id": "g-hold",
-   "feature": {"kind": "roi", "rois_m": [[-0.009, 0.004, 0.015, 0.026]]}}
+  {
+   "observation_id": "o-A0-att",
+   "feature_id": "A0-fbh",
+   "role": "attenuation",
+   "split": "fit",
+   "group_id": "A0-fbh",
+   "feature": {
+    "kind": "fbh",
+    "center_m": [
+     0.0,
+     0.02
+    ],
+    "diameter_m": 0.003,
+    "sidewall_e_m": 0.012
+   }
+  },
+  {
+   "observation_id": "o-A0-vf",
+   "feature_id": "A0-fbh-t",
+   "role": "velocity",
+   "split": "fit",
+   "group_id": "A0-fbh",
+   "feature": {
+    "kind": "fbh",
+    "center_m": [
+     0.0,
+     0.02
+    ],
+    "diameter_m": 0.003,
+    "sidewall_e_m": 0.012
+   }
+  },
+  {
+   "observation_id": "o-A0-vs",
+   "feature_id": "A0-step-t",
+   "role": "velocity",
+   "split": "fit",
+   "group_id": "A0-step",
+   "feature": {
+    "kind": "plane",
+    "depth_m": 0.03
+   }
+  },
+  {
+   "observation_id": "o-ref",
+   "feature_id": "A0-ref",
+   "role": "reference",
+   "split": "fit",
+   "group_id": "A0-fbh",
+   "feature": {
+    "kind": "fbh",
+    "center_m": [
+     0.0,
+     0.02
+    ],
+    "diameter_m": 0.003,
+    "sidewall_e_m": 0.012
+   }
+  },
+  {
+   "observation_id": "o-ref-m1",
+   "feature_id": "A0-ref",
+   "role": "reference",
+   "split": "fit",
+   "group_id": "A0-fbh-m1",
+   "feature": {
+    "kind": "fbh",
+    "center_m": [
+     0.0,
+     0.02
+    ],
+    "diameter_m": 0.003,
+    "sidewall_e_m": 0.012
+   },
+   "repeat": "remount"
+  },
+  {
+   "observation_id": "o-ref-m2",
+   "feature_id": "A0-ref",
+   "role": "reference",
+   "split": "fit",
+   "group_id": "A0-fbh-m2",
+   "feature": {
+    "kind": "fbh",
+    "center_m": [
+     0.0,
+     0.02
+    ],
+    "diameter_m": 0.003,
+    "sidewall_e_m": 0.012
+   },
+   "repeat": "remount"
+  },
+  {
+   "observation_id": "o-noise-hi",
+   "feature_id": "noise-hi",
+   "role": "noise",
+   "split": "qc",
+   "group_id": "A0-fbh",
+   "feature": {
+    "kind": "echo"
+   },
+   "gate_s": [
+    3.88e-06,
+    5.88e-06
+   ]
+  },
+  {
+   "observation_id": "o-noise-lo",
+   "feature_id": "noise-lo",
+   "role": "noise",
+   "split": "qc",
+   "group_id": "A0-step",
+   "feature": {
+    "kind": "echo"
+   },
+   "gate_s": [
+    3.88e-06,
+    5.88e-06
+   ]
+  },
+  {
+   "observation_id": "o-lin-12",
+   "feature_id": "lin",
+   "role": "linearity",
+   "split": "qc",
+   "group_id": "lin-12",
+   "feature": {
+    "kind": "plane",
+    "depth_m": 0.03
+   }
+  },
+  {
+   "observation_id": "o-lin+0",
+   "feature_id": "lin",
+   "role": "linearity",
+   "split": "qc",
+   "group_id": "lin+0",
+   "feature": {
+    "kind": "plane",
+    "depth_m": 0.03
+   }
+  },
+  {
+   "observation_id": "o-lin-6",
+   "feature_id": "lin",
+   "role": "linearity",
+   "split": "qc",
+   "group_id": "A0-step",
+   "feature": {
+    "kind": "plane",
+    "depth_m": 0.03
+   },
+   "records": [
+    "A0-step_0"
+   ]
+  },
+  {
+   "observation_id": "o-tim-a",
+   "feature_id": "tim",
+   "role": "timing",
+   "split": "qc",
+   "group_id": "A0-step",
+   "feature": {
+    "kind": "plane",
+    "depth_m": 0.03
+   },
+   "records": [
+    "A0-step_0"
+   ]
+  },
+  {
+   "observation_id": "o-tim-b",
+   "feature_id": "tim",
+   "role": "timing",
+   "split": "qc",
+   "group_id": "tim",
+   "feature": {
+    "kind": "plane",
+    "depth_m": 0.03
+   }
+  },
+  {
+   "observation_id": "o-A1-att",
+   "feature_id": "A1-fbh",
+   "role": "attenuation",
+   "split": "fit",
+   "group_id": "A1-fbh",
+   "feature": {
+    "kind": "fbh",
+    "center_m": [
+     0.0,
+     0.035
+    ],
+    "diameter_m": 0.003,
+    "sidewall_e_m": 0.012
+   }
+  },
+  {
+   "observation_id": "o-A1-vf",
+   "feature_id": "A1-fbh-t",
+   "role": "velocity",
+   "split": "fit",
+   "group_id": "A1-fbh",
+   "feature": {
+    "kind": "fbh",
+    "center_m": [
+     0.0,
+     0.035
+    ],
+    "diameter_m": 0.003,
+    "sidewall_e_m": 0.012
+   }
+  },
+  {
+   "observation_id": "o-A1-vs",
+   "feature_id": "A1-step-t",
+   "role": "velocity",
+   "split": "fit",
+   "group_id": "A1-step",
+   "feature": {
+    "kind": "plane",
+    "depth_m": 0.045000000000000005
+   }
+  },
+  {
+   "observation_id": "o-A2-att",
+   "feature_id": "A2-fbh",
+   "role": "attenuation",
+   "split": "fit",
+   "group_id": "A2-fbh",
+   "feature": {
+    "kind": "fbh",
+    "center_m": [
+     0.0,
+     0.05
+    ],
+    "diameter_m": 0.003,
+    "sidewall_e_m": 0.012
+   }
+  },
+  {
+   "observation_id": "o-A2-vf",
+   "feature_id": "A2-fbh-t",
+   "role": "velocity",
+   "split": "fit",
+   "group_id": "A2-fbh",
+   "feature": {
+    "kind": "fbh",
+    "center_m": [
+     0.0,
+     0.05
+    ],
+    "diameter_m": 0.003,
+    "sidewall_e_m": 0.012
+   }
+  },
+  {
+   "observation_id": "o-A2-vs",
+   "feature_id": "A2-step-t",
+   "role": "velocity",
+   "split": "fit",
+   "group_id": "A2-step",
+   "feature": {
+    "kind": "plane",
+    "depth_m": 0.060000000000000005
+   }
+  },
+  {
+   "observation_id": "o-hold",
+   "feature_id": "A3-fbh",
+   "role": "hole",
+   "split": "holdout",
+   "group_id": "A3-fbh",
+   "feature": {
+    "kind": "fbh",
+    "center_m": [
+     0.0,
+     0.042
+    ],
+    "diameter_m": 0.002,
+    "sidewall_e_m": 0.012
+   }
+  }
  ]
 }

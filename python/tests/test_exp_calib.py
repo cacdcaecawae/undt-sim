@@ -326,7 +326,8 @@ def make_lab(d, seed=11, grain_seeds=(101, 102, 103, 104)):
     records, groups, files = [], [], {}
 
     def acq(name, x, gain, n=1, noisy=True):
-        groups.append(dict(group_id=name, specimen_id="block", material_batch="lab-steel", mount_id=f"m-{name}", position_id=name))
+        groups.append(dict(group_id=name, specimen_id="block", material_id=None if name == "air" else "lab-steel", mount_id=f"m-{name}",
+                           position_id=name))
         files[name] = []
         for i in range(n):
             c = _counts(x + (sig * rng.standard_normal(x.shape) if noisy else 0), gain, k)
@@ -359,11 +360,12 @@ def make_lab(d, seed=11, grain_seeds=(101, 102, 103, 104)):
     obs += [dict(observation_id="o-hold-hole", feature_id="sdh-hold", role="hole", split="holdout", group_id="p3", feature=hole(HOLD)),
             dict(observation_id="o-hold-bg", feature_id="roi-p3", role="background", split="holdout", group_id="p3",
                  feature=dict(kind="roi", rois_m=roi[1:]))]
-    setup = dict(profile_id="lab-L", probe_id="16el-5MHz-contact", material_batch="lab-steel", probe=asdict(CONTACT), wedge=None,
-                 material=asdict(HANDBOOK), mode="L", ref_gain_db=0.0, thickness_m=T_LAB, reading=dict(box_m=4e-3, step_m=0.2e-3),
+    setup = dict(profile_id="lab-L", probe_id="16el-5MHz-contact", probe=asdict(CONTACT), wedge=None, mode="L", ref_gain_db=0.0,
+                 reference_material_id="lab-steel", thickness_m=T_LAB, reading=dict(step_m=0.2e-3),
                  grain=dict(seeds=[0, 1, 2, 3], step_m=0.25e-3, per_cell=2, eta0_per_m=1.0))
     man = d / "lab.undtset.json"
-    man.write_text(json.dumps(dict(schema_version="undtset/1", dataset_id="lab", setup=setup,
+    man.write_text(json.dumps(dict(schema_version="undtset/2", dataset_id="lab", setup=setup,
+                                   materials=[dict(material_id="lab-steel", batch="lab-steel", nominal=asdict(HANDBOOK))],
                                    acceptance=dict(hole_amplitude_db=1.0, background_power_db=1.5), records=records,
                                    acquisition_groups=groups, observations=obs), ensure_ascii=False, indent=1), encoding="utf-8")
     for p, _ in files["p3"]:
@@ -374,7 +376,7 @@ def make_lab(d, seed=11, grain_seeds=(101, 102, 103, 104)):
     one = lambda name, i=0: load_pastudio(str(files[name][i][0]), gain_db=files[name][i][1])   # noqa: E731
     return dict(air=one("air"), backwall=one("bw"), ref=one("p0"), bg1=one("p1"), bg2=one("p2"), val=one("val"),
                 frames={f"p{i}": [one(f"p{i}", j) for j in range(M_REP)] for i in range(3)}, sig=sig * k, k=k, crack=crack * k,
-                env=env, truth=truth, st=st, manifest=man, snapshot=snap)
+                env=env, truth=truth, st=st, manifest=man, snapshot=snap, box=snap["system"]["reference"]["box_m"])
 
 
 @pytest.fixture(scope="module")
@@ -388,7 +390,7 @@ def test_grain_eta_with_electronic_noise_subtracted_and_noise_dominated(lab):
     assert abs(eta / ETA - 1) < 0.15 and g.eta_ci[0] < ETA < g.eta_ci[1] and not g.noise_dominated
     assert 1 < g.snr_grain_vs_elec_db < 6                                       # 电子噪声显著：图像域约为散斑的一半
     kw = dict(probe=probe, wedge=None, part=part, T=T_LAB, ref_flaw=REF, noise_roi=ROIS, mode="L", seeds=(0, 1, 2, 3),
-              step=0.25e-3, model=g.model, background=[lab["bg1"], lab["bg2"]])
+              step=0.25e-3, model=g.model, background=[lab["bg1"], lab["bg2"]], box=lab["box"])   # 同一读数框：晶粒模型不重算
     raw = fit_grain_noise(lab["ref"], electronic_noise=None, **kw)               # 不扣电子噪声：明显高估
     assert raw.eta > 1.3 * ETA
     # 电子噪声 ×6（功率约为散斑的 18 倍）：判淹没，只给上界
@@ -479,11 +481,16 @@ def test_grain_clutter_from_probe_fixed_artifact_reports_neither_eta_nor_upper(l
     part, probe, noise_rms, eta, rep = lab["env"]
     art = 1.2 * lab["sig"] * np.random.default_rng(77).standard_normal(lab["ref"].rf.shape)
     pos = {k: [replace(d, rf=d.rf + art) for d in v] for k, v in lab["frames"].items()}
-    g = fit_grain_noise(pos["p0"], probe, None, part, T_LAB, REF, ROIS, mode="L", seeds=(0, 1, 2, 3), step=0.25e-3,
-                        model=rep.grain.model, background=[pos["p1"], pos["p2"]])
+    kw = dict(mode="L", seeds=(0, 1, 2, 3), step=0.25e-3, model=rep.grain.model, box=lab["box"])
+    g = fit_grain_noise(pos["p0"], probe, None, part, T_LAB, REF, ROIS, background=[pos["p1"], pos["p2"]], **kw)
     assert g.status == "clutter_contaminated" and g.eta is None and g.eta_upper is None and g.eta_ci is None
     assert g.coherent["power"] > 3 * g.coherent["sd"] and rep.grain.coherent["power"] < 3 * rep.grain.coherent["sd"]
     assert g.q_mean is not None and all(p["noise_source"] == "repeat_frames" for p in g.positions)   # 未截断净功率留着诊断
+    # 系统已冻结、母材上没有参考孔（另一批材料）：背景位置换到参考增益后按绝对幅值比（A_exp ≡ A_sim），两个位置给出同一个 η
+    ab = fit_grain_noise(None, probe, None, part, T_LAB, REF, ROIS, background=[lab["frames"]["p1"], lab["frames"]["p2"]],
+                         absolute_gain_db=0.0, **kw)
+    assert ab.status == "identified" and abs(ab.eta / ETA - 1) < 0.3 and ab.a_flaw_exp == ab.a_flaw_sim
+    assert abs(ab.noise_rms_rf_equiv / lab["sig"] - 1) < 0.05
 
 
 # ---------------------------------------------------------------- v3：S(f) 回放与分通道残差（第 6 节）
@@ -612,7 +619,8 @@ def test_joint_inversion_weights_from_repeated_frames_and_flat_n_profile():
 
 def test_fit_validate_publish_roundtrip_schema_tamper_and_golden(lab, tmp_path):
     snap = lab["snapshot"]                                                       # make_lab 里 fit 时留出文件挪开了：fit 不读盲测数据
-    att, grain = snap["calibrated"]["attenuation"][0], snap["calibrated"]["grain"]
+    mat = snap["materials"]["lab-steel"]
+    att, grain = mat["attenuation"][0], mat["grain"]
     assert (att["status"], att["method"], grain["status"]) == ("apparent_only", "single_plate_multi_echo", "identified")
     assert snap["fit_observations"] and not set(snap["fit_observations"]) & {"o-hold-hole", "o-hold-bg"}
     sp, vp, cp = tmp_path / "snap.json", tmp_path / "val.json", tmp_path / "lab.undtcal.json"
@@ -627,26 +635,23 @@ def test_fit_validate_publish_roundtrip_schema_tamper_and_golden(lab, tmp_path):
     assert undtcal.main(["publish", str(sp), str(vp), "-o", str(cp)]) == 0
     doc = json.loads(cp.read_text(encoding="utf-8"))
     assert not undtcal.schema_errors(doc, undtcal.load_schema("undtcal")) and not undtcal.check_undtcal(doc)
-    mb = doc["material_background"]
+    mb, nz = doc["material"], doc["system"]["noise"]
     assert doc["identity"]["status"] == doc["scope_evidence"]["status"] == "validated"
+    assert mb["velocity"]["L"] == dict(estimate=None, value_used=5920.0, source="handbook", status="fixed_prior", sigma=None)   # 没有声速观测：手册值
+    assert doc["system"]["acquisition"]["t_zero_s"]["status"] == "not_identified" and doc["system"]["checks"] == dict(gain_linearity=None, window_timing=None)
     assert mb["modes"]["L"]["alpha_ref_np_per_m"]["status"] == "apparent_only" and not mb["modes"]["L"]["reusable"]
     assert mb["modes"]["L"]["n"] == dict(estimate=None, value_used=2.0, source="fixed_prior", status="fixed_prior", sigma=None)
     assert mb["eta_eff_per_m"]["status"] == "identified" and abs(mb["eta_eff_per_m"]["estimate"] / ETA - 1) < 0.15
-    assert mb["p_rand_img_single"]["value"] > 0 and abs(mb["noise_rms_rf_equiv"]["value"] / lab["sig"] - 1) < 0.03
-    assert len(doc["chain_response"]["f_hz"]) == len(doc["chain_response"]["re"]) == len(doc["chain_response"]["im"])
+    assert nz["p_rand_img_single"]["value"] > 0 and abs(nz["noise_rms_rf_equiv"]["value"] / lab["sig"] - 1) < 0.03
+    # 没有 noise 观测时噪底表取拟合集的原地重复帧组（0 dB 一档）；图像域折回来的等效输入与它一致
+    assert [r["gain_db"] for r in nz["by_gain"]] == [0.0] and abs(nz["by_gain"][0]["rms"] / lab["sig"] - 1) < 0.05 and nz["equiv_gain_db"] == 0.0
+    ch = doc["system"]["chain_response"]
+    assert len(ch["f_hz"]) == len(ch["re"]) == len(ch["im"])
     # 冻结后改一个数：哈希对不上，盲测、发布都拒绝；不给盲测报告也能存档，但只是 research_only
     bad = dict(snap, baseline=dict(snap["baseline"], gain=1.0))
     for call in (lambda: undtcal.validate(bad, lab["manifest"]), lambda: undtcal.publish(bad, v)):
         with pytest.raises(ValueError, match="SHA-256"):
             call()
     assert undtcal.publish(snap)["identity"]["status"] == "research_only"
-    # 黄金样例（Python / C# / C++ 共用）过 Schema 和语义校验；改坏的被抓出来
-    gold = undtcal.CONTRACTS / "golden"
-    for name, check in (("undtset", undtcal.check_undtset), ("undtcal", undtcal.check_undtcal)):
-        g = json.loads((gold / f"minimal.{name}.json").read_text(encoding="utf-8"))
-        assert not undtcal.schema_errors(g, undtcal.load_schema(name)) and not check(g)
-    g["chain_response"]["f_hz"][2] = 1.0                                         # 频点不单调
-    g["material_background"]["modes"]["L"]["reusable"] = True                    # apparent_only 的衰减想入材料库
-    g["material_background"]["eta_eff_per_m"]["status"] = "clutter_contaminated"  # 固定伪像却还报着晶粒强度
-    assert len(undtcal.check_undtcal(g)) == 3 and undtcal.schema_errors(dict(g, identity=dict(g["identity"], status="ok")),
-                                                                        undtcal.load_schema("undtcal"))
+    doc["material"]["modes"]["L"]["reusable"] = True                             # apparent_only 的衰减想入材料库（节哈希也跟着不符）
+    assert len(undtcal.check_undtcal(doc)) == 2

@@ -25,6 +25,7 @@ from .forward import _backwall, _band, cache_key, simulate_fmc
 from .materials import DB_PER_NP, speckle_grains
 from .physics import fermat, fermat_bounce, r_free
 from .probe import CalibratedProbe, WedgeArray
+from .scatter import SDH
 
 NP_M_TO_DB_MM = DB_PER_NP / 1e3
 
@@ -49,6 +50,14 @@ def _clipped(fmc, ta, tb, warns, what):
     k0, k1 = (min(fmc.rf.shape[-1], max(0, int(round((t - fmc.t0) * fmc.fs)))) for t in (ta, tb))
     if fsc and k1 > k0 and np.abs(fmc.rf[..., k0:k1]).max() >= 0.98 * fsc:
         warns.append(f"{what}达到满刻度的 98 %（削波），幅值比和频谱不可信")
+
+
+def _gated(rf, fs, t0, gate):
+    """时间门 gate = (t_a, t_b)（s，相对触发）之外的样点置 0；gate = None 原样返回。实测和模型用同一个门（观测算子的一部分）。"""
+    if gate is None:
+        return rf
+    t = t0 + np.arange(rf.shape[-1]) / fs
+    return np.where((t >= gate[0]) & (t <= gate[1]), rf, 0.0)
 
 
 def _span(tau, fs, pad=8e-6):
@@ -435,7 +444,8 @@ def backwall_fmc(probe, wedge, part, T, mode="L", fs=25e6, n_t=2048, t0=0.0, ord
 
 
 def fit_attenuation_backwall(fmc, probe, wedge, part0, T, mode="L", orders=(1, 2), windows=None, fix_n=2.0,
-                             band=None, band_db=-20.0, noise_rms=None, top_load=None, interface=None, ref_gain_db=0.0):
+                             band=None, band_db=-20.0, noise_rms=None, top_load=None, interface=None, ref_gain_db=0.0,
+                             absolute=False):
     """平底试块底面回波 → mode 波衰减 α(f) = α0 (f/f_ref)^n（f_ref = part0.f_ref，part0 的这一波型衰减不用）。
     v3 第 5.2 节拆成三种口径，结果的 method / status：
       T 是一组厚度、fmc 是对应的一组采集：阶梯试块各取第一次底面回波，比值里没有探头压着的上表面那次内部反射
@@ -444,6 +454,9 @@ def fit_attenuation_backwall(fmc, probe, wedge, part0, T, mode="L", orders=(1, 2
       单一厚度 + interface = (f_hz, |R_top·R_bot|)（独立表征的接触界面往返反射）→ known_interface，identified；
       单一厚度多次回波、界面未知（默认）→ single_plate_multi_echo，apparent_only：上表面按 r_loaded 的理论值，真实接触面（耦合层、
         探头面）没表征，T = 20 mm 时 1 dB 的界面误差就是 0.025 dB/mm，只能当表观衰减回放这块试块，不入材料库。
+      absolute=True（probe 是标过的 CalibratedProbe，s_cal 在 ref_gain_db 下）：单一厚度的第一次底面回波、按绝对幅值解
+        → calibrated_single_echo：z(f) = ½ ln(P^exp / P^sim(α = 0)) = −α(f)·L̄(f)，没有可消去的 c(f)，系统函数和这次耦合的误差直接进 α
+        （1 dB 的耦合差在 2T = 800 mm 上是 0.00125 dB/mm）；用于「系统已冻结、换一批材料」：重耦合几次、各解一次再平均（undtcal.fit）。
     每个 fmc 可以是同一位置的重复帧（线性平均后用）。
 
     第 m 个回波窗内（各窗等长 n_w、矩形）：实测 E_m,ij(f)，α = 0 的同几何正演 B_m,ij(f)（backwall_fmc，同一窗裁剪），收发对功率和
@@ -465,8 +478,11 @@ def fit_attenuation_backwall(fmc, probe, wedge, part0, T, mode="L", orders=(1, 2
         echoes = [(_frames(d), float(t), 1) for d, t in zip(fmc, T)]
         method, status = "stepped_first_echo", "identified"
     else:
-        echoes = [(_frames(fmc), float(T), n) for n in orders]
-        method, status = ("known_interface", "identified") if interface is not None else ("single_plate_multi_echo", "apparent_only")
+        echoes = [(_frames(fmc), float(T), n) for n in (orders[:1] if absolute else orders)]
+        method, status = ("calibrated_single_echo", "identified") if absolute else \
+            ("known_interface", "identified") if interface is not None else ("single_plate_multi_echo", "apparent_only")
+        if len(echoes) < 2 and not absolute:
+            raise ValueError("单板只有一次底面回波：没有第二个声程可比，要么给多次回波 / 阶梯，要么用标定过的整链谱按绝对幅值解（absolute=True）")
     nz = list(noise_rms) if np.ndim(noise_rms) else [noise_rms] * len(echoes)
     data = [_mean_frame(fr, warns) for fr, _, _ in echoes]
     fs = data[0].fs
@@ -491,7 +507,7 @@ def fit_attenuation_backwall(fmc, probe, wedge, part0, T, mode="L", orders=(1, 2
         m = backwall_fmc(probe, wedge, part_0, t, mode, fs, sfft.next_fast_len(3 * n_w), d.t0 + (k - n_w) / fs, (n,), top_load,
                          interface)
         B = np.abs(np.fft.rfft(m[..., n_w:2 * n_w])) ** 2
-        g2 = _gain(d, ref_gain_db, warns, f"T = {t * 1e3:g} mm 的采集") ** 2 if stepped else 1.0
+        g2 = _gain(d, ref_gain_db, warns, f"T = {t * 1e3:g} mm 的采集") ** 2 if stepped or absolute else 1.0
         noise = 0 if s is None else rf.shape[0] * rf.shape[1] * n_w * s ** 2 / len(fr)   # 平均帧里噪声功率 1/M
         P_e.append(((np.abs(E) ** 2).sum((0, 1)) - noise) * g2)
         P_s.append(B.sum((0, 1)))
@@ -500,7 +516,7 @@ def fit_attenuation_backwall(fmc, probe, wedge, part0, T, mode="L", orders=(1, 2
     P_e, P_s, Lb = np.array(P_e), np.array(P_s), np.array(Lb)
     sel = _select_band(f, P_e, P_s, band, band_db)
     z = 0.5 * np.log(P_e[:, sel] / P_s[:, sel])
-    a, w = _alpha_f(z, Lb[:, sel], P_e[:, sel])
+    a, w = (-z[0] / Lb[0, sel], P_e[0, sel] * Lb[0, sel] ** 2) if absolute else _alpha_f(z, Lb[:, sel], P_e[:, sel])
     out = _spectral_result(f[sel], a, w, part0, mode, fix_n, warns)
     out.status, out.method = status, method
     if stepped:
@@ -528,6 +544,8 @@ class FlawShot:
     gain_db: float = None
     probe: object = None
     T: float = None
+    box: float = None        # 读数框半宽（m）；None 用函数的 box 参数
+    gate: tuple = None       # 时间门 (t_a, t_b)：调用方已把实测帧门外置 0，这里把同一个门加在模型上
 
 
 def _peak(rf, fs, t0, probe, wedge, part, mode, pts, tau):
@@ -593,14 +611,16 @@ def fit_attenuation_flaws(shots, probe, wedge, part0, mode="T", fix_n=2.0, alpha
     for k, (s, fm) in enumerate(zip(shots, means)):
         pr = s.probe or (fm.probe if fm is not None and fm.probe is not None else probe)
         fs = fm.fs if fm is not None else 25e6
-        c = np.asarray(s.flaw.center, float)
-        bx = _grid(c[0] - box, c[0] + box, c[1] - box, c[1] + box, step)
+        c, b = np.asarray(s.flaw.center, float), s.box or box
+        bx = _grid(c[0] - b, c[0] + b, c[1] - b, c[1] + b, step)
         tb = im.tof(pr, wedge, part0, bx, mode)
-        pad = 4 / (pr.bw * pr.f0)
-        t0, n_t = _span(tb, fs, pad)                       # 框 ±4 mm 的走时范围已含回波，外加 4 个脉宽
+        half = 3 / (pr.bw * pr.f0) + 2 * getattr(s.flaw, "radius", getattr(s.flaw, "diameter", 0) / 2) / part0.c(mode)
+        pad = max(4 / (pr.bw * pr.f0), max(gates) * half + 2 / fs)   # 至少 4 个脉宽，且盖住门宽敏感性检验的宽门（同 _flaw_spectra 的半门宽）
+        t0, n_t = _span(tb, fs, pad)
         if fm is not None:                                 # 模型窗起点落在实测的采样网格上：门控两边取同一组绝对时刻
             t0 = fm.t0 + np.round((t0 - fm.t0) * fs) / fs
-        rf0 = simulate_fmc(pr, wedge, _with_att(part0, mode, 0.0, part0.att_n), s.T, [s.flaw], mode, fs, n_t, t0=t0)
+        rf0 = _gated(simulate_fmc(pr, wedge, _with_att(part0, mode, 0.0, part0.att_n), s.T, [s.flaw], mode, fs, n_t, t0=t0),
+                     fs, t0, s.gate)
         tau, r = _flaw_paths(pr, wedge, part0, mode, c)
         models.append(dict(probe=pr, fs=fs, t0=t0, n_t=n_t, rf0=rf0, tn=_peak(rf0, fs, t0, pr, wedge, part0, mode, bx, tb)[1],
                            tau=tau, L=r[:, None] + r[None, :], exact=s.T is None and pr.n_seg == 1))
@@ -639,8 +659,8 @@ def fit_attenuation_flaws(shots, probe, wedge, part0, mode="T", fix_n=2.0, alpha
             elif m["exact"]:
                 rf = _attenuated(m["rf0"], m["fs"], part0, mode, a, n, m["L"])
             else:
-                rf = simulate_fmc(m["probe"], wedge, _with_att(part0, mode, a, n), s.T, [s.flaw], mode, m["fs"], m["n_t"],
-                                  t0=m["t0"])
+                rf = _gated(simulate_fmc(m["probe"], wedge, _with_att(part0, mode, a, n), s.T, [s.flaw], mode, m["fs"], m["n_t"],
+                                         t0=m["t0"]), m["fs"], m["t0"], s.gate)
             M[k, j] = 20 * np.log10(im.tfm(rf, m["fs"], m["tn"], t0=m["t0"]).max())
     R = np.array(R)
     fit = _fit(np.arange(len(shots)), R, M, alphas)
@@ -702,7 +722,7 @@ def _flaw_spectra(shots, means, models, part0, mode, band_db, fix_n, gate=1.0, n
 
 # ---------------------------------------------------------------- ②C 低维联合反演（v3 式 (9)）
 
-def _joint_items(shots, probe, wedge, part0, mode, ref_gain_db, warns):
+def _joint_items(shots, probe, wedge, part0, mode, ref_gain_db, warns, widest=1.5):
     """联合反演各缺陷的重复帧（换到参考增益）、α = 0 模型、走时、声程、默认半门宽；换门宽重做 _joint_data 时不用重跑正演。"""
     items = []
     for k, s in enumerate(shots):
@@ -712,13 +732,15 @@ def _joint_items(shots, probe, wedge, part0, mode, ref_gain_db, warns):
         rfs, fs, t0 = _stack(fr, ref_gain_db, warns, f"缺陷 {k}")
         pr = s.probe or fr[0].probe or probe
         c = np.asarray(s.flaw.center, float)
-        tb = im.tof(pr, wedge, part0, _grid(c[0] - 4e-3, c[0] + 4e-3, c[1] - 4e-3, c[1] + 4e-3, 1e-3), mode)
-        tm0, n_t = _span(tb, fs, 6 / (pr.bw * pr.f0))
+        b = s.box or 4e-3
+        tb = im.tof(pr, wedge, part0, _grid(c[0] - b, c[0] + b, c[1] - b, c[1] + b, 1e-3), mode)
+        half = 3 / (pr.bw * pr.f0) + 2 * getattr(s.flaw, "radius", getattr(s.flaw, "diameter", 0) / 2) / part0.c(mode)
+        tm0, n_t = _span(tb, fs, max(6 / (pr.bw * pr.f0), widest * half + 2 / fs))
         # 模型窗起点对齐到实测采样网格：两边的门落在同一组绝对时刻上，否则差半个采样 = 5 MHz 时 0.6 rad 的逐对相位误差
         tm0 = t0 + np.round((tm0 - t0) * fs) / fs
-        rf0 = simulate_fmc(pr, wedge, _with_att(part0, mode, 0.0, part0.att_n), s.T, [s.flaw], mode, fs, n_t, t0=tm0)
+        rf0 = _gated(simulate_fmc(pr, wedge, _with_att(part0, mode, 0.0, part0.att_n), s.T, [s.flaw], mode, fs, n_t, t0=tm0),
+                     fs, tm0, s.gate)
         tau, r = _flaw_paths(pr, wedge, part0, mode, c)
-        half = 3 / (pr.bw * pr.f0) + 2 * getattr(s.flaw, "radius", getattr(s.flaw, "diameter", 0) / 2) / part0.c(mode)
         items.append((rfs, fs, t0, rf0, tm0, tau, r, half))
     if any(it[1] != items[0][1] for it in items):
         raise ValueError("各缺陷采样率不同，联合反演要同一采样率")
@@ -791,7 +813,7 @@ def fit_attenuation_joint(shots, probe, wedge, part0, mode="T", alphas=None, ns=
         raise ValueError(f"只有 {len(shots)} 个缺陷：联合反演 (α, n, H) 至少要 3 个深度")
     alphas = np.linspace(-0.01, 0.1, 12) if alphas is None else np.asarray(alphas, float)
     ns = np.arange(0.5, 4.01, 0.5) if ns is None else np.asarray(ns, float)
-    items = _joint_items(shots, probe, wedge, part0, mode, ref_gain_db, warns)
+    items = _joint_items(shots, probe, wedge, part0, mode, ref_gain_db, warns, max(gates))
     d = _joint_data(items, 1.0, band_snr)
     ha, hn, one = 2e-3, 0.05, np.array([-1.0, 0.0, 1.0])   # 有限差分步长：α（dB/mm）、n
 
@@ -1123,9 +1145,12 @@ class GrainFit:
 
 def fit_grain_noise(fmc, probe, wedge, part, T, ref_flaw, noise_roi, electronic_noise=None, mode="T", eta0=1.0,
                     seeds=(0, 1, 2, 3), step=0.2e-3, box=4e-3, sscan=None, per_cell=2, model=None, background=(),
-                    alpha=0.05, noise_rel_err=0.1, clutter=False, clutter_frac=0.1, clutter_z=3.0, ref_background=True):
+                    alpha=0.05, noise_rel_err=0.1, clutter=False, clutter_frac=0.1, clutter_z=3.0, ref_background=True,
+                    absolute_gain_db=None):
     """标准试块（已知参考缺陷 ref_flaw）+ 代表母材的 L 个互不重叠位置 → 等效晶粒散斑强度 η_eff（v3 第 7 节，功率比解析估计）。
 
+    fmc = None（系统已冻结、换一批材料，母材上没有参考孔）：probe 必须是标过的 CalibratedProbe，各背景位置换到 absolute_gain_db
+      （s_cal 的参考增益）后按绝对幅值比，A_exp ≡ A_sim；ref_flaw 只用来定模型窗（None 时在第一个 ROI 中心放一个 λ 半径的孔）。
     位置：fmc（参考缺陷所在位置；ref_background=True 时它的 ROI 也算一个背景位置，扣掉参考缺陷旁瓣）+ background 里的各个位置；
       每个位置是一帧或原地连采的一组帧（FMCData 的列表），各自按 gain_db 换到参考位置第一帧的增益。ROI 是同一组相对探头的框。
     1) 同一成像算子（TFM；sscan=dict(angles=…, depth=…) 为扇扫）取包络前的复数像素。参考缺陷峰值 A_exp 读在参考位置的复数平均帧上。
@@ -1153,17 +1178,28 @@ def fit_grain_noise(fmc, probe, wedge, part, T, ref_flaw, noise_roi, electronic_
     lam = part.c(mode) / probe.f0
     if T is not None and any(r[3] > T - 2 * lam for r in rois):
         warns.append("有 ROI 离底面不到 2λ：底面回波 / 底面相关视图会混进背景")
+    if ref_flaw is None:
+        ref_flaw = SDH((0.5 * (rois[0][0] + rois[0][1]), 0.5 * (rois[0][2] + rois[0][3])), lam)
     reader = _Reader(probe, wedge, part, mode, rois, ref_flaw.center, box, step, sscan)
-    ref = _frames(fmc)
-    g0 = ref[0].meta.get("gain_db")
-    nz = _noise_here(electronic_noise, ref[0], warns)        # 参考帧增益下；各位置先换到这个增益，噪声就都按它算
-    groups = ([ref] if ref_background else []) + [_frames(b) for b in background]
-    if not groups:
-        raise ValueError("没有母材背景位置")
-    rf_ref, fs, t0 = _stack(ref, g0, warns, "参考位置")
-    rf_ref = rf_ref - rf_ref.mean(-1, keepdims=True)
-    _clipped(ref[0], *reader.t_range, warns, "参考缺陷 / ROI 段")
-    a_exp = reader.peak(rf_ref.mean(0), fs, t0)
+    ref_background = ref_background and fmc is not None
+    groups = [_frames(b) for b in background]
+    if fmc is None:
+        if absolute_gain_db is None or not groups:
+            raise ValueError("没有参考孔帧时要给 absolute_gain_db（标定谱的参考增益）和至少一个背景位置")
+        ref, g0, a_exp = None, absolute_gain_db, None
+        fs = groups[0][0].fs
+        nz = _noise_here(electronic_noise, replace(groups[0][0], meta=dict(gain_db=g0)), warns)
+    else:
+        ref = _frames(fmc)
+        g0 = ref[0].meta.get("gain_db")
+        nz = _noise_here(electronic_noise, ref[0], warns)    # 参考帧增益下；各位置先换到这个增益，噪声就都按它算
+        groups = ([ref] if ref_background else []) + groups
+        if not groups:
+            raise ValueError("没有母材背景位置")
+        rf_ref, fs, t0 = _stack(ref, g0, warns, "参考位置")
+        rf_ref = rf_ref - rf_ref.mean(-1, keepdims=True)
+        _clipped(ref[0], *reader.t_range, warns, "参考缺陷 / ROI 段")
+        a_exp = reader.peak(rf_ref.mean(0), fs, t0)
     n = np.array(reader.n, float)
     pos = []
     for l, frames in enumerate(groups):
@@ -1194,6 +1230,7 @@ def fit_grain_noise(fmc, probe, wedge, part, T, ref_flaw, noise_roi, electronic_
         model = _grain_model(reader, probe, wedge, part, mode, rois, ref_flaw, eta0, seeds, per_cell, fs, T, lam)
         model["key"] = key
     ps, a_sim = model["p_sim"], model["a_sim"]
+    a_exp = a_sim if a_exp is None else a_exp
     psim = ps.mean(0)
     if len(seeds) < 2:
         warns.append("只有 1 组种子，估不了散斑起伏，置信区间不可信")
@@ -1268,6 +1305,134 @@ def _grain_model(reader, probe, wedge, part, mode, rois, ref_flaw, eta0, seeds, 
                 grain_box=(x0, x1, z0, z1), window=(t0, n_t))
 
 
+# ---------------------------------------------------------------- 系统体检：RF 噪底表、声速与零点、增益线性、延迟窗对时
+
+def estimate_rf_noise(frames):
+    """同一位置、同一增益原地连采的 M ≥ 2 帧 → 这档增益下的单帧 RF 随机噪声 rms（ADC 计数，不换增益）。
+    帧间差分把回波、晶粒、固定串扰全部消掉，整条记录都能用：σ² = Σ_m ⟨(r_m − r̄)²⟩ / (M − 1)；任何一帧削波（≥ 98 % 满刻度）的样点不算
+    （削波处噪声被压掉）。输入端噪声随增益同比例变、ADC 量化噪声不变，所以按增益档分开存，用 noise_at 查表，不按一个值外推。"""
+    fr = _frames(frames)
+    if len(fr) < 2 or len({f.meta.get("gain_db") for f in fr}) > 1:
+        raise ValueError("RF 噪底要同一增益下原地连采的 ≥ 2 帧")
+    x = np.stack([np.asarray(f.rf, float) for f in fr])
+    fsc = fr[0].meta.get("full_scale")
+    ok = np.all(np.abs(x) < 0.98 * fsc, 0) if fsc else np.ones(x.shape[1:], bool)
+    d2 = ((x - x.mean(0)) ** 2).sum(0) / (len(fr) - 1)
+    return dict(gain_db=fr[0].meta.get("gain_db"), rms=float(np.sqrt(d2[ok].mean())), frames=len(fr), n_samples=int(ok.sum()))
+
+
+def noise_at(table, gain_db):
+    """噪底表 [{gain_db, rms}] → gain_db 这档增益下的 RF 噪声 rms：表内按 dB 线性插值，表外按输入端噪声（1 dB/dB）从最近一档外推。"""
+    t = sorted(table, key=lambda r: r["gain_db"])
+    g, y = np.array([r["gain_db"] for r in t], float), 20 * np.log10([r["rms"] for r in t])
+    k = 0 if gain_db < g[0] else -1
+    v = np.interp(gain_db, g, y) if g[0] <= gain_db <= g[-1] else y[k] + (gain_db - g[k])
+    return float(10 ** (v / 20))
+
+
+def _lag(x, y):
+    """y 相对 x 的延时（采样，亚采样）：各道互相关之和的峰，抛物线细化。x、y 形状相同，最后一维是时间。"""
+    c = sfft.irfft(np.conj(sfft.rfft(x)) * sfft.rfft(y), n=x.shape[-1]).reshape(-1, x.shape[-1]).sum(0)
+    m = int(np.argmax(c))
+    a, b, d = c[m - 1], c[m], c[(m + 1) % len(c)]
+    frac = 0.5 * (a - d) / (a - 2 * b + d) if a - 2 * b + d != 0 else 0.0
+    return (m if m <= len(c) // 2 else m - len(c)) + float(frac)
+
+
+def echo_delay(fmc, t_ij, half):
+    """实测回波相对预测到时 t_ij (N, N)（s，名义声速下的各收发对到时）的剩余延时 τ̂（s）：各对的解析信号按预测到时对齐后相干叠加
+    B(τ) = Σ_ij a_ij(t_ij + τ)，取 |B| 在 |τ| ≤ half 里的峰（1/8 采样网格 + 抛物线细化）。τ̂ 含系统零点和脉冲包络的群延时。
+    返回 (τ̂, 峰是否落在搜索范围边上)：落在边上说明回波不在预测位置附近（门错了或声速差太多）。"""
+    d = _mean_frame(fmc, [])
+    a = sfft.ifft(im._hilbert_spec(np.asarray(d.rf, float) - np.asarray(d.rf, float).mean(-1, keepdims=True)), axis=-1)
+    tau = np.arange(-half, half + 0.5 / (8 * d.fs), 1 / (8 * d.fs))
+    k, B = np.arange(a.shape[-1]), 0
+    for i, j in np.ndindex(t_ij.shape):
+        x = (t_ij[i, j] + tau - d.t0) * d.fs
+        B = B + np.interp(x, k, a[i, j].real, 0, 0) + 1j * np.interp(x, k, a[i, j].imag, 0, 0)
+    e = np.abs(B)
+    m = int(np.argmax(e))
+    if m in (0, len(e) - 1):
+        return float(tau[m]), True
+    den = e[m - 1] - 2 * e[m] + e[m + 1]
+    return float(tau[m] + (0.5 * (e[m - 1] - e[m + 1]) / den if den else 0.0) * (tau[1] - tau[0])), False
+
+
+def fit_velocity(delays, paths, c0, t_zero=None, kinds=None, sigma_t0=0.0, u0=2e-8):
+    """已知声程的反射体到时 → 声速 c 和系统零点 t0：τ̂_k = t0[kind_k] + L_k (1/c − 1/c0)，τ̂_k 是 echo_delay 的剩余延时，L_k 是名义几何下
+    工件内的往返声程（收发对平均）。正入射就是 t = t0 + 2d/c。
+    kinds：各点的反射体类别（如 "hole" / "plane"；None = 同一类）。零点含脉冲包络的群延时，它随反射体的频率加权变（小孔 ∝ f、镜面 ∝ √f，
+      整链相位非线性时差几十 ns），所以每类各一个截距、共用一个斜率；混在一起回归会把这个差算进声速（6 点、20–60 mm 实测偏 0.18 %）。
+      t_zero = None：回归。斜率只靠同一类内部的声程差定：类内声程的均方散布不到平均声程的 10 % 时 t0 和 c 分不开，报 not_identified、退回 c0；
+      t_zero 给定（系统已冻结，换一批材料；数或 {类别: 零点}）：一个声程就够，1/c = 1/c0 + (τ̂ − t0)/L，零点的不确定度 sigma_t0 传进 σ_c。
+    单点到时不确定度取残差和 u0（默认 20 ns，半个 25 MHz 采样）里大的那个。返回的 t_zero 是 {类别: 零点}。
+    shortcut: 频变衰减让深处回波的包络峰略微后移（频谱下移），这里不修正；长声程、强衰减下 c 偏低 1e-4 量级。"""
+    tau, L = np.asarray(delays, float), np.asarray(paths, float)
+    kinds = ["echo"] * len(L) if kinds is None else list(kinds)
+    names = sorted(set(kinds))
+    K = np.array([[k == q for q in names] for k in kinds], float)          # (点, 类别) 指示矩阵
+    bad = dict(c=c0, t_zero=None, sigma_c=None, sigma_t0=None, resid=None, n=len(L), status="not_identified")
+    if t_zero is None:
+        Lc = L - K @ ((K * L[:, None]).sum(0) / K.sum(0))                   # 类内去均值的声程：斜率只靠它
+        if len(L) < len(names) + 1 or np.sqrt((Lc ** 2).mean()) < 0.1 * L.mean():
+            return bad
+        X = np.c_[K, L]
+        b = np.linalg.lstsq(X, tau, rcond=None)[0]
+        res = tau - X @ b
+        u = max(u0, np.sqrt((res ** 2).sum() / (len(L) - X.shape[1]))) if len(L) > X.shape[1] else u0
+        cov = u ** 2 * np.linalg.inv(X.T @ X)
+        t0, sl, s_t0, s_sl = dict(zip(names, b[:-1].tolist())), b[-1], float(np.sqrt(np.diag(cov)[:-1].max())), np.sqrt(cov[-1, -1])
+    else:
+        t0 = dict(t_zero) if isinstance(t_zero, dict) else {q: float(t_zero) for q in names}
+        if any(q not in t0 for q in names):
+            return bad                                                       # 这类反射体的零点系统里没标过
+        d = tau - np.array([t0[k] for k in kinds])
+        sl = float((d * L).sum() / (L ** 2).sum())
+        res = d - sl * L
+        u = max(u0, np.sqrt((res ** 2).sum() / (len(L) - 1))) if len(L) > 1 else u0
+        s_t0, s_sl = float(sigma_t0 or 0.0), np.hypot(u / np.sqrt((L ** 2).sum()), (sigma_t0 or 0.0) * L.sum() / (L ** 2).sum())
+    c = 1 / (1 / c0 + sl)
+    return dict(c=float(c), t_zero=t0, sigma_c=float(c * c * s_sl), sigma_t0=s_t0, resid=res, n=len(L), status="identified")
+
+
+def check_gain_linearity(shots, gate=None, tol_db=0.5, max_lag=1.0):
+    """同一回波、探头不动、几档增益（如三档各差 6 dB）→ 跨增益线性度。shots：[(帧或重复帧, 增益 dB)]，各档同一采集窗。
+    相邻两档：幅值比 = 低档对高档的最小二乘增益 ⟨x_lo, x_hi⟩ / ⟨x_lo, x_lo⟩（门内全部收发对；比包络峰值少受噪声影响），
+    应等于增益差，偏差 ≤ tol_db；群延时差 = 互相关峰的偏移，≤ max_lag 个采样。门内削波的档直接判不合格。"""
+    shots = sorted(shots, key=lambda q: q[1])
+    seg, clip = [], []
+    for fr, _ in shots:
+        d = _mean_frame(fr, [])
+        seg.append(_gated(np.asarray(d.rf, float) - np.asarray(d.rf, float).mean(-1, keepdims=True), d.fs, d.t0, gate))
+        fsc = d.meta.get("full_scale")
+        clip.append(bool(fsc and any(np.abs(_gated(np.asarray(f.rf, float), f.fs, f.t0, gate)).max() >= 0.98 * fsc for f in _frames(fr))))
+    steps = []
+    for k in range(len(shots) - 1):
+        lo, hi, dg = seg[k], seg[k + 1], shots[k + 1][1] - shots[k][1]
+        ratio = 20 * np.log10(abs((lo * hi).sum()) / (lo * lo).sum())
+        lag = _lag(lo, hi)
+        steps.append(dict(gain_db=[shots[k][1], shots[k + 1][1]], ratio_db=float(ratio), error_db=float(ratio - dg), lag_samples=lag,
+                          clipped=clip[k] or clip[k + 1],
+                          passed=bool(abs(ratio - dg) <= tol_db and abs(lag) <= max_lag and not (clip[k] or clip[k + 1]))))
+    return dict(passed=bool(steps) and all(s["passed"] for s in steps), steps=steps, tolerance_db=tol_db, max_lag_samples=max_lag)
+
+
+def check_window_timing(a, b, gate, max_lag=1.0):
+    """延迟开窗对时：同一回波分别用两个采集窗起点（如 Start = 0 与 Start = 10 µs）采，换算成绝对时间后应落在同一位置。
+    门 gate = (t_a, t_b) 里各取同样长的一段，互相关给出 b 相对 a 的偏移，再加上两段起点的绝对时间差 → 绝对时间偏差（采样），≤ max_lag 合格。
+    声速、零点的回归全靠绝对时间，这一项不过，后面都不可信。"""
+    a, b = _mean_frame(a, []), _mean_frame(b, [])
+    if a.fs != b.fs:
+        raise ValueError("对时校验的两次采集采样率不同")
+    n = int(round((gate[1] - gate[0]) * a.fs))
+    ka, kb = (int(round((gate[0] - d.t0) * a.fs)) for d in (a, b))
+    if min(ka, kb) < 0 or ka + n > a.rf.shape[-1] or kb + n > b.rf.shape[-1]:
+        raise ValueError("对时校验的门超出了某一次采集的时间窗")
+    xa, xb = (np.asarray(d.rf, float)[..., k:k + n] for d, k in ((a, ka), (b, kb)))
+    lag = _lag(xa - xa.mean(-1, keepdims=True), xb - xb.mean(-1, keepdims=True)) + ((b.t0 + kb / b.fs) - (a.t0 + ka / a.fs)) * a.fs
+    return dict(passed=bool(abs(lag) <= max_lag), lag_samples=float(lag), t_first_sample_s=[a.t0, b.t0], max_lag_samples=max_lag)
+
+
 # ---------------------------------------------------------------- 串联
 
 @dataclass
@@ -1281,7 +1446,7 @@ class EnvironmentReport:
 
 
 def calibrate_environment(probe, wedge, part0, mode="T", *, air=None, backwall=None, flaws=None, ref=None, grain=None,
-                          fix_n=2.0, ref_gain_db=0.0):
+                          fix_n=2.0, ref_gain_db=0.0, box=4e-3):
     """① 噪底 → ② 试块衰减 → ③ 参考反射体标定 S(f) → ④ 已知缺陷 + 母材位置标定 η_eff，得到能直接喂正演的
     (part, probe, noise_rms, speckle_eta, report)：
         simulate_fmc(probe, wedge, part, T, flaws, mode, …, noise_rms=noise_rms,
@@ -1291,7 +1456,8 @@ def calibrate_environment(probe, wedge, part0, mode="T", *, air=None, backwall=N
       backwall：fit_attenuation_backwall 的关键字 dict（至少 fmc、T；mode 默认 "L"；阶梯试块 T、fmc 给成一组；probe / wedge
                 默认同公共探头——底面回波常用另一只直探头，在这里给）。单板多次回波的结果是 apparent_only，照样写进 part 用于回放，report 里警告。
       flaws：[FlawShot]（mode 波）。
-      ref：(FMCData 或同一位置的重复帧, 缺陷)：按缺陷框走时自动裁出回波段做 calibrate_system_spectrum，再做分通道残差诊断；
+      box：读数框半宽（m；FlawShot.box 可逐缺陷另给）。undtcal 按时间域自适应的 max(k·脉宽, 到时不确定度) 给，这里的默认值只是直接调用时的兜底。
+      ref：(FMCData 或同一位置的重复帧, 缺陷[, 时间门])：按缺陷框走时自动裁出回波段做 calibrate_system_spectrum，再做分通道残差诊断；
            重复帧时 ε 由帧间差分的噪声功率定，否则 ε = 对空噪声功率 / 参考回波峰值频带功率（下限 1e-5；都没有时用默认值）。
            和 flaws 一起给时 ②③ 交替一次：只有峰值表时幅值法的 α 对系统函数敏感。
       grain：fit_grain_noise 的关键字 dict（fmc、ref_flaw、noise_roi，可带 T、sscan、seeds、background …）；各位置是重复帧时噪底用数据本身，
@@ -1317,10 +1483,10 @@ def calibrate_environment(probe, wedge, part0, mode="T", *, air=None, backwall=N
     pc, fl, diag = probe, None, None
     for _ in range(2 if flaws and ref is not None else 1):
         if flaws:
-            fl = fit_attenuation_flaws(flaws, pc, wedge, part, mode, fix_n, ref_gain_db=ref_gain_db)
+            fl = fit_attenuation_flaws(flaws, pc, wedge, part, mode, fix_n, ref_gain_db=ref_gain_db, box=box)
             part = _with_att(part, mode, fl.alpha_db_per_mm, fl.att_n)
         if ref is not None:
-            pc, diag = _calibrate_ref(ref, probe, wedge, part, mode, rep, ref_gain_db)
+            pc, diag = _calibrate_ref(ref, probe, wedge, part, mode, rep, ref_gain_db, box)
     if fl is not None:
         if rep.attenuation and abs(rep.attenuation[0].att_n - fl.att_n) > 1e-9:
             rep.warnings.append(f"底面回波法 n = {rep.attenuation[0].att_n:.2f} 与缺陷法 n = {fl.att_n:.2f} 不同，"
@@ -1331,7 +1497,7 @@ def calibrate_environment(probe, wedge, part0, mode="T", *, air=None, backwall=N
         rep.probe, rep.spectrum = pc, diag
         rep.warnings += diag["warnings"]
     if grain is not None:
-        rep.grain = fit_grain_noise(**dict(dict(probe=pc, wedge=wedge, part=part, T=None, mode=mode,
+        rep.grain = fit_grain_noise(**dict(dict(probe=pc, wedge=wedge, part=part, T=None, mode=mode, box=box,
                                                 electronic_noise=rep.noise), **grain))
         rep.warnings += rep.grain.warnings
     noise_rms = rep.grain.noise_rms_rf_equiv if rep.grain is not None and rep.grain.noise_rms_rf_equiv is not None else \
@@ -1341,15 +1507,16 @@ def calibrate_environment(probe, wedge, part0, mode="T", *, air=None, backwall=N
 
 def _calibrate_ref(ref, probe, wedge, part, mode, rep, ref_gain_db, box=4e-3):
     """③：参考反射体回波段 → CalibratedProbe（s_cal 换到参考增益）和分通道残差诊断。"""
-    x, flaw = ref
+    x, flaw, gate = (tuple(ref) + (None,))[:3]
     fr = _frames(x)
     g = fr[0].meta.get("gain_db")
     rfs, fs, t0 = _stack(fr, g, rep.warnings, "参考反射体")
     cx, cz = flaw.center
     tb = im.tof(probe, wedge, part, _grid(cx - box, cx + box, cz - box, cz + box, 1e-3), mode)
     pad = 5 / (probe.bw * probe.f0)
-    k0 = max(0, int(np.floor((2 * tb.min() - pad - t0) * fs)))
-    k1 = min(rfs.shape[-1], int(np.ceil((2 * tb.max() + pad - t0) * fs)))
+    ta, tb_ = (2 * tb.min() - pad, 2 * tb.max() + pad) if gate is None else (max(gate[0], 2 * tb.min() - pad), min(gate[1], 2 * tb.max() + pad))
+    k0 = max(0, int(np.floor((ta - t0) * fs)))    # 模型只算这一段：门就是这段的两端，实测和模型同一个
+    k1 = min(rfs.shape[-1], int(np.ceil((tb_ - t0) * fs)))
     seg = rfs[..., k0:k1]
     crop = FMCData(seg.mean(0), fs, t0 + k0 / fs, meta=dict(gain_db=g))
     kw = {}
@@ -1365,7 +1532,11 @@ def _calibrate_ref(ref, probe, wedge, part, mode, rep, ref_gain_db, box=4e-3):
     if g is None:
         rep.warnings.append("参考反射体采集没有 gain_db，标定的 S(f) 按参考增益算")
         g = ref_gain_db
-    pc = replace(pc, s_cal=pc.s_cal * 10 ** ((ref_gain_db - g) / 20))
+    # 插值延时：S_cal 自带实测相对模型的整体延时（系统零点 + 脉冲群延时）。回波段短（门窄）时频点稀，每格的线性相位到 1 rad 量级，
+    # 直接插实虚部会塌幅（35 点的段、0.2 µs 延时实测自回放差 0.6 dB）；去掉这段线性相位再插（CalibratedProbe.interp_delay，SPEC §12.2）
+    on = np.abs(pc.s_cal) > 1e-3 * np.abs(pc.s_cal).max()
+    tau = float(np.polyfit(pc.f_cal[on], np.unwrap(np.angle(pc.s_cal[on])), 1, w=np.abs(pc.s_cal[on]))[0] / (2 * np.pi))
+    pc = replace(pc, s_cal=pc.s_cal * 10 ** ((ref_gain_db - g) / 20), interp_delay=tau)   # e^{-iωt}：延时 τ ↔ 相位 +ωτ
     diag = spectrum_diagnostics(crop, pc, wedge, part, None, [flaw], mode, ref_gain_db=ref_gain_db)
     diag.update(fs=fs, n_t=k1 - k0)
     return pc, diag
