@@ -130,6 +130,35 @@ namespace UndtSim
             g.SmoothingMode = old;
         }
 
+        /// <summary>圆点里的序号 / ✓ / !（向导的步骤条、任务行、采集位置）：圆心 (cx, cy)、直径 d。数字按字形墨迹的外框居中——
+        /// 按行高居中时雅黑的数字偏上偏左 1–2 px；✓ 和 ! 自己画（字体里的 ✓ 宽窄不一、也不居中）。edge 为空不描边。</summary>
+        public static void Badge(Graphics g, float cx, float cy, float d, Color fill, Color edge, string mark, Color ink)
+        {
+            SmoothingMode old = g.SmoothingMode;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var b = new SolidBrush(fill)) g.FillEllipse(b, cx - d / 2, cy - d / 2, d, d);
+            if (edge.A > 0) using (var p = new Pen(edge, Math.Max(1f, K))) g.DrawEllipse(p, cx - d / 2 + 0.5f, cy - d / 2 + 0.5f, d - 1, d - 1);
+            float w = Math.Max(1.5f, d * 0.1f);
+            if (mark == "✓")
+                using (var p = new Pen(ink, w) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+                    g.DrawLines(p, new[] { new PointF(cx - d * 0.22f, cy + d * 0.01f), new PointF(cx - d * 0.06f, cy + d * 0.17f), new PointF(cx + d * 0.24f, cy - d * 0.15f) });
+            else if (mark == "!")
+            {
+                using (var p = new Pen(ink, w) { StartCap = LineCap.Round, EndCap = LineCap.Round }) g.DrawLine(p, cx, cy - d * 0.23f, cx, cy + d * 0.05f);
+                using (var b = new SolidBrush(ink)) g.FillEllipse(b, cx - w * 0.65f, cy + d * 0.19f - w * 0.65f, w * 1.3f, w * 1.3f);
+            }
+            else if (mark.Length > 0)
+                using (var path = new GraphicsPath())
+                using (var b = new SolidBrush(ink))
+                {
+                    path.AddString(mark, Body.FontFamily, (int)(d >= Px(16) ? FontStyle.Bold : FontStyle.Regular), d * 0.64f, PointF.Empty, StringFormat.GenericTypographic);
+                    RectangleF ib = path.GetBounds();
+                    using (var m = new Matrix()) { m.Translate(cx - ib.X - ib.Width / 2, cy - ib.Y - ib.Height / 2); path.Transform(m); }
+                    g.FillPath(b, path);
+                }
+            g.SmoothingMode = old;
+        }
+
         const TextFormatFlags One = TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix;
 
         /// <summary>一排读数「灰字标签 值  灰字标签 值 …」（标签可空），第 key 个值蓝色、其余正文色；从 x 往右画到 maxRight 为止（放不下的整段不画，数字打省略号会看错）。
@@ -173,10 +202,10 @@ namespace UndtSim
         }
     }
 
-    /// <summary>圆角按钮（高 24、圆角 4）：fill/fore 由调用方定（主操作蓝底白字，次要灰底黑字）；Icon 是字前面的小图标（和字同色，一起居中）。</summary>
+    /// <summary>圆角按钮（高 24、圆角 4）：fill/fore 由调用方定（主操作蓝底白字，次要灰底黑字；BorderColor 给了就是白底描边的次按钮）；Icon 是字前面的小图标（和字同色，一起居中）。</summary>
     class RButton : Button
     {
-        public Color FillColor = Theme.Accent, TextColor = Color.White;
+        public Color FillColor = Theme.Accent, TextColor = Color.White, BorderColor = Color.Empty;
         bool hover;
         IconBar.IconPainter icon;
 
@@ -205,7 +234,7 @@ namespace UndtSim
         protected override void OnPaint(PaintEventArgs e)
         {
             Color fill = !Enabled ? Theme.Idle : hover ? Theme.Shade(FillColor, 0.06f) : FillColor;
-            Theme.FillRound(e.Graphics, this, ClientRectangle, Theme.CtlRadius, fill, Color.Empty);
+            Theme.FillRound(e.Graphics, this, ClientRectangle, Theme.CtlRadius, fill, !Enabled || BorderColor.IsEmpty ? Color.Empty : hover ? Theme.EdgeHover : BorderColor);
             Color fore = Enabled ? TextColor : Theme.Muted;
             if (icon == null)
             {

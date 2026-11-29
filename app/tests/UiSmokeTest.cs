@@ -1837,6 +1837,8 @@ class UiSmokeTest
         var noise = (System.Collections.Generic.Dictionary<string, object>)((System.Collections.Generic.Dictionary<string, object>)sy["noise"])["noise_rms_rf_equiv"];
         noise["value"] = null;
         noise["status"] = "not_identified";
+        // 改了 system 节：像重新发布一样重算它的节 SHA-256（导入时按内容核对，留旧哈希的会被拒收）
+        sy["sha256"] = CalibrationProfile.SectionHash(System.Text.Encoding.UTF8.GetBytes(UndtJson.Write(d)), "system");
         return UndtJson.Write(d);
     }
 
@@ -2063,7 +2065,22 @@ class UiSmokeTest
     // 要 ABI 4 的 undt.dll、bin\TpacGrab.exe 和仓库的 Python 环境（.venv）；缺了就跳过并写明（回放不依赖它们）。
     static async Task WeldWizard(WeldForm f, string bin, bool live)
     {
-        string skip = !live ? "没有真内核" : !File.Exists(GrabClient.Exe) ? "没有 bin\\TpacGrab.exe" : CalibPython.Find() == null ? "没有 Python 标定环境（.venv / UNDT_PYTHON）" : null;
+        // 圆点里的数字 / ✓ / !（步骤条、任务行、采集位置）按墨迹居中：各画在白底上，深色像素外框的中心离圆心不超过 1 px
+        using (var bmp = new Bitmap(48, 48))
+        using (Graphics g = Graphics.FromImage(bmp))
+            foreach (int d in new[] { 18, 20, 22 })
+                foreach (string mk in new[] { "1", "2", "3", "4", "5", "8", "✓", "!" })
+                {
+                    g.Clear(Color.White);
+                    Theme.Badge(g, 24, 24, d, Color.White, Color.Empty, mk, Color.Black);
+                    int x0 = 48, x1 = -1, y0 = 48, y1 = -1;
+                    for (int y = 0; y < 48; y++)
+                        for (int x = 0; x < 48; x++)
+                            if (bmp.GetPixel(x, y).R < 128) { x0 = Math.Min(x0, x); x1 = Math.Max(x1, x); y0 = Math.Min(y0, y); y1 = Math.Max(y1, y); }
+                    double cx = (x0 + x1 + 1) / 2.0, cy = (y0 + y1 + 1) / 2.0;
+                    Check(x1 >= 0 && Math.Abs(cx - 24) <= 1 && Math.Abs(cy - 24) <= 1, "直径 " + d + " 的圆点里「" + mk + "」居中：墨迹中心 (" + cx + ", " + cy + ")，圆心 (24, 24)");
+                }
+        string skip =!live ? "没有真内核" : !File.Exists(GrabClient.Exe) ? "没有 bin\\TpacGrab.exe" : CalibPython.Find() == null ? "没有 Python 标定环境（.venv / UNDT_PYTHON）" : null;
         if (skip != null) { Console.WriteLine("SKIP 标定向导端到端：" + skip); return; }
         string tmp = Path.Combine(Path.GetTempPath(), "undt_wizard_" + System.Diagnostics.Process.GetCurrentProcess().Id);
         Directory.CreateDirectory(tmp);
@@ -2086,11 +2103,14 @@ class UiSmokeTest
             if (files != null) w.PickFiles = what => files.Dequeue();
             w.rate.Selected = 1;                                   // 25 MHz：点数少，Python 求解快
             w.noiseFrames.Value = 8; w.holeFrames.Value = 2; w.bgN.Value = 3; w.bgFrames.Value = 4; w.holdFrames.Value = 4;
+            Check(w.LayoutCheck() == null, "向导第 ① 步（没连接）排版：" + w.LayoutCheck());
+            Check(w.Primary != null && w.Primary.Text == "连接并锁定", "没连接时唯一的主按钮是「连接并锁定」：" + (w.Primary == null ? "没有" : w.Primary.Text));
             await Step(w.Connect, "连接");
             if (files == null)
             {
-                Check(new[] { w.LConn, w.LTgc, w.LAvg, w.LRaw, w.LTx }.All(l => l.State == 1) && !w.nEl.Enabled && !w.pitch.Enabled && !w.rate.Enabled && w.baseGain.Enabled,
-                    "第 ① 步：连上后五盏灯都绿（已连接、TGC 关、检波 / 平均关、原始 RF、CTFM 单阵元发射），探头和采样率锁死，增益还能改");
+                Check(new[] { w.LConn, w.LTgc, w.LAvg, w.LRaw, w.LTx, w.LAper }.All(l => l.State == 1) && !w.nEl.Enabled && !w.pitch.Enabled && !w.rate.Enabled && w.baseGain.Enabled,
+                    "第 ① 步：连上后六盏读回灯都绿（已连接、TGC 关、检波 / 平均关、原始 RF、CTFM 单阵元发射、接收孔径），探头和采样率锁死，增益还能改：" + string.Join(" | ", new[] { w.LConn, w.LTgc, w.LAvg, w.LRaw, w.LTx, w.LAper }.Select(l => l.Text)));
+                Check(w.Primary != null && w.Primary.Text.StartsWith("采 3 档"), "连上后主按钮移到下一件事「采 3 档」：" + (w.Primary == null ? "没有" : w.Primary.Text));
             }
             await Step(w.CheckLinearity, "增益线性");
             await Step(w.CheckTiming, "延迟窗对时");
@@ -2098,15 +2118,17 @@ class UiSmokeTest
             await Step(w.CheckGhost, "PRF 鬼波");
             if (files == null)
             {
-                Check(w.LLin.State == 1 && w.LTim.State == 1 && w.LNoise.State == 1 && w.LGhost.State == 1, "第 ① 步体检：增益步进、延迟窗对时、噪底、鬼波都合格：" + string.Join(" | ", new[] { w.LLin, w.LTim, w.LNoise, w.LGhost }.Select(l => l.Text)));
+                Check(w.LLin.State == 1 && w.LTim.State == 1 && w.LNoise.State == 1 && w.LGhost.State == 1 && w.TLin.State == 2 && w.TTim.State == 2 && w.TNoise.State == 2,
+                    "第 ① 步体检：增益步进、延迟窗对时、噪底、鬼波都合格，三项任务都打 ✓：" + string.Join(" | ", new[] { w.LLin, w.LTim, w.LNoise, w.LGhost }.Select(l => l.Text)));
                 Check(w.Scope.Trace != null && !double.IsNaN(w.Scope.GateFrom), "第 ① 步：右边实时 A 扫有波形和时间门");
+                Check(w.Primary == w.Next && w.LayoutCheck() == null, "体检做完：主按钮是「下一步」，排版干净：" + w.LayoutCheck());
             }
             if (shots) Shot(w, Path.Combine(bin, "ui_calib_step1.png"));
             w.Go(1);
-            Check(w.Steps.Current == 1 && w.Table.Rows.Count == 3 && w.S.Blocks.Count == 3, "第 ② 步：默认预设填了 3 行试块（可增删）");
+            Check(w.Steps.Current == 1 && w.Table.Rows.Count == 3 && w.S.Blocks.Count == 3 && w.LayoutCheck() == null, "第 ② 步：默认预设填了 3 行试块（可增删），排版：" + w.LayoutCheck());
             for (int k = 0; k < w.S.Blocks.Count; k++)
             {
-                w.Table.CurrentCell = w.Table.Rows[k].Cells[0];
+                w.Table.Selected = k;
                 for (int m = 0; m < (k == 0 ? 3 : 1); m++)        // 参考孔重耦合 3 次
                 {
                     if (m > 0) await Step(w.NextMount, "下一次耦合");
@@ -2117,23 +2139,74 @@ class UiSmokeTest
                         // 护栏线：块25 的侧壁距 25 mm → 最早侧壁波比孔的回波晚 (√(25² + 4·25²) − 25)/c ≈ 5.2 µs；门收在它之前
                         Check(!double.IsNaN(w.Scope.Guard) && w.Scope.GateTo < w.Scope.Guard && Math.Abs((w.Scope.Guard - w.Scope.GateFrom) * 1e6 - (1.5 - 0.3 + 5.24)) < 0.3 && w.LClip.State == 1,
                             "第 ② 步：时间门在橙色护栏线（最早侧壁波）之前，门内不削波：门 " + (w.Scope.GateFrom * 1e6).ToString("F2") + "–" + (w.Scope.GateTo * 1e6).ToString("F2") + " µs，护栏线 " + (w.Scope.Guard * 1e6).ToString("F2") + " µs");
-                        if (shots) Shot(w, Path.Combine(bin, "ui_calib_step2.png"));
+                        Check(w.Primary != null && w.Primary.Text.StartsWith("采台阶面") && w.THole.State == 2, "采完孔：主按钮移到「采台阶面 / 底波」：" + (w.Primary == null ? "没有" : w.Primary.Text));
+                        if (shots) Shot(w, Path.Combine(bin, "ui_calib_step2.png"));   // 在故意削波之前截：正常采完孔的样子
+                        // #4 重采门内削波：这一批当场删掉，已经接受的那一份（文件和引用）不动
+                        CalAcq kept = w.S.Acqs.Single(q => q.Group == "块25-hole-m0");
+                        string keptFile = Path.Combine(w.S.Dir, kept.Files[0]), keptSha = Sha(keptFile);
+                        int nfiles = Directory.GetFiles(w.S.Dir, "*.npy").Length;
+                        double g0 = w.hiGain.Value;
+                        w.hiGain.Value = g0 + 40;
+                        Check(!await w.Do(w.GrabHole) && w.LastError.Contains("门内削波") && Directory.GetFiles(w.S.Dir, "*.npy").Length == nfiles
+                            && w.S.Acqs.Single(q => q.Group == "块25-hole-m0") == kept && File.Exists(keptFile) && Sha(keptFile) == keptSha,
+                            "#4 重采削波：不登记、这一批文件删掉、上一份已接受的文件和引用不变：" + w.LastError.Split('\n')[0]);
+                        w.hiGain.Value = g0;
                     }
                     await Step(w.GrabPlane, w.S.Blocks[k].Id + " 台阶面 / 底波");
                 }
             }
-            if (files == null) Check(w.Guide.Mode == WizardGuide.Kind.Center || w.Guide.Mode == WizardGuide.Kind.Remount, "第 ② 步：左下是探头对中 / 重耦合的引导示意");
+            if (files == null)
+            {
+                Check(w.Guide.Mode == WizardGuide.Kind.Center || w.Guide.Mode == WizardGuide.Kind.Remount, "第 ② 步：左下是探头对中 / 重耦合的引导示意");
+                // #5 改了试块几何：这块的采集作废（不把旧 RF 记成新几何），别的块不动；改回来也不复活（冻结的是采集那一刻的几何），重采
+                w.Table.Selected = 2;
+                int others = w.S.Acqs.Count(q => q.Block != w.S.Blocks[2]);
+                w.bDepth.Text = "76"; w.bDepth.Commit();
+                Check(!w.S.Acqs.Any(q => q.Block == w.S.Blocks[2]) && w.S.Acqs.Count == others && w.Status.Text.Contains("作废"), "#5 改了块75 的孔深：这块的采集作废、别的不动：" + w.Status.Text);
+                w.bDepth.Text = "75"; w.bDepth.Commit();
+                Check(!w.S.Acqs.Any(q => q.Block == w.S.Blocks[2]), "#5 改回原值也不复活：要重采");
+                await Step(w.GrabHole, "块75 孔（重采）");
+                await Step(w.GrabPlane, "块75 台阶面 / 底波（重采）");
+            }
             w.Go(2);                                                // 到时差只是提示灯：不管它什么颜色，下一步都能走
             Check(w.Steps.Current == 2, "到时差提示灯不拦下一步（声速还没标）：" + w.LArrive.Text);
             w.Batch.Selected = 1;                                   // 不同批：独立标定目标件
-            for (int m = 0; m < 3; m++) await Step(w.GrabTargetBackwall, "目标件底波");
+            for (int m = 0; m < 3; m++)
+            {
+                if (m > 0) await Step(w.NextBwMount, "下一次耦合（目标件底波）");
+                await Step(w.GrabTargetBackwall, "目标件底波");
+                if (m == 0 && files == null)
+                {
+                    await Step(w.GrabTargetBackwall, "目标件底波（同一次重采）");   // #18 不点「下一次耦合」重采：还是第 1 次，不会多出一组
+                    Check(w.S.Count("tgt-bw") == 1, "#18 没点「下一次耦合」的重采不算新的耦合：" + w.S.Count("tgt-bw"));
+                }
+            }
             for (int k = 0; k < 3; k++) await Step(w.GrabBackground, "母材位置");
-            if (files == null) Check(w.Guide.Mode == WizardGuide.Kind.Ring && w.Guide.Done == 3, "第 ③ 步：圆盘上 3 个母材位置都变绿");
+            if (files == null)
+            {
+                int before = w.S.Count("bg");
+                await Step(w.GrabBackground, "母材（都采完后再点：重采选中的那一处）");
+                Check(before == 3 && w.S.Count("bg") == 3 && w.S.Acqs.Where(q => q.Purpose == "bg").Select(q => q.Position).OrderBy(x => x).SequenceEqual(new[] { 1, 2, 3 }),
+                    "#18 采满 3 处后再采：重采选中的那一处，不绕回第 1 处多出第 4 处：" + string.Join(",", w.S.Acqs.Where(q => q.Purpose == "bg").Select(q => q.Position)));
+                Check(w.Ring.Mode == WizardGuide.Kind.Ring && w.Ring.Done == 3, "第 ③ 步：母材卡片里的圆盘上 3 个位置都变绿");
+                Check(w.LBgCount.Visible && w.LBgNoise.Visible && !w.LLevel.Visible && !w.LArrive.Visible && w.LBgNoise.Text.Contains("散斑 RMS"),
+                    "#18 母材模式只显示门内削波、帧间噪底 / 散斑 RMS、已采位置，不显示幅值和到时差灯：" + w.LBgNoise.Text);
+                Check(w.LayoutCheck() == null, "第 ③ 步排版：" + w.LayoutCheck());
+            }
             if (shots) Shot(w, Path.Combine(bin, "ui_calib_step3.png"));
             w.Go(3);
             await Step(w.GrabHoldout, "留出缺陷");
+            // #15 没有 Python：清单照样先原子写出，原因里写清单在哪
+            string py = Environment.GetEnvironmentVariable("UNDT_PYTHON");
+            Environment.SetEnvironmentVariable("UNDT_PYTHON", Path.Combine(tmp, "没有这个 python.exe"));
+            bool solved = await w.Do(w.Solve);
+            Environment.SetEnvironmentVariable("UNDT_PYTHON", py);
+            string man = Path.Combine(w.S.Dir, "wizard-" + Path.GetFileName(w.S.Dir) + ".undtset.json");
+            Check(!solved && w.LastError.Contains("清单已写出") && File.Exists(man) && w.CalPath == null, "#15 找不到 Python：清单先写出了（" + man + "）：" + w.LastError.Split('\n')[0]);
             await Step(w.Solve, "求解");
         }
+
+        string Sha(string path) { using (var h = System.Security.Cryptography.SHA256.Create()) return string.Concat(h.ComputeHash(File.ReadAllBytes(path)).Select(x => x.ToString("x2"))); }
         try
         {
             f.NewProject("plate");
@@ -2141,7 +2214,8 @@ class UiSmokeTest
             await Idle(f);
             f.OpenCalibWizard(false);
             w = f.Wizard;
-            Check(w != null && w.Width >= f.Width * 80 / 100 && w.Width <= f.Width && w.Steps.Current == 0 && WizardSteps.Names.Length == 4, "向导：约占主窗口 85 %，四步进度条");
+            Check(w != null && w.Width == Math.Max(Theme.Px(1000), Math.Min(Theme.Px(1360), f.Width - Theme.Px(48))) && w.Width <= f.Width && w.Steps.Current == 0 && WizardSteps.Names.Length == 4,
+                "向导：宽 = min(1360, 主窗口 − 48)（大屏不铺满），四步进度条：" + (w == null ? 0 : w.Width) + " / 主窗口 " + f.Width);
             var sw = System.Diagnostics.Stopwatch.StartNew();
             await Run(null, true);
             object id = UndtJson.Get(w.Doc, "identity"), se = UndtJson.Get(w.Doc, "scope_evidence"), mat = UndtJson.Get(w.Doc, "material"), sys = UndtJson.Get(w.Doc, "system");
@@ -2155,11 +2229,31 @@ class UiSmokeTest
             Check((bool)UndtJson.Get(UndtJson.Get(UndtJson.Get(sys, "checks"), "gain_linearity"), "passed") && (bool)UndtJson.Get(UndtJson.Get(UndtJson.Get(sys, "checks"), "window_timing"), "passed")
                 && UndtJson.Arr(UndtJson.Get(sys, "noise"), "by_gain").Length >= 1, "系统节：增益线性、延迟窗对时合格，有各增益档噪底表");
             Check(w.Overlay.Trace != null && All<Label>(w.Report).Any(l => l.Text == "system 系统") && All<Label>(w.Report).Any(l => l.Text == "material 材料") && All<Label>(w.Report).Any(l => l.Text == "✓")
-                && w.SaveButton.Visible && w.ApplyButton.Visible, "体检单：左边叠画留出盲测波形，右边 system / material 两张卡片和对照表，底部「保存」「立即应用」");
+                && All<Label>(w.Report).Any(l => l.Text.StartsWith("✓ 盲测 ")) && w.SaveButton.Visible && w.ApplyButton.Visible && w.ApplyButton.Enabled && w.Primary == w.ApplyButton,
+                "体检单：上面叠画留出盲测波形，下面 system / material 两张卡片、盲测徽章和对照表；主按钮是「立即应用」");
+            Check(w.LayoutCheck() == null, "第 ④ 步体检单排版：" + w.LayoutCheck());
+            // #6 每个定量观测都带验收用的门；台阶面块的台阶面、底面各一个门；#13 目标件底波带侧壁距离
+            var mf = (System.Collections.Generic.Dictionary<string, object>)UndtJson.Read(File.ReadAllText(Path.Combine(w.S.Dir, "wizard-" + Path.GetFileName(w.S.Dir) + ".undtset.json"), System.Text.Encoding.UTF8));
+            object[] obs = UndtJson.Arr(mf, "observations");
+            Func<string, object> ob = oid => obs.FirstOrDefault(o => UndtJson.Str(o, "observation_id") == oid);
+            string[] gated = obs.Where(o => new[] { "velocity", "attenuation", "reference", "hole" }.Contains(UndtJson.Str(o, "role")) && UndtJson.Str(UndtJson.Get(o, "feature"), "kind") != "roi").Select(o => UndtJson.Str(o, "observation_id")).ToArray();
+            object[] gs = UndtJson.Arr(ob("o-块25-plane-m0-s"), "gate_s"), gb = UndtJson.Arr(ob("o-块25-plane-m0-b"), "gate_s");
+            Check(gated.Length > 10 && gated.All(oid => UndtJson.Arr(ob(oid), "gate_s") != null) && gs != null && gb != null && System.Convert.ToDouble(gb[0]) > System.Convert.ToDouble(gs[1])
+                && UndtJson.Num(UndtJson.Get(ob("o-tgt-bw-m0-a"), "feature"), "sidewall_e_m") == 0.04 && UndtJson.Arr(ob("o-tgt-bw-m0-a"), "gate_s") != null && UndtJson.Num(UndtJson.Get(mf, "setup"), "first_element") == 0,
+                "#6 / #13 清单：孔、参考孔、留出孔、台阶面、底面、目标件底波的观测都带门（台阶面和底面各一个），目标件底波带侧壁距 40 mm，setup 记起始阵元：" + gated.Length + " 条");
             Application.DoEvents();
             Shot(w, Path.Combine(bin, "ui_calib_step4.png"));
+            // #15 结果绑在清单版本上：之后再采一次（数据集变了），结果过期、保存 / 应用变灰，「立即应用」点了也不应用；重新求解又能用
+            await Step(w.NextHoldMount, "留出缺陷下一次耦合");
+            await Step(w.GrabHoldout, "留出缺陷第 2 次");
+            Check(!w.Fresh && !w.ApplyButton.Enabled && !w.SaveButton.Enabled && w.Primary != null && w.Primary.Text.Contains("求解"), "#15 求解后又采：结果过期，保存 / 应用变灰，主按钮回到求解：" + (w.Primary == null ? "没有" : w.Primary.Text));
+            w.Apply();
+            Check(f.Wizard == w && f.setup.Cal == null, "#15 过期的结果点「立即应用」不应用");
+            await Step(w.Solve, "重新求解");
+            Check(w.Fresh && w.ApplyButton.Enabled, "#15 重新求解：结果又对应现在的清单");
             Console.WriteLine("标定向导（模拟源，四步 + Python 求解）：" + sw.Elapsed.TotalSeconds.ToString("F1") + " s，盲孔 " + herr.ToString("+0.00;-0.00") + " dB，参考孔自回放 " + UndtJson.Num(refRow, "error_db").ToString("+0.00;-0.00") + " dB");
-            var files = new System.Collections.Generic.Queue<string[]>(w.S.Acqs.Select(a => Directory.GetFiles(w.S.Dir, a.Group + "_*.npy").OrderBy(x => x).ToArray()));
+            // 导入回放的文件：每组验收通过的那一批（重采过的组只用最后接受的那批；没验收的批次已经删了）
+            var files = new System.Collections.Generic.Queue<string[]>(w.S.Acqs.Where(a => a.Group != "hold-m1").Select(a => a.Files.Select(x => Path.Combine(w.S.Dir, x)).OrderBy(x => x).ToArray()));
             string dir1 = w.S.Dir, profile = UndtJson.Str(id, "profile_id");
 
             // 「立即应用到当前仿真」：向导关掉，主工作台按这份档案进标定模式
@@ -2207,11 +2301,69 @@ class UiSmokeTest
             double herr2 = UndtJson.Num(UndtJson.Arr(UndtJson.Get(w.Doc, "scope_evidence"), "results")[0], "error_db");
             Check(UndtJson.Str(UndtJson.Get(w.Doc, "identity"), "status") == "validated" && Math.Abs(herr2 - herr) < 0.1 && w.LConn.Text.StartsWith("导入文件夹"),
                 "导入文件夹模式：和直连采集同一个结论（盲孔 " + herr2.ToString("F2") + " / " + herr.ToString("F2") + " dB）");
+            // #14 文件头没记增益：开关关着拒收（默认值不冒充实际增益）；打开后按操作记录填，数字增益就是填的那个
+            string bare = Path.Combine(tmp, "无增益头"), src = Path.Combine(w.S.Dir, w.S.Acqs.First(a => a.Group == "lin-0").Files[0]);
+            Directory.CreateDirectory(bare);
+            string bareNpy = Path.Combine(bare, "frame.npy");
+            File.Copy(src, bareNpy, true);
+            File.WriteAllLines(Path.ChangeExtension(bareNpy, ".txt"), File.ReadAllLines(Path.ChangeExtension(src, ".txt")).Where(l => !l.StartsWith("gain_")));
+            w.PickFiles = what => new[] { bareNpy };
+            Check(!await w.Do(w.CheckLinearity) && w.LastError.Contains("文件头没记增益") && w.LastError.Contains("按记录填增益"), "#14 文件头没记增益、开关关着：拒收并说清怎么办：" + w.LastError.Split('\n')[0]);
+            w.logGain.Flip();
+            w.digitalGain.Text = "3"; w.digitalGain.Commit();
+            await Step(w.CheckLinearity, "按记录填增益导入");
+            string lin0 = Path.ChangeExtension(Path.Combine(w.S.Dir, w.S.Acqs.First(a => a.Group == "lin-0").Files[0]), ".txt");
+            Check(File.ReadAllLines(lin0).Contains("gain_digital_db=3"), "#14 打开「按记录填增益」：数字增益按填的 3 dB 记");
             string dir2 = w.S.Dir;
             w.Close();
             await Task.Delay(300);
             Check(f.Wizard == null && System.Diagnostics.Process.GetProcessesByName("TpacGrab").Length == 0, "向导关掉后没有残留的 TpacGrab 进程");
             foreach (string d in new[] { dir1, dir2 }) if (Directory.Exists(d)) Directory.Delete(d, true);
+
+            // 窄屏 1366×768 的向导；#1 读回明确不符就不算连上；#2 连接前预检改 25 MHz、连上后受控切 25 MHz；#3 采集中途关向导：先取消（关发射）再关，不留进程
+            Fit(f, 1366, 768);
+            Application.DoEvents();
+            f.OpenCalibWizard(false);
+            w = f.Wizard;
+            w.Source.Selected = 1;
+            w.MockChecks = new System.Collections.Generic.Dictionary<string, object> { { "tgc_off", "mismatch" } };
+            Check(!await w.Do(w.Connect) && !w.Connected && w.LTgc.State == 3 && w.LastError.Contains("读回和设置不符") && w.LastError.Contains("TGC"),
+                "#1 读回 TGC 明确不符：红灯、不算连上、不许采：" + w.LastError.Split('\n')[0]);
+            Check(!await w.Do(w.CheckLinearity) && w.LastError.Contains("先在第 ① 步连接"), "#1 没连上（读回不符）不能采");
+            w.MockChecks = new System.Collections.Generic.Dictionary<string, object> { { "averaging_off", "unsupported" } };
+            w.Source.Selected = 0; w.Source.Selected = 1;           // 换一下来源：断开重连
+            w.tgtT.Text = "300"; w.tgtT.Commit(); w.holdDepth.Text = "50"; w.holdDepth.Commit();   // 留出孔 50 → 底面 300 mm：一个窗 50 MHz 装不下、25 MHz 装得下
+            Check(w.rate.Selected == 0, "测试前提：50 MHz");
+            await Step(w.Connect, "连接（预检）");
+            Check(w.Connected && w.rate.Selected == 1 && w.LAvg.State == 2 && w.LTgc.State == 1, "#2 连接前预检：最深的窗 50 MHz 装不下 → 先改 25 MHz；#1 设备不能读回的项橙灯、照样能连：" + w.LAvg.Text);
+            Check(w.LayoutCheck() == null, "1366×768 向导第 ① 步排版：" + w.LayoutCheck());
+            await Step(w.SwitchRate, "受控切 25 MHz");
+            Check(w.Connected && w.rate.Selected == 1 && !w.RateButton.Visible && w.LTgc.State == 1, "#2 已连接时受控切 25 MHz：停发射、重新配置、读回核对后照样连着");
+            w.Go(1);
+            for (int t = 0; t < 100 && w.Busy; t++) await Task.Delay(30);
+            Check(w.LayoutCheck() == null, "1366×768 向导第 ② 步排版：" + w.LayoutCheck());
+            Shot(w, Path.Combine(bin, "ui_calib_narrow.png"));
+            w.Go(2);
+            for (int t = 0; t < 100 && w.Busy; t++) await Task.Delay(30);
+            // #13 侧壁太近：最早侧壁波离底波不到一个脉冲 → 这个位置不能定量，不登记，也不硬留一段门放行
+            w.Batch.Selected = 1;
+            w.tgtSide.Text = "2"; w.tgtSide.Commit();
+            Check(!await w.Do(w.GrabTargetBackwall) && w.LastError.Contains("不能用于定量") && w.S.Count("tgt-bw") == 0, "#13 侧壁距 2 mm：门里装不下一个脉冲，报「不能用于定量」、不登记：" + w.LastError.Split('\n')[0]);
+            w.tgtSide.Text = "40"; w.tgtSide.Commit();
+            w.bgFrames.Value = 400;                                 // 一组 400 帧：够关窗时还在采
+            Task<bool> longGrab = w.Do(w.GrabBackground);
+            for (int t = 0; t < 100 && !w.Busy; t++) await Task.Delay(20);
+            await Task.Delay(400);
+            var closing = System.Diagnostics.Stopwatch.StartNew();
+            w.Close();
+            Check(f.Wizard == w, "#3 采集中途关：不硬关，先取消");
+            await longGrab;
+            for (int t = 0; t < 200 && f.Wizard != null; t++) await Task.Delay(50);
+            await Task.Delay(300);
+            Check(f.Wizard == null && closing.ElapsedMilliseconds < 8000 && System.Diagnostics.Process.GetProcessesByName("TpacGrab").Length == 0 && w.S.Count("bg") == 0,
+                "#3 采集中途关向导：取消在采的组（不登记）、" + closing.ElapsedMilliseconds + " ms 内关掉，没有残留的 TpacGrab 进程");
+            if (Directory.Exists(w.S.Dir)) Directory.Delete(w.S.Dir, true);
+            Fit(f, 1440, 860);
             f.UnbindCalibration();
         }
         finally

@@ -14,49 +14,82 @@ using System.Threading.Tasks;
 
 namespace UndtSim
 {
-    /// <summary>bin\TpacGrab.exe serve 的客户端。请求用 ASCII JSON（UndtJson.Write：中文路径转义后不受管道编码影响）；一次只发一个请求。
-    /// 关掉时发 quit 再等它自己退出（真机要先关发射、断开），3 s 不退才杀。</summary>
+    /// <summary>bin\TpacGrab.exe serve 的客户端。请求用 ASCII JSON（UndtJson.Write：中文路径转义后不受管道编码影响）；一次只等一个响应。
+    /// 取消（cancel 行，采集程序不回）只拿写锁、不排在等响应的锁后面：在采的那组帧间看到就关发射、回「已取消」。每个请求有超时，到点先取消、再等 5 s、还不回才杀。
+    /// 关掉时发 cancel + quit、关 stdin，等它自己退（取消在采的、关发射、读回确认、断开；--parent 让它在本程序没了时也自己退），8 s 不退才杀。</summary>
     sealed class GrabClient : IDisposable
     {
         Process p;
-        readonly object gate = new object();
+        readonly object io = new object(), wr = new object();   // io：一问一答排队；wr：只管往 stdin 写一行（取消不等 io）
         public bool Mock { get; private set; }
-        public bool Running { get { return p != null && !p.HasExited; } }
+        public bool Running { get { Process q = p; return q != null && !q.HasExited; } }
         public static string Exe { get { return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "TpacGrab.exe"); } }
+        internal static double TimeoutScale = 1;   // 测试缩短超时用
 
         public void Start(bool mock)
         {
             Dispose();
             if (!File.Exists(Exe)) throw new FileNotFoundException("没有采集程序 " + Exe + "（运行 build.bat 生成）");
             Mock = mock;
-            p = Process.Start(new ProcessStartInfo(Exe, (mock ? "--mock " : "") + "serve")
+            p = Process.Start(new ProcessStartInfo(Exe, (mock ? "--mock " : "") + "--parent " + Process.GetCurrentProcess().Id + " serve")
             {
                 UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true,
                 StandardOutputEncoding = Encoding.UTF8, WorkingDirectory = AppDomain.CurrentDomain.BaseDirectory,
             });
         }
 
-        /// <summary>发一个请求、等响应（后台线程上读写，不卡界面）。ok = false 时抛 InvalidOperationException（原因是采集程序给的中文）。</summary>
+        /// <summary>每种请求最多等多久（ms）：连采按帧数加，导入按文件数加。</summary>
+        internal static int Timeout(string cmd, Dictionary<string, object> q)
+        {
+            double ms = cmd == "window" ? 10000 : cmd == "grab" ? 30000 + 3000 * UndtJson.Num(q, "frames", 32)
+                : cmd == "import" ? 60000 + 5000 * ((UndtJson.Arr(q, "files") ?? new object[1]).Length) : 30000;
+            return (int)(ms * TimeoutScale);
+        }
+
+        /// <summary>发一个请求、等响应（后台线程上读写，不卡界面）。ok = false 时抛 InvalidOperationException（原因是采集程序给的中文）；超时抛 TimeoutException。</summary>
         public Task<Dictionary<string, object>> Send(string cmd, Dictionary<string, object> q = null)
         {
             q = q == null ? new Dictionary<string, object>() : new Dictionary<string, object>(q);
             q["cmd"] = cmd;
             string line = UndtJson.Write(q);
+            int ms = Timeout(cmd, q);
             return Task.Run(() =>
             {
-                lock (gate)
+                lock (io)
                 {
-                    if (!Running) throw new InvalidOperationException("采集程序没在运行");
-                    p.StandardInput.WriteLine(line);
-                    p.StandardInput.Flush();
-                    string a = p.StandardOutput.ReadLine();
-                    if (a == null) throw new InvalidOperationException("采集程序退出了（退出码 " + (p.HasExited ? p.ExitCode.ToString() : "?") + "）");
+                    Process pr = p;
+                    if (pr == null || pr.HasExited) throw new InvalidOperationException("采集程序没在运行");
+                    lock (wr) { pr.StandardInput.WriteLine(line); pr.StandardInput.Flush(); }
+                    Task<string> read = pr.StandardOutput.ReadLineAsync();
+                    bool late = !read.Wait(ms);
+                    if (late)
+                    {
+                        Cancel();                                   // 先让它自己停（关发射），再等一会儿它回「已取消」，协议还对得上
+                        if (!read.Wait(5000)) { Kill(pr); throw new TimeoutException("采集程序 " + ms / 1000 + " s 没回「" + cmd + "」，取消后也没回：已结束它，重新连接"); }
+                    }
+                    string a = read.Result;
+                    if (a == null) throw new InvalidOperationException("采集程序退出了（退出码 " + ExitCode(pr) + "）");
+                    if (late) throw new TimeoutException("采集程序 " + ms / 1000 + " s 没做完「" + cmd + "」：已取消");
                     var r = UndtJson.Read(a) as Dictionary<string, object>;
                     if (r == null || !(UndtJson.Get(r, "ok") is bool) || !(bool)r["ok"]) throw new InvalidOperationException(UndtJson.Str(r, "error") ?? "采集程序的响应看不懂：" + a);
                     return r;
                 }
             });
         }
+
+        /// <summary>取消在采的（和排在它前面的）请求：采集程序帧间看到就停、关发射，那个请求回「已取消」。不等响应、不排队，任何线程都能调。</summary>
+        public void Cancel()
+        {
+            Process pr = p;
+            if (pr == null) return;
+            lock (wr)
+                try { if (!pr.HasExited) { pr.StandardInput.WriteLine("{\"cmd\":\"cancel\"}"); pr.StandardInput.Flush(); } }
+                catch (Exception e) when (e is IOException || e is InvalidOperationException || e is ObjectDisposedException) { }
+        }
+
+        static string ExitCode(Process q) { try { return q.HasExited ? q.ExitCode.ToString() : "?"; } catch (InvalidOperationException) { return "?"; } }   // 已经 Dispose 的进程对象问不了
+
+        static void Kill(Process q) { try { if (!q.HasExited) q.Kill(); } catch (Exception e) when (e is InvalidOperationException || e is System.ComponentModel.Win32Exception) { } }
 
         public void Dispose()
         {
@@ -67,11 +100,11 @@ namespace UndtSim
             {
                 if (!q.HasExited)
                 {
-                    lock (gate) { q.StandardInput.WriteLine("{\"cmd\":\"quit\"}"); q.StandardInput.Close(); }
-                    if (!q.WaitForExit(3000)) q.Kill();
+                    lock (wr) { q.StandardInput.WriteLine("{\"cmd\":\"cancel\"}"); q.StandardInput.WriteLine("{\"cmd\":\"quit\"}"); q.StandardInput.Close(); }
+                    if (!q.WaitForExit(8000)) Kill(q);
                 }
             }
-            catch (Exception e) when (e is IOException || e is InvalidOperationException || e is System.ComponentModel.Win32Exception) { try { q.Kill(); } catch (InvalidOperationException) { } }
+            catch (Exception e) when (e is IOException || e is InvalidOperationException || e is ObjectDisposedException) { Kill(q); }
             q.Dispose();
         }
     }
@@ -88,16 +121,26 @@ namespace UndtSim
         public double Side = 25;             // 声轴到最近侧壁的距离 e，mm；0 = 很宽，不画护栏线
         public double Step;                  // 孔后台阶面的深度，mm；0 = 没有
         public bool Backwall = true;         // 底面是完整平面（能当到时参考）
+        public CalBlock Copy() { return (CalBlock)MemberwiseClone(); }
+        /// <summary>几何指纹：采集时冻结，之后表里这一行改了就对不上（那几组采集作废）。</summary>
+        public string Geometry { get { return string.Join("|", Kind, CalibPython.Num(Depth), CalibPython.Num(Dia), CalibPython.Num(Height), CalibPython.Num(Side), CalibPython.Num(Step), Backwall); } }
     }
 
-    /// <summary>一次采集（一个采集组）：干什么用的、在哪块上、第几次耦合 / 第几个位置、增益、门。观测在写清单时由它们生成。</summary>
+    /// <summary>一次采集（一个采集组）：干什么用的、在哪块上、第几次耦合 / 第几个位置、增益、验收用的门。观测在写清单时由它们生成。
+    /// Snap / Roi / Key 是采集那一刻冻结的（#5）：之后改试块表、目标件参数、换采集源都不会把旧 RF 改记成别的几何或仪器——依赖变了这组就作废、要重采。</summary>
     sealed class CalAcq
     {
         public string Group, Purpose;        // Purpose：lin / tim / noise / hole / plane / tgt-bw / bg / hold
-        public CalBlock Block;
+        public CalBlock Block;               // 表里的那一行（界面按它分组显示）
+        public CalBlock Snap;                // 冻结的几何（孔、台阶、底面、侧壁距；目标件底波 / 留出孔也放这里）
+        public double[] Roi;                 // 母材背景框深度 [z0, z1]，mm
         public int Mount, Position;
         public double Gain, Peak;            // Peak：门内平均帧峰值（计数），重耦合极差用
-        public double[] Gate;
+        public string Key = "", Material = CalibSession.RefMat;
+        public string[] Files = new string[0];   // 这一批写的 .npy（相对数据集目录）
+        /// <summary>验收用的门（s），原样写进对应观测：第 0 个是主特征；台阶面 / 底波那组有台阶面时 [台阶面, 底面]。</summary>
+        public List<double[]> Gates = new List<double[]>();
+        public double[] Gate { get { return Gates.Count > 0 ? Gates[0] : null; } set { Gates.Clear(); if (value != null) Gates.Add(value); } }
     }
 
     /// <summary>一次标定的数据集。Dir 里是数据文件（TpacGrab 写的 .npy + .txt）和清单；内容全是清单里的字典，最后原样序列化。</summary>
@@ -112,7 +155,16 @@ namespace UndtSim
         public string MaterialName = "steel";
         public double Rho = 7850, Cl = 5900, Ct = 3230;
         public bool SameBatch = true;
-        public double RefGainDb = double.NaN;         // 参考增益 = 参考孔那次采集的增益
+        /// <summary>参考增益 = 参考孔（第 1 个有孔的试块）第一次耦合那组采集的增益；那组作废了就跟着变（没有就是 NaN）。</summary>
+        public double RefGainDb
+        {
+            get
+            {
+                CalBlock rb = Blocks.FirstOrDefault(b => b.Kind != "plane");
+                CalAcq q = Acqs.Where(a => a.Purpose == "hole" && a.Block == rb).OrderBy(a => a.Mount).FirstOrDefault();
+                return q == null ? double.NaN : q.Gain;
+            }
+        }
         public readonly List<CalBlock> Blocks = new List<CalBlock>();
         public readonly List<object> Records = new List<object>(), Groups = new List<object>();
         public readonly List<CalAcq> Acqs = new List<CalAcq>();
@@ -126,11 +178,14 @@ namespace UndtSim
         /// <summary>最早侧壁波比直达晚多少（s）：经侧壁到反射体再直接返回，Δt = (√(z² + 4e²) − z)/c。只算到时，不建模。</summary>
         public double SideDelay(double depthMm, double sideMm) { return sideMm > 0 ? (Math.Sqrt(depthMm * depthMm + 4 * sideMm * sideMm) - depthMm) / 1e3 / Cl : double.PositiveInfinity; }
 
-        /// <summary>登记一次采集（grab / import 的响应）：一个采集组 + 它的记录；同名的组是重采，换掉上一次的。</summary>
+        /// <summary>登记一次已验收的采集（grab / import 的响应）：一个采集组 + 它这一批的记录。同名的组是重采：引用换成新的这一批
+        /// （采集程序按批次号写新文件、从不覆盖，上一批的文件留在盘上；没验收的批次由调用方删掉，见 DeleteFiles）。</summary>
         public CalAcq Add(Dictionary<string, object> resp, CalAcq a, string specimen, string material)
         {
             Remove(a.Group);
+            a.Material = material;
             Groups.Add(new Dictionary<string, object> { { "group_id", a.Group }, { "specimen_id", specimen }, { "material_id", material }, { "mount_id", "m" + a.Mount }, { "position_id", "p" + a.Position } });
+            a.Files = RecordFiles(resp);
             foreach (object o in UndtJson.Arr(resp, "records"))
             {
                 var r = new Dictionary<string, object>((Dictionary<string, object>)o);
@@ -143,6 +198,16 @@ namespace UndtSim
             return a;
         }
 
+        public static string[] RecordFiles(Dictionary<string, object> resp) { return (UndtJson.Arr(resp, "records") ?? new object[0]).Select(r => UndtJson.Str(r, "path")).Where(x => x != null).ToArray(); }
+
+        /// <summary>没验收的一批（门内削波……）：删掉它刚写的 .npy + .txt，不碰别的批次。</summary>
+        public void DeleteFiles(string[] files)
+        {
+            foreach (string f in files)
+                foreach (string x in new[] { Path.Combine(Dir, f), Path.ChangeExtension(Path.Combine(Dir, f), ".txt") })
+                    try { if (File.Exists(x)) File.Delete(x); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        }
+
         public void Remove(string group)
         {
             Groups.RemoveAll(g => (string)((Dictionary<string, object>)g)["group_id"] == group);
@@ -152,10 +217,10 @@ namespace UndtSim
 
         public int Count(string purpose, CalBlock b = null) { return Acqs.Count(q => q.Purpose == purpose && (b == null || q.Block == b)); }
 
-        void Observe(string id, string featureId, string role, string split, CalAcq a, Dictionary<string, object> feature, bool gated = false)
+        void Observe(string id, string featureId, string role, string split, CalAcq a, Dictionary<string, object> feature, double[] gate = null)
         {
             var o = new Dictionary<string, object> { { "observation_id", id }, { "feature_id", featureId }, { "role", role }, { "split", split }, { "group_id", a.Group }, { "feature", feature } };
-            if (gated && a.Gate != null) o["gate_s"] = a.Gate;
+            if (gate != null) o["gate_s"] = gate;   // 验收时用的那个门，原样（#6：求解端只看门内样点，和采集时判削波的是同一段）
             // 同一特征的第 2、3 次耦合；第一次那条不标（它就是基准）
             if (a.Mount > 0 && Acqs.Any(q => q.Purpose == a.Purpose && q.Block == a.Block && q.Mount == 0)) o["repeat"] = "remount";
             obs.Add(o);
@@ -163,40 +228,43 @@ namespace UndtSim
 
         /// <summary>由登记的采集生成观测（通用规则，不看是哪种试块）：
         /// 孔的高增益采集 → 到时（声速 / 零点）；第 1 行试块的孔是参考孔（各次耦合都算，参考幅值取平均）；孔的深度 ≥ 3 种时都参与谱比法衰减。
-        /// 低增益采集 → 台阶面、底面的到时；只有底面的试块（阶梯）≥ 2 种厚度时参与阶梯首次底波衰减。
-        /// 目标件底波 → 声速 + 单次底波衰减；母材位置 → 背景框；留出孔 → 盲测。孔类特征带侧壁距离，门由求解端按预测到时 + 脉宽自动生成并收在护栏线前；
-        /// 体检回波、目标件底波的门是现场按实测回波定的，写进清单。</summary>
+        /// 低增益采集 → 台阶面、底面的到时（各带自己的门）；只有底面的试块（阶梯）≥ 2 种厚度时参与阶梯首次底波衰减。
+        /// 目标件底波 → 声速 + 单次底波衰减（带侧壁距离）；母材位置 → 背景框；留出孔 → 盲测。几何一律取采集时冻结的（a.Snap），
+        /// 门一律是采集时验收用的那个（孔、参考孔、留出孔、台阶面、底面、体检回波）；母材背景框的门由求解端按框的声程算。</summary>
         List<object> BuildObservations()
         {
             obs = new List<object>();
-            bool spectral = Acqs.Where(q => q.Purpose == "hole").Select(q => q.Block.Depth).Distinct().Count() >= 3;
-            bool stepped = Acqs.Where(q => q.Purpose == "plane" && q.Block.Kind == "plane").Select(q => q.Block.Height).Distinct().Count() >= 2;
+            bool spectral = Acqs.Where(q => q.Purpose == "hole").Select(q => q.Snap.Depth).Distinct().Count() >= 3;
+            bool stepped = Acqs.Where(q => q.Purpose == "plane" && q.Snap.Kind == "plane").Select(q => q.Snap.Height).Distinct().Count() >= 2;
             CalBlock refBlock = Blocks.FirstOrDefault(b => b.Kind != "plane");
+            Func<CalAcq, int, double[]> gate = (a, k) => k < a.Gates.Count ? a.Gates[k] : null;
             foreach (CalAcq a in Acqs)
             {
                 string g = a.Group;
-                CalBlock b = a.Block;
+                CalBlock b = a.Snap, row = a.Block;
+                string id = row == null ? "" : row.Id;
                 switch (a.Purpose)
                 {
-                    case "lin": Observe("o-" + g, "lin", "linearity", "qc", a, Echo(), true); break;
-                    case "tim": Observe("o-" + g, "tim", "timing", "qc", a, Echo(), true); break;
-                    case "noise": Observe("o-" + g, g, "noise", "qc", a, Echo(), true); break;
+                    case "lin": Observe("o-" + g, "lin", "linearity", "qc", a, Echo(), a.Gate); break;
+                    case "tim": Observe("o-" + g, "tim", "timing", "qc", a, Echo(), a.Gate); break;
+                    case "noise": Observe("o-" + g, g, "noise", "qc", a, Echo(), a.Gate); break;
                     case "hole":
-                        Observe("o-" + g + "-t", b.Id + "-hole-t", "velocity", "fit", a, Hole(b));
-                        if (spectral) Observe("o-" + g + "-a", b.Id + "-hole-a", "attenuation", "fit", a, Hole(b));
-                        if (b == refBlock) Observe("o-" + g + "-r", "ref-hole", "reference", "fit", a, Hole(b));
+                        Observe("o-" + g + "-t", id + "-hole-t", "velocity", "fit", a, Hole(b), a.Gate);
+                        if (spectral) Observe("o-" + g + "-a", id + "-hole-a", "attenuation", "fit", a, Hole(b), a.Gate);
+                        if (row == refBlock) Observe("o-" + g + "-r", "ref-hole", "reference", "fit", a, Hole(b), a.Gate);
                         break;
                     case "plane":
-                        if (b.Step > 0) Observe("o-" + g + "-s", b.Id + "-step-t", "velocity", "fit", a, Plane(b.Step));
-                        if (b.Backwall) Observe("o-" + g + "-b", b.Id + "-bw-t", "velocity", "fit", a, Plane(b.Height));
-                        if (b.Kind == "plane" && stepped && a.Mount == 0) Observe("o-" + g + "-a", b.Id + "-bw-a", "attenuation", "fit", a, BackwallOnce(b.Height));
+                        int kb = b.Step > 0 ? 1 : 0;              // 台阶面在前（第 0 个门），底面在后
+                        if (b.Step > 0) Observe("o-" + g + "-s", id + "-step-t", "velocity", "fit", a, Plane(b.Step), gate(a, 0));
+                        if (b.Backwall) Observe("o-" + g + "-b", id + "-bw-t", "velocity", "fit", a, Plane(b.Height), gate(a, kb));
+                        if (b.Backwall && b.Kind == "plane" && stepped && a.Mount == 0) Observe("o-" + g + "-a", id + "-bw-a", "attenuation", "fit", a, BackwallOnce(b.Height, b.Side), gate(a, kb));
                         break;
                     case "tgt-bw":
-                        Observe("o-" + g + "-a", "target-bw-a", "attenuation", "fit", a, BackwallOnce(TargetT), true);
-                        Observe("o-" + g + "-t", "target-bw-t", "velocity", "fit", a, Plane(TargetT), true);
+                        Observe("o-" + g + "-a", "target-bw-a", "attenuation", "fit", a, BackwallOnce(b.Height, b.Side), a.Gate);
+                        Observe("o-" + g + "-t", "target-bw-t", "velocity", "fit", a, Plane(b.Height), a.Gate);
                         break;
-                    case "bg": Observe("o-" + g, "bg-p" + a.Position, "background", "fit", a, Roi((Elements - 1) * Pitch * 1e3 / 2, RoiZ0, RoiZ1)); break;
-                    case "hold": Observe("o-" + g, "hold-hole", "hole", "holdout", a, Hole(new CalBlock { Kind = Holdout.Kind, Depth = Holdout.Depth, Dia = Holdout.Dia, Side = TargetSide })); break;
+                    case "bg": Observe("o-" + g, "bg-p" + a.Position, "background", "fit", a, Roi((Elements - 1) * Pitch * 1e3 / 2, a.Roi[0], a.Roi[1])); break;
+                    case "hold": Observe("o-" + g, "hold-hole", "hole", "holdout", a, Hole(b), a.Gate); break;
                 }
             }
             return obs;
@@ -204,7 +272,12 @@ namespace UndtSim
 
         public static Dictionary<string, object> Echo() { return new Dictionary<string, object> { { "kind", "echo" } }; }
         public static Dictionary<string, object> Plane(double depthMm) { return new Dictionary<string, object> { { "kind", "plane" }, { "depth_m", depthMm / 1e3 } }; }
-        public static Dictionary<string, object> BackwallOnce(double thicknessMm) { return new Dictionary<string, object> { { "kind", "backwall" }, { "thickness_m", thicknessMm / 1e3 }, { "orders", new[] { 1 } } }; }
+        public static Dictionary<string, object> BackwallOnce(double thicknessMm, double sideMm = 0)
+        {
+            var f = new Dictionary<string, object> { { "kind", "backwall" }, { "thickness_m", thicknessMm / 1e3 }, { "orders", new[] { 1 } } };
+            if (sideMm > 0) f["sidewall_e_m"] = sideMm / 1e3;
+            return f;
+        }
         public static Dictionary<string, object> Roi(double halfWidthMm, double z0Mm, double z1Mm)
         {
             return new Dictionary<string, object> { { "kind", "roi" }, { "rois_m", new[] { new[] { -halfWidthMm / 1e3, halfWidthMm / 1e3, z0Mm / 1e3, z1Mm / 1e3 } } } };
@@ -227,6 +300,7 @@ namespace UndtSim
                 { "profile_id", datasetId }, { "system_id", ProbeId + "@" + Instrument }, { "probe_id", ProbeId }, { "instrument", Instrument }, { "excitation", "TpacGrab CTFM 单阵元发射" },
                 { "probe", new Dictionary<string, object> { { "n_el", Elements }, { "pitch", Pitch }, { "width", Width }, { "f0", F0 }, { "bw", Bw }, { "wedge_deg", 0.0 }, { "height", 0.0 }, { "x_center", 0.0 }, { "elevation", Elevation } } },
                 { "wedge", null }, { "mode", "L" }, { "ref_gain_db", RefGainDb }, { "reference_material_id", RefMat }, { "fix_n", 2.0 },
+                { "first_element", FirstElement },   // 探头上的起始阵元（物理阵元段）：复用冻结的 system 时要核对
             };
             if (!SameBatch)
             {
@@ -238,6 +312,17 @@ namespace UndtSim
                 { "schema_version", "undtset/2" }, { "dataset_id", datasetId }, { "description", "UNDT Sim 实验标定向导采集" }, { "setup", setup }, { "materials", mats },
                 { "records", Records }, { "acquisition_groups", Groups }, { "observations", BuildObservations() },
             };
+        }
+
+        /// <summary>清单内容的指纹：求解结果绑着它（#15），之后重采、删组、改参数，指纹一变旧结果就过期。</summary>
+        public string Fingerprint(string datasetId) { return CalibrationProfile.Hash(Encoding.UTF8.GetBytes(UndtJson.Write(Manifest(datasetId)))); }
+
+        /// <summary>原子写出清单：先写临时文件再替换（写到一半断电也不会留下半份清单）。</summary>
+        public void WriteManifest(string path, string datasetId)
+        {
+            string tmp = path + ".tmp";
+            File.WriteAllText(tmp, UndtJson.Write(Manifest(datasetId)), new UTF8Encoding(false));
+            if (File.Exists(path)) File.Replace(tmp, path, null); else File.Move(tmp, path);
         }
     }
 
@@ -257,11 +342,14 @@ namespace UndtSim
         }
 
         /// <summary>python -m undt.expcal …（工作目录 = 仓库的 python\）。失败抛 InvalidOperationException，带标准错误的最后几行。</summary>
-        public static Task Run(string python, params string[] args)
+        public static Task Run(string python, params string[] args) { return RunModule(python, "undt.expcal", args); }
+
+        /// <summary>python -m 模块 …，返回标准输出（.mat 转单帧格式的 undt.pastudio to-npy 打一行 JSON）。</summary>
+        public static Task<string> RunModule(string python, string module, params string[] args)
         {
             return Task.Run(() =>
             {
-                var si = new ProcessStartInfo(python, "-m undt.expcal " + string.Join(" ", args.Select(a => "\"" + a + "\"")))
+                var si = new ProcessStartInfo(python, "-m " + module + " " + string.Join(" ", args.Select(a => "\"" + a + "\"")))
                 {
                     UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true, RedirectStandardOutput = true,
                     StandardErrorEncoding = Encoding.UTF8, StandardOutputEncoding = Encoding.UTF8, WorkingDirectory = Path.Combine(Root, "python"),
@@ -278,6 +366,7 @@ namespace UndtSim
                         int k = Array.FindLastIndex(lines, l => l.Contains("Error:") && !l.StartsWith(" "));
                         throw new InvalidOperationException(k >= 0 ? string.Join("\n", lines.Skip(k).Take(8)) : string.Join("\n", lines.Reverse().Take(4).Reverse()));
                     }
+                    return outp.Result;
                 }
             });
         }
