@@ -115,6 +115,9 @@ namespace UndtSim
     sealed class CalBlock
     {
         public string Id = "块";
+        /// <summary>行的固定标识：建行时取当时的名字，之后改名不变；采集组按它起名（#12：按名字起，改名重采会多出一组「第 1 次耦合」，删行再加的默认名还会顶掉别的行）。</summary>
+        public string Tag;
+        public string Name { get { return Tag ?? Id; } }
         public string Kind = "fbh";          // fbh / sdh / plane（没有孔，只有底面：阶梯厚度块的一级）
         public double Depth = 50, Dia = 3;   // 孔深 B（平底孔的孔底 / 横通孔的孔心）、孔径 Φ，mm
         public double Height = 70;           // 试块高度 C（底面深度），mm
@@ -175,6 +178,15 @@ namespace UndtSim
         List<object> obs;
 
         public double Time(double depthMm) { return 2 * depthMm / 1e3 / Cl; }
+
+        /// <summary>母材背景框要的到时范围（s，#2）：框横向盖住整个孔径（±A/2，A = (N − 1)·间距）、深 z0 ~ z1，接触式直线声程。最早 = 正下方 2·z0/c；
+        /// 最晚 = 孔径一头的阵元到另一头最深的角来回 2·√(A² + z1²)/c —— 不是正下方的 2·z1/c（64 阵元 0.6 mm、框深 10–20 mm：14.50 µs 对 6.78 µs，
+        /// 以前按后者开窗，远端阵元的回波没采到、成像当零，散斑照样拟合）。前后再各留一个脉冲长 3 /（带宽·f0）。设备开窗、门内验收、清单里的门都用它。</summary>
+        public double[] BackgroundGate(double z0Mm, double z1Mm)
+        {
+            double a = (Elements - 1) * Pitch, z1 = z1Mm / 1e3, m = 3 / (Bw * F0);
+            return new[] { Math.Max(0, 2 * z0Mm / 1e3 / Cl - m), 2 * Math.Sqrt(a * a + z1 * z1) / Cl + m };
+        }
         /// <summary>最早侧壁波比直达晚多少（s）：经侧壁到反射体再直接返回，Δt = (√(z² + 4e²) − z)/c。只算到时，不建模。</summary>
         public double SideDelay(double depthMm, double sideMm) { return sideMm > 0 ? (Math.Sqrt(depthMm * depthMm + 4 * sideMm * sideMm) - depthMm) / 1e3 / Cl : double.PositiveInfinity; }
 
@@ -230,7 +242,7 @@ namespace UndtSim
         /// 孔的高增益采集 → 到时（声速 / 零点）；第 1 行试块的孔是参考孔（各次耦合都算，参考幅值取平均）；孔的深度 ≥ 3 种时都参与谱比法衰减。
         /// 低增益采集 → 台阶面、底面的到时（各带自己的门）；只有底面的试块（阶梯）≥ 2 种厚度时参与阶梯首次底波衰减。
         /// 目标件底波 → 声速 + 单次底波衰减（带侧壁距离）；母材位置 → 背景框；留出孔 → 盲测。几何一律取采集时冻结的（a.Snap），
-        /// 门一律是采集时验收用的那个（孔、参考孔、留出孔、台阶面、底面、体检回波）；母材背景框的门由求解端按框的声程算。</summary>
+        /// 门一律是采集时验收用的那个（孔、参考孔、留出孔、台阶面、底面、体检回波，母材背景框是全孔径的 BackgroundGate）。</summary>
         List<object> BuildObservations()
         {
             obs = new List<object>();
@@ -242,7 +254,7 @@ namespace UndtSim
             {
                 string g = a.Group;
                 CalBlock b = a.Snap, row = a.Block;
-                string id = row == null ? "" : row.Id;
+                string id = row == null ? "" : row.Name;   // 固定标识（#12）：改了试块名，特征、试块的标识不变
                 switch (a.Purpose)
                 {
                     case "lin": Observe("o-" + g, "lin", "linearity", "qc", a, Echo(), a.Gate); break;
@@ -263,7 +275,7 @@ namespace UndtSim
                         Observe("o-" + g + "-a", "target-bw-a", "attenuation", "fit", a, BackwallOnce(b.Height, b.Side), a.Gate);
                         Observe("o-" + g + "-t", "target-bw-t", "velocity", "fit", a, Plane(b.Height), a.Gate);
                         break;
-                    case "bg": Observe("o-" + g, "bg-p" + a.Position, "background", "fit", a, Roi((Elements - 1) * Pitch * 1e3 / 2, a.Roi[0], a.Roi[1])); break;
+                    case "bg": Observe("o-" + g, "bg-p" + a.Position, "background", "fit", a, Roi((Elements - 1) * Pitch * 1e3 / 2, a.Roi[0], a.Roi[1]), a.Gate); break;
                     case "hold": Observe("o-" + g, "hold-hole", "hole", "holdout", a, Hole(b), a.Gate); break;
                 }
             }

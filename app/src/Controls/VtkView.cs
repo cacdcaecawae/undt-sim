@@ -2,8 +2,8 @@
 // 场景数据还是 Scene3D 那套 WPF 网格（Model3D），这里拆成顶点 / 三角形 / 颜色 / 贴图数组交给 DLL。
 // 画面走普通窗口绘制：VTK 的 OpenGL 子窗口一直藏着，只在里面渲染；每帧读回（ut3d_snapshot）成位图，三维面板在 WM_PAINT 里贴上去。
 // 原来直接显示 OpenGL 子窗口：显卡驱动把它当单独一层合成，和窗口其余部分不同步——拉窗边时三维跟不上、发抖，开整窗双缓冲（WS_EX_COMPOSITED）时狂闪。
-// 读回的代价（RTX 4070，含渲染）：381×513 一帧 4.1 ms，1888×693 一帧 9.8 ms；拖动中每步还要改窗口大小，1920×1040 下实测每帧 12–18 ms，所以拖分隔条、
-// 拉窗边的过程中不画，贴上一帧（按水平视场角摆，见 Paint），松手补画一帧。藏着的窗口照样渲染：和显示时逐像素一样（0 个像素不同，改大小后也是）。
+// 读回的代价（RTX 4070，含渲染）：381×513 一帧 4.1 ms，1888×693 一帧 9.8 ms；拖动中每步还要改窗口大小，1920×1040 下实测每帧 12–18 ms，所以拖分隔条
+// 的过程中不画，贴上一帧（按水平视场角摆，见 Paint），松手补画一帧；拉窗边每步照样当场画（见 Preview）。藏着的窗口照样渲染：和显示时逐像素一样（0 个像素不同，改大小后也是）。
 // 鼠标直接落在三维面板上（子窗口藏着），旋转、平移、缩放还是 Scene3D 自己算相机。
 using System;
 using System.Drawing;
@@ -146,8 +146,9 @@ namespace UndtSim
             if (dirty || frame.Size != size) settle.Start();   // 拖动中攒下的（变了大小、来了新结果）：拖完补画
         }
 
-        /// <summary>拖分隔条、拉窗边（整窗双缓冲开着）的过程中。</summary>
-        bool Preview { get { Form f = host.FindForm(); return f != null && f.IsHandleCreated && Ios.IsSmooth(f); } }
+        /// <summary>拖分隔条的过程中：每一步贴上一帧、不画 VTK（一帧 12–18 ms，跟不上鼠标），松手补画。
+        /// 拉窗边不算：系统的拖动循环本来就一步一停，每步当场按新大小画（三维和窗口边同一步上屏、不拉伸变糊），整窗双缓冲照样开着。</summary>
+        bool Preview { get { return SoftSplit.Dragging; } }
 
         /// <summary>有没画的马上画进位图（不上屏，上屏是面板的 WM_PAINT）。拖动中不画（标着脏，拖完补画）；帧和面板大小不一样也要画（拖完那一帧）。</summary>
         public void Flush()
@@ -186,7 +187,7 @@ namespace UndtSim
             size = new System.Drawing.Size(w, h);   // VTK 窗口在 Flush 里按这一帧该画的大小改（拖动中比面板小）
             dirty = true;
             host.Invalidate();
-            // 拉窗边：这一步当场贴好（拖动中贴摆好的上一帧，不画 VTK），和窗口别的部分同一步上屏。批量排版（WM_SETREDRAW 关着，窗口暂时不可见）时不贴，排完那次重画再贴
+            // 拉窗边：这一步当场按新大小画好贴上（拖分隔条时贴摆好的上一帧），和窗口别的部分同一步上屏。批量排版（WM_SETREDRAW 关着，窗口暂时不可见）时不贴，排完那次重画再贴
             if (host.IsHandleCreated && IsWindowVisible(host.Handle)) host.Update();
         }
         public void Show(int layer, bool show) { ut3d_show(v, layer, show ? 1 : 0); }

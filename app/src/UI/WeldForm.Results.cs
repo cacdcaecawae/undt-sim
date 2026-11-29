@@ -158,6 +158,10 @@ namespace UndtSim
             pane.Controls.Add(sceneBar);
             pane.Controls.Add(freshNote);
             scene.Leave += (s, e) => FieldLeave();
+            scene.Press = GizmoPress;   // 探头上的 x / y 移动把手（WeldForm.Scene.cs）
+            scene.Moved = GizmoMove;
+            scene.Released = GizmoRelease;
+            scene.Hover = GizmoHover;
             return pane;
         }
 

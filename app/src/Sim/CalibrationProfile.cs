@@ -950,9 +950,7 @@ namespace UndtSim
                     c.Extrapolated = true;
                     note(1, "外推：" + f.Id + " 直径 " + Mm(dia) + " mm 小于已验证的最小孔径 " + Mm(p.FlawSize[0] * 1e3) + " mm", WeldSetup.StageFlaws, k);
                 }
-                double[] pa = PathAngle(s, f.X, f.Z);
-                // 离面点状缺陷：单程声程加上出平面距离 dy（√(L² + dy²)；楔块里那段也离面，这里按工件里的声程近似）
-                if (f.Point) { double dy = s.Y - f.Y0; pa[0] = 2 * Math.Sqrt(pa[0] * pa[0] / 4 + dy * dy); }
+                double[] pa = FlawPath(s, f);
                 if (pa[0] < p.PathM[0] * 1e3 - 1e-6 || pa[0] > p.PathM[1] * 1e3 + 1e-6)
                 {
                     c.Extrapolated = true;   // 验证范围 = 实测采集窗和反射体覆盖的深度：用深窗数据仿真浅层（或反过来）就是这一条
@@ -990,6 +988,15 @@ namespace UndtSim
         {
             int k = Array.IndexOf(WeldFlaw.Kinds, t);
             return t == "backwall" ? "底面" : k >= 0 ? WeldFlaw.KindNames[k] : t;
+        }
+
+        /// <summary>缺陷的往返声程（mm）和折射角（°），验证域按它判。离面的点状缺陷（气孔、平底孔，内核照算）往返声程带上出平面距离 dy：2·√((L/2)² + dy²)，
+        /// L 是截面里的往返声程（楔块里那段也离面，这里按工件里的声程近似）。和 Python undt.undtcal 发布验证域、自动到时门同一个定义（#13：离面 12 mm、深 25 mm 的平底孔两边都是 55.46 mm，以前 Python 给 50）。</summary>
+        internal static double[] FlawPath(WeldSetup s, WeldFlaw f)
+        {
+            double[] pa = PathAngle(s, f.X, f.Z);
+            if (f.Point) { double dy = s.Y - f.Y0; pa[0] = 2 * Math.Sqrt(pa[0] * pa[0] / 4 + dy * dy); }
+            return pa;
         }
 
         /// <summary>工件内往返声程（mm）和折射角（°）：同 Python undt.undtcal._paths —— 接触式从阵列中心 (x, 0) 直线；楔块探头按阵列中心出发的 Fermat 声线

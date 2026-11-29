@@ -825,7 +825,7 @@ namespace UndtSim
             string mode = ModeKey;
             UndtRequest job = setup.Job(mode, RfOn ? "rf" : "envelope");
             job.Job.want_views = GridOn ? 1 : 0;   // 小图墙要全部分图（同一场景切换时 FMC 命中缓存）
-            previewed = view.Dragging && lastMs > 50 && job.Job.all_modes == 1;   // 上一帧慢：拖动中先看纯单波型，松手补全
+            previewed = (view.Dragging || gizmoDrag >= 0) && lastMs > 50 && job.Job.all_modes == 1;   // 上一帧慢：拖动中（截面里拖楔块、三维里拖移动把手）先看纯单波型，松手补全
             if (previewed) job.Job.all_modes = 0;
             // 标定模式不算虚拟 Φ2 参考孔（幅值铁律：整链响应只乘一次、噪声只注入一次、虚拟参考孔归一化一次也不做）：0 dB 是档案的实测参考幅值，噪底是档案的
             string key = mode != "beam_field" && job.Cal == null ? setup.ReferenceKey(mode) : null;

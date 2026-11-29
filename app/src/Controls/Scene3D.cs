@@ -1,7 +1,7 @@
 // 三维视图：装了 VTK（ext\vtk，见 VtkView.cs）就用 VTK 画；没有时 WinForms 里通过 ElementHost 嵌一个 WPF Viewport3D（.NET 自带）。
 // 两种都用这里的网格（WPF 的 Model3D）和相机算法；VTK 只是换了画法：显卡多重采样抗锯齿、深度剥离（半透明前后顺序对）。
 // 坐标用内核的约定（x 沿截面、y 沿拉伸、z 朝下，mm），进 WPF 时换成 (x, −z, y)：WPF 的 Y 朝上。
-// 操作：左键拖动旋转，右键拖动平移，滚轮缩放；双击交给外面（工作台拿来放大 / 还原这块视图）。流畅的做法：网格建好就 Freeze，转动只改相机，不碰模型。
+// 操作：左键拖动旋转，右键拖动平移，滚轮缩放；双击交给外面（工作台拿来放大 / 还原这块视图）；左键按在外面认领的东西上（探头的移动把手，见 Press）交给外面拖。流畅的做法：网格建好就 Freeze，转动只改相机，不碰模型。
 // 左下角一个 XYZ 坐标轴指示（照仿真内核自带界面：X 红、Y 绿、Z 蓝），跟着视角转。
 // 抗锯齿：WPF 在这台机器上（纯 WPF 窗口也一样）不开显卡多重采样，三维边缘是硬锯齿。所以动的时候直接显示显卡渲染的画面（流畅），
 //   停下 0.15 s 后用 RenderTargetBitmap 按 2~3 倍分辨率软件渲染一帧、缩小后盖在上面（不锯齿）。
@@ -41,13 +41,22 @@ namespace UndtSim
         W.Point last;
         bool rotating, panning;
 
-        // 左下角的坐标轴指示：内核的 x、y、z 在 WPF 坐标里的方向（P 的映射）、颜色
+        // 左下角的坐标轴指示：内核的 x、y、z 在 WPF 坐标里的方向（P 的映射）、颜色（探头上的移动把手用同样的颜色）
         static readonly Vector3D[] AxisDirs = { new Vector3D(1, 0, 0), new Vector3D(0, 0, 1), new Vector3D(0, -1, 0) };
-        static readonly Color[] AxisColors = { Color.FromRgb(0xE0, 0x3E, 0x36), Color.FromRgb(0x2F, 0xA8, 0x4F), Color.FromRgb(0x1F, 0x5F, 0xD6) };
+        internal static readonly Color[] AxisColors = { Color.FromRgb(0xE0, 0x3E, 0x36), Color.FromRgb(0x2F, 0xA8, 0x4F), Color.FromRgb(0x1F, 0x5F, 0xD6) };
         static readonly string[] AxisNames = { "X", "Y", "Z" };
         readonly WC.Canvas axes = new WC.Canvas { Width = 88, Height = 88, IsHitTestVisible = false, HorizontalAlignment = W.HorizontalAlignment.Left, VerticalAlignment = W.VerticalAlignment.Bottom, Margin = new W.Thickness(8, 0, 0, 6) };
 
         public event Action DoubleClicked;
+
+        // 鼠标交给外面（探头的移动把手）：左键按下先问 Press，返回 true 就由外面接管这一次拖动（不转视角），移动给 Moved、松开给 Released；
+        // 没按键时移动给 Hover（null = 鼠标离开），返回 true 时光标变手。坐标是这个视图里的像素（VTK 是设备像素、WPF 是逻辑像素，和 ToScreen 同一套）
+        internal Func<W.Point, bool> Press;
+        internal Action<W.Point> Moved;
+        internal Action Released;
+        internal Func<W.Point?, bool> Hover;
+        bool grabbed;
+        WC.Border wpfHost;
 
         public Scene3D()
         {
@@ -70,30 +79,33 @@ namespace UndtSim
             var grid = new WC.Grid();
             grid.Children.Add(view);
             grid.Children.Add(still);
+            grid.Children.Add(gizmoCanvas);
             grid.Children.Add(axes);   // 在超采样画面上面，静止、转动时都看得到
             RenderOptions.SetBitmapScalingMode(still, BitmapScalingMode.HighQuality);   // 缩小时按面积平均，这一步就是抗锯齿
             // 视口是结果区面板里的一块浅灰圆角区域（面板圆角 6，WPF 自己裁圆角，边缘抗锯齿）；外面一圈是面板的白色
-            var host = new WC.Border { Background = new SolidColorBrush(back), CornerRadius = new W.CornerRadius(6), Child = grid };   // 有背景才收得到鼠标
+            var host = wpfHost = new WC.Border { Background = new SolidColorBrush(back), CornerRadius = new W.CornerRadius(6), Child = grid };   // 有背景才收得到鼠标
             var card = Theme.Panel;
             root = new WC.Border { Background = new SolidColorBrush(Color.FromRgb(card.R, card.G, card.B)), Child = host };
-            host.SizeChanged += (s, e) => { grid.Clip = new RectangleGeometry(new W.Rect(0, 0, host.ActualWidth, host.ActualHeight), 6, 6); Dirty(); };
+            host.SizeChanged += (s, e) => { grid.Clip = new RectangleGeometry(new W.Rect(0, 0, host.ActualWidth, host.ActualHeight), 6, 6); DrawGizmoWpf(); Dirty(); };
             idle.Tick += (s, e) => { idle.Stop(); if (!rotating && !panning) RenderStill(); else Dirty(); };
             host.MouseDown += (s, e) =>
             {
                 if (e.ClickCount == 2) { if (DoubleClicked != null) DoubleClicked(); return; }
                 last = e.GetPosition(host);
-                rotating = e.ChangedButton == WI.MouseButton.Left;
-                panning = e.ChangedButton == WI.MouseButton.Right;
                 host.CaptureMouse();
+                PointerDown(last, e.ChangedButton == WI.MouseButton.Left, e.ChangedButton == WI.MouseButton.Right);
             };
-            host.MouseUp += (s, e) => { rotating = panning = false; host.ReleaseMouseCapture(); };
+            host.MouseUp += (s, e) => { host.ReleaseMouseCapture(); PointerEnd(); };
+            host.LostMouseCapture += (s, e) => PointerEnd();   // Alt+Tab、弹窗抢走鼠标也算松手（VTK 那边是 MouseCaptureChanged）
             host.MouseMove += (s, e) =>
             {
                 W.Point p = e.GetPosition(host);
                 double dx = p.X - last.X, dy = p.Y - last.Y;
                 last = p;
-                Drag(dx, dy);
+                bool? hand = PointerMove(p, e.LeftButton == WI.MouseButtonState.Pressed, dx, dy);
+                if (hand != null) host.Cursor = hand.Value ? WI.Cursors.Hand : null;
             };
+            host.MouseLeave += (s, e) => { if (!grabbed && Hover != null) Hover(null); };
             host.MouseWheel += (s, e) => Zoom(e.Delta);
             Controls.Add(new ElementHost { Dock = System.Windows.Forms.DockStyle.Fill, Child = root });
             for (int i = 0; i < layers.Length; i++) layers[i].Content = shown[i] ? contents[i] : null;
@@ -102,7 +114,7 @@ namespace UndtSim
         /// <summary>VTK 渲染：面板句柄有了再建 VTK 窗口（显卡不支持就退回 WPF），句柄没了就销毁；鼠标在面板上，和 WPF 一样的操作。</summary>
         void BuildVtk()
         {
-            vhost = new VtkHost { Dock = System.Windows.Forms.DockStyle.Fill, BackColor = Theme.Back };
+            vhost = new VtkHost { Dock = System.Windows.Forms.DockStyle.Fill, BackColor = Theme.Back, Overlay = PaintGizmo };
             Controls.Add(vhost);
             vhost.HandleCreated += (s, e) =>
             {
@@ -131,19 +143,52 @@ namespace UndtSim
                 vhost.Focus();
                 if (e.Clicks == 2) { if (DoubleClicked != null) DoubleClicked(); return; }
                 lastPt = e.Location;
-                rotating = e.Button == System.Windows.Forms.MouseButtons.Left;
-                panning = e.Button == System.Windows.Forms.MouseButtons.Right;
                 vhost.Capture = true;
+                PointerDown(new W.Point(e.X, e.Y), e.Button == System.Windows.Forms.MouseButtons.Left, e.Button == System.Windows.Forms.MouseButtons.Right);
             };
-            vhost.MouseUp += (s, e) => { rotating = panning = false; vhost.Capture = false; };
+            vhost.MouseUp += (s, e) => { vhost.Capture = false; PointerEnd(); };
             vhost.MouseMove += (s, e) =>
             {
                 double k = 96.0 / Math.Max(96, vhost.DeviceDpi);   // 和 WPF 一样按逻辑像素算，高 DPI 下手感不变
                 double dx = (e.X - lastPt.X) * k, dy = (e.Y - lastPt.Y) * k;
                 lastPt = e.Location;
-                Drag(dx, dy);
+                bool? hand = PointerMove(new W.Point(e.X, e.Y), (e.Button & System.Windows.Forms.MouseButtons.Left) != 0, dx, dy);
+                if (hand != null) vhost.Cursor = hand.Value ? System.Windows.Forms.Cursors.Hand : System.Windows.Forms.Cursors.Default;
             };
+            vhost.MouseLeave += (s, e) => { if (!grabbed && Hover != null) Hover(null); };
+            vhost.MouseCaptureChanged += (s, e) => { if (!vhost.Capture) PointerEnd(); };   // 鼠标被弹窗、Alt+Tab 抢走也算松手
             vhost.MouseWheel += (s, e) => Zoom(e.Delta);
+        }
+
+        // ---- 鼠标的三步，WPF、VTK 两种画法的事件都走这里（测试也直接调） ----
+
+        /// <summary>按下：左键先问外面（探头的移动把手）认不认领，认领了这次拖动归外面；否则左键转、右键平移。</summary>
+        internal void PointerDown(W.Point p, bool left, bool right)
+        {
+            if (left && Press != null && Press(p)) { grabbed = true; return; }
+            rotating = left;
+            panning = right;
+        }
+
+        /// <summary>移动（left：左键现在还按着）。返回 null = 光标不用改，true / false = 悬停在 / 不在外面认领的东西上。
+        /// 左键已经松了还当拖着（松在窗口外、Alt+Tab / 弹窗抢走鼠标没收到松开）：就地结束，回到窗口不按键移动不会再挪探头。</summary>
+        internal bool? PointerMove(W.Point p, bool left, double dx, double dy)
+        {
+            if (!left) { rotating = false; Ungrab(); }
+            if (grabbed) { if (Moved != null) Moved(p); return null; }
+            bool? hand = !rotating && !panning && Hover != null ? Hover(p) : (bool?)null;
+            Drag(dx, dy);
+            return hand;
+        }
+
+        /// <summary>松开 / 丢了鼠标捕获：都只结束一次。</summary>
+        internal void PointerEnd() { rotating = panning = false; Ungrab(); }
+
+        void Ungrab()
+        {
+            if (!grabbed) return;
+            grabbed = false;
+            if (Released != null) Released();
         }
 
         /// <summary>左键拖：转；右键拖：平移（逻辑像素）。</summary>
@@ -161,6 +206,216 @@ namespace UndtSim
         }
 
         void Zoom(int delta) { dist = Math.Max(5, dist * Math.Pow(0.88, delta / 120.0)); UpdateCamera(); }
+
+        // ---- 鼠标位置 ↔ 内核坐标（探头移动把手用）：和画面同一个相机（视场角是水平的；VTK 那边 UseHorizontalViewAngleOn，同一套投影） ----
+
+        /// <summary>视图多大（和鼠标坐标同一套像素）。</summary>
+        W.Size ViewSize { get { return vhost != null ? new W.Size(vhost.ClientSize.Width, vhost.ClientSize.Height) : wpfHost != null ? new W.Size(wpfHost.ActualWidth, wpfHost.ActualHeight) : new W.Size(Width, Height); } }
+
+        /// <summary>逻辑像素换成鼠标坐标那套像素（VTK 是设备像素，WPF 就是逻辑像素）。</summary>
+        internal double Px(double v) { return vhost != null ? v * vhost.DeviceDpi / 96.0 : v; }
+
+        void Basis(out Vector3D look, out Vector3D right, out Vector3D up, out double f)
+        {
+            look = cam.LookDirection; look.Normalize();
+            right = Vector3D.CrossProduct(look, cam.UpDirection); right.Normalize();
+            up = Vector3D.CrossProduct(right, look); up.Normalize();
+            f = ViewSize.Width / 2 / Math.Tan(cam.FieldOfView / 2 * Math.PI / 180);
+        }
+
+        /// <summary>内核坐标的点在视图里的位置；在相机后面返回 null。</summary>
+        internal W.Point? ToScreen(double x, double y, double z)
+        {
+            Vector3D look, right, up; double f;
+            Basis(out look, out right, out up, out f);
+            Vector3D d = P(x, y, z) - cam.Position;
+            double zc = Vector3D.DotProduct(d, look);
+            if (zc < 1e-6) return null;
+            W.Size s = ViewSize;
+            return new W.Point(s.Width / 2 + f * Vector3D.DotProduct(d, right) / zc, s.Height / 2 - f * Vector3D.DotProduct(d, up) / zc);
+        }
+
+        /// <summary>鼠标在 p 时：过内核坐标 (x, y, z)、方向 (dx, dy, dz) 的直线上离鼠标射线最近的那一点，离 (x, y, z) 多远（mm，顺着方向为正）。
+        /// 用最近点而不是射线和上表面的交点：正视、侧视（视线贴着上表面）时交点会飞到很远，最近点照样稳。射线和直线几乎平行（夹角 &lt; 2°）时 null。</summary>
+        internal double? AlongLine(W.Point p, double x, double y, double z, double dx, double dy, double dz)
+        {
+            Vector3D look, right, up; double f;
+            Basis(out look, out right, out up, out f);
+            W.Size s = ViewSize;
+            Vector3D r = look + right * ((p.X - s.Width / 2) / f) - up * ((p.Y - s.Height / 2) / f);
+            Vector3D d = P(dx, dy, dz) - P(0, 0, 0);
+            d.Normalize();
+            Vector3D w0 = P(x, y, z) - cam.Position;
+            double b = Vector3D.DotProduct(d, r), c = Vector3D.DotProduct(r, r), e = Vector3D.DotProduct(r, w0), den = c - b * b;
+            if (den < 1.2e-3 * c) return null;
+            return (b * e - c * Vector3D.DotProduct(d, w0)) / den;
+        }
+
+        /// <summary>鼠标射线和水平面 z = const（内核坐标）的交点 (x, y)；视线贴着这个面（夹角 &lt; 6°，交点会飞到很远）或交点在相机后面时 null。</summary>
+        internal double[] OnPlane(W.Point p, double z)
+        {
+            Vector3D look, right, up; double f;
+            Basis(out look, out right, out up, out f);
+            W.Size s = ViewSize;
+            Vector3D r = look + right * ((p.X - s.Width / 2) / f) - up * ((p.Y - s.Height / 2) / f);
+            if (Math.Abs(r.Y) < 0.1 * r.Length) return null;
+            double t = (-z - cam.Position.Y) / r.Y;   // WPF 的 Y = −z
+            if (t <= 0) return null;
+            Point3D q = cam.Position + r * t;
+            return new[] { q.X, q.Z };
+        }
+
+        // ---- 探头的移动把手（建模软件那种）：原点在探头中间，x 红、y 绿两根箭头 + 两根之间一块半透明的 xy 小方块（蓝 = 和它垂直的 z 轴的颜色，按住在上表面里随便挪），
+        // 原点一个小白圆（也算方块）。画在最上面（不被工件、楔块挡）、大小按屏幕固定（GizmoLen 逻辑像素，箭头朝着视线时按透视缩短）：
+        // WPF 画在 Viewport 上面的 Canvas，VTK 画在面板贴好的那一帧上；悬停 / 拖着的那部分洋红，拖着时别的部分变淡。探头图层关着时不画。
+        internal const int GizmoX = 0, GizmoY = 1, GizmoXY = 2;
+        const double GizmoLen = 78;
+        double[] gizmoAt;
+        int gizmoHot = -1;
+        bool gizmoDragging;
+        readonly WC.Canvas gizmoCanvas = new WC.Canvas { IsHitTestVisible = false };
+
+        /// <summary>把手放在内核坐标 o（null = 没有）；hot：悬停 / 拖着的那部分（GizmoX / GizmoY / GizmoXY，−1 = 没有）；dragging：正拖着 hot 那部分。</summary>
+        internal void SetGizmo(double[] o, int hot, bool dragging)
+        {
+            gizmoAt = o;
+            gizmoHot = hot;
+            gizmoDragging = dragging;
+            RedrawGizmo();
+        }
+
+        void RedrawGizmo()
+        {
+            if (vhost != null) vhost.Invalidate();   // VTK：WM_PAINT 里贴完那一帧接着画（VTK 没脏不重新渲染）
+            else DrawGizmoWpf();
+        }
+
+        /// <summary>把手在视图里的样子（和鼠标同一套像素）：o 原点；tips[0 / 1] x / y 箭头尖（顺着视线、短到看不清时 null）；
+        /// quad xy 方块四角（视线贴着上表面时 null，这时也不能按方块拖）。没有把手、探头图层关着、原点在相机后面时 false。</summary>
+        internal bool GizmoShape(out W.Point o, out W.Point?[] tips, out W.Point[] quad)
+        {
+            o = default(W.Point);
+            tips = new W.Point?[2];
+            quad = null;
+            if (gizmoAt == null || !shown[Probe]) return false;
+            Vector3D look, right, up; double f;
+            Basis(out look, out right, out up, out f);
+            double[] g = gizmoAt;
+            double zc = Vector3D.DotProduct(P(g[0], g[1], g[2]) - cam.Position, look);
+            W.Point? oo = ToScreen(g[0], g[1], g[2]);
+            if (zc < 1e-6 || oo == null) return false;
+            o = oo.Value;
+            double w = Px(GizmoLen) * zc / f;   // 原点处屏幕上 GizmoLen 像素合多少 mm
+            for (int a = 0; a < 2; a++)
+            {
+                W.Point? t = ToScreen(g[0] + (a == 0 ? w : 0), g[1] + (a == 1 ? w : 0), g[2]);
+                if (t != null && (t.Value - o).Length > Px(18)) tips[a] = t;
+            }
+            if (Math.Abs(look.Y) < 0.15) return true;   // 视线和上表面夹角不到 ~9°：方块压成一条线
+            double[][] uv = { new[] { 0.14, 0.14 }, new[] { 0.46, 0.14 }, new[] { 0.46, 0.46 }, new[] { 0.14, 0.46 } };
+            var q = uv.Select(c => ToScreen(g[0] + c[0] * w, g[1] + c[1] * w, g[2])).ToArray();
+            if (q.All(c => c != null)) quad = q.Select(c => c.Value).ToArray();
+            return true;
+        }
+
+        /// <summary>p 落在把手哪一部分：原点小圆、方块里 = GizmoXY（先判），离箭头 7 像素内 = GizmoX / GizmoY，都不在 = −1。</summary>
+        internal int GizmoHit(W.Point p)
+        {
+            W.Point o; W.Point?[] tips; W.Point[] quad;
+            if (!GizmoShape(out o, out tips, out quad)) return -1;
+            if (quad != null && ((p - o).Length <= Px(7) || Inside(p, quad))) return GizmoXY;   // 方块在两根箭头之间，箭头的杆不穿过它
+            int best = -1;
+            double near = Px(7);
+            for (int a = 0; a < 2; a++)
+            {
+                if (tips[a] == null) continue;
+                double d = SegDist(p, o + (tips[a].Value - o) * 0.15, tips[a].Value);   // 原点附近留给小圆
+                if (d < near) { near = d; best = a; }
+            }
+            return best;
+        }
+
+        static double SegDist(W.Point p, W.Point a, W.Point b)
+        {
+            W.Vector v = b - a;
+            double l = v.LengthSquared, u = l < 1e-9 ? 0 : Math.Max(0, Math.Min(1, W.Vector.Multiply(p - a, v) / l));
+            return (a + u * v - p).Length;
+        }
+
+        static bool Inside(W.Point p, W.Point[] poly)   // 凸多边形
+        {
+            int pos = 0, neg = 0;
+            for (int i = 0; i < poly.Length; i++)
+            {
+                double c = W.Vector.CrossProduct(poly[(i + 1) % poly.Length] - poly[i], p - poly[i]);
+                if (c > 0) pos++; else if (c < 0) neg++;
+            }
+            return pos == 0 || neg == 0;
+        }
+
+        /// <summary>把手的一笔：两个点是线（圆头），多个点是填充多边形 + 描边；颜色 alpha 0 = 不画那部分。WPF、VTK 两种画法共用。</summary>
+        struct Ink { public W.Point[] Pts; public Color Fill, Line; public double Width; }
+
+        static Color Alpha(Color c, double a) { return Color.FromArgb((byte)Math.Round(255 * Math.Max(0, Math.Min(1, a))), c.R, c.G, c.B); }
+
+        List<Ink> GizmoInk()
+        {
+            var ink = new List<Ink>();
+            W.Point o; W.Point?[] tips; W.Point[] quad;
+            if (!GizmoShape(out o, out tips, out quad)) return ink;
+            Color mark = Color.FromRgb(Theme.Mark.R, Theme.Mark.G, Theme.Mark.B), white = Colors.White;
+            Func<int, double> fade = part => gizmoDragging && gizmoHot != part ? 0.3 : 1;
+            if (quad != null)
+            {
+                bool on = gizmoHot == GizmoXY;
+                Color c = on ? mark : AxisColors[2];
+                ink.Add(new Ink { Pts = quad, Fill = Alpha(c, (on ? 0.5 : 0.32) * fade(GizmoXY)), Line = Alpha(c, 0.95 * fade(GizmoXY)), Width = Px(1.4) });
+            }
+            for (int a = 0; a < 2; a++)
+            {
+                if (tips[a] == null) continue;
+                W.Point t = tips[a].Value;
+                W.Vector d = t - o;
+                double len = d.Length, k = fade(a), hl = Math.Min(Px(14), 0.4 * len), hw = Px(5.5);
+                d /= len;
+                var n = new W.Vector(-d.Y, d.X);
+                W.Point s = o + d * Px(7), b = t - d * hl;
+                Color c = gizmoHot == a ? mark : AxisColors[a];
+                ink.Add(new Ink { Pts = new[] { s, b }, Line = Alpha(white, 0.8 * k), Width = Px(5) });   // 白边：灰钢板、深色剖面上都看得清
+                ink.Add(new Ink { Pts = new[] { s, b }, Line = Alpha(c, k), Width = Px(gizmoHot == a ? 3.2 : 2.6) });
+                ink.Add(new Ink { Pts = new[] { t, b + n * hw, b - n * hw }, Fill = Alpha(c, k), Line = Alpha(white, 0.8 * k), Width = Px(1) });
+            }
+            var ring = Enumerable.Range(0, 20).Select(i => o + new W.Vector(Math.Cos(i * Math.PI / 10), Math.Sin(i * Math.PI / 10)) * Px(4.5)).ToArray();
+            ink.Add(new Ink { Pts = ring, Fill = Alpha(white, 0.95 * fade(GizmoXY)), Line = Alpha(gizmoHot == GizmoXY ? mark : Color.FromRgb(0x42, 0x42, 0x48), fade(GizmoXY)), Width = Px(1.5) });
+            return ink;
+        }
+
+        void DrawGizmoWpf()
+        {
+            gizmoCanvas.Children.Clear();
+            foreach (Ink k in GizmoInk())
+            {
+                var pts = new PointCollection(k.Pts);
+                Brush line = k.Line.A > 0 ? new SolidColorBrush(k.Line) : null, fill = k.Fill.A > 0 ? new SolidColorBrush(k.Fill) : null;
+                if (k.Pts.Length == 2) gizmoCanvas.Children.Add(new WS.Polyline { Points = pts, Stroke = line, StrokeThickness = k.Width, StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round });
+                else gizmoCanvas.Children.Add(new WS.Polygon { Points = pts, Fill = fill, Stroke = line, StrokeThickness = k.Width, StrokeLineJoin = PenLineJoin.Round });
+            }
+        }
+
+        void PaintGizmo(System.Drawing.Graphics g)
+        {
+            g.CompositingMode = System.Drawing.Drawing2D.CompositingMode.SourceOver;
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            Func<Color, System.Drawing.Color> gdi = c => System.Drawing.Color.FromArgb(c.A, c.R, c.G, c.B);
+            foreach (Ink k in GizmoInk())
+            {
+                var pts = k.Pts.Select(p => new System.Drawing.PointF((float)p.X, (float)p.Y)).ToArray();
+                if (k.Fill.A > 0) using (var b = new System.Drawing.SolidBrush(gdi(k.Fill))) g.FillPolygon(b, pts);
+                if (k.Line.A == 0) continue;
+                using (var pen = new System.Drawing.Pen(gdi(k.Line), (float)k.Width) { StartCap = System.Drawing.Drawing2D.LineCap.Round, EndCap = System.Drawing.Drawing2D.LineCap.Round, LineJoin = System.Drawing.Drawing2D.LineJoin.Round })
+                    if (pts.Length == 2) g.DrawLine(pen, pts[0], pts[1]); else g.DrawPolygon(pen, pts);
+            }
+        }
 
         /// <summary>现在用的渲染（测试、日志用）：「VTK：显卡 | OpenGL 版本」或「WPF」。</summary>
         public string Backend { get { return vtk != null ? "VTK：" + vtk.Renderer : "WPF"; } }
@@ -195,6 +450,7 @@ namespace UndtSim
             [DllImport("gdi32")] static extern bool DeleteObject(IntPtr h);
             [DllImport("user32")] static extern int SetWindowRgn(IntPtr hwnd, IntPtr rgn, bool redraw);
             public VtkView View;
+            public Action<System.Drawing.Graphics> Overlay;   // 贴完 VTK 那一帧接着画的（探头的移动把手）
             System.Drawing.Size rounded;
 
             public VtkHost() { SetStyle(System.Windows.Forms.ControlStyles.Selectable, true); TabStop = false; }
@@ -215,7 +471,12 @@ namespace UndtSim
             }
 
             protected override void OnPaintBackground(System.Windows.Forms.PaintEventArgs e) { if (View == null) base.OnPaintBackground(e); }
-            protected override void OnPaint(System.Windows.Forms.PaintEventArgs e) { if (View != null) View.Paint(e.Graphics); else base.OnPaint(e); }
+            protected override void OnPaint(System.Windows.Forms.PaintEventArgs e)
+            {
+                if (View == null) { base.OnPaint(e); return; }
+                View.Paint(e.Graphics);
+                if (Overlay != null) Overlay(e.Graphics);
+            }
         }
 
         /// <summary>只截程序自己的窗口（不抓屏幕，用户在用电脑时也不会截到别的窗口）：WinForms 部分 DrawToBitmap，
@@ -248,7 +509,12 @@ namespace UndtSim
 
         internal System.Drawing.Bitmap Snapshot()
         {
-            if (vtk != null) return vtk.Snapshot(vhost.ClientSize.Width, vhost.ClientSize.Height);
+            if (vtk != null)
+            {
+                System.Drawing.Bitmap b = vtk.Snapshot(vhost.ClientSize.Width, vhost.ClientSize.Height);
+                using (var g = System.Drawing.Graphics.FromImage(b)) PaintGizmo(g);
+                return b;
+            }
             if (root == null) return new System.Drawing.Bitmap(Math.Max(1, Width), Math.Max(1, Height));
             var host = root;
             var rtb = new RenderTargetBitmap(Math.Max(1, Width), Math.Max(1, Height), 96 * Width / Math.Max(1, host.ActualWidth), 96 * Height / Math.Max(1, host.ActualHeight), PixelFormats.Pbgra32);
@@ -328,6 +594,7 @@ namespace UndtSim
             headlight.Direction = -dir;
             if (vhost != null) { if (vtk != null) { vtk.Camera(cam.Position, target, cam.UpDirection, cam.FieldOfView); vtk.Render(); } return; }
             DrawAxes();
+            DrawGizmoWpf();
             Dirty();
         }
 
@@ -376,6 +643,7 @@ namespace UndtSim
         public void ShowLayer(int layer, bool show)
         {
             shown[layer] = show;
+            if (layer == Probe) RedrawGizmo();
             if (vhost != null) { if (vtk != null) { vtk.Show(layer, show); vtk.Render(); } return; }
             layers[layer].Content = show ? contents[layer] : null;
             Dirty();

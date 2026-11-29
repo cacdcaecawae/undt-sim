@@ -278,6 +278,8 @@ namespace UndtSim
         public int DragMin = -1, DragMin2 = -1;   // 拖的时候两边各最少留多少（不用 Panel1/2MinSize：给藏着、还没定大小的分栏设它会抛异常）
         /// <summary>用户拖完一次（工作台按这时的位置记比例、存进布局文件；代码里挪不算）。</summary>
         public event Action Dragged;
+        /// <summary>有分隔条正被拖着（三维这时贴上一帧、不画 VTK，见 VtkView.Preview；拉窗边不算，那时每步照样当场画）。</summary>
+        public static bool Dragging { get; private set; }
 
         public SoftSplit()
         {
@@ -305,7 +307,7 @@ namespace UndtSim
             {
                 grab = (Vertical ? e.X : e.Y) - SplitterDistance;
                 Capture = true;
-                drag = true;
+                drag = Dragging = true;
                 Ios.Smooth(FindForm(), true);
                 Invalidate();
                 return;
@@ -355,7 +357,7 @@ namespace UndtSim
         void EndDrag()
         {
             if (!drag) return;
-            drag = false;
+            drag = Dragging = false;
             Capture = false;
             Ios.Smooth(FindForm(), false);
             Invalidate();

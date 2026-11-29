@@ -792,6 +792,10 @@ static class UndtTests
         c = CalibrationResolver.Resolve(s, "tfm");
         Check(!off.InSection(s.Y) && c.Extrapolated && c.Notes.Any(n => n.Flaw == 1 && n.Text.Contains("往返声程 402 mm")),
             "离面 200 mm 的平底孔不在截面里也判外推（往返 2√(20² + 200²) ≈ 402 mm）："+ string.Join(" | ", c.Notes.Select(n => n.Text)));
+        // #13 Python、C# 同一个离面声程定义（金样：接触式正上方、深 25 mm、离面 12 mm 的平底孔 → 2·√(25² + 12²) = 55.4617 mm；Python 的测试钉同一个数）
+        off.Z = 25; off.Y0 = s.Y + 12;
+        double offPath = CalibrationResolver.FlawPath(s, off)[0];
+        Check(Math.Abs(offPath - 55.4617) < 1e-4, "#13 离面点状缺陷的往返声程 2√(25² + 12²) = " + offPath.ToString("F4") + " mm（Python 发布验证域用同一个定义）");
         s.Flaws.Remove(off);
         Check(CalibrationResolver.Resolve(s, "tfm").Quantitative, "去掉离面孔：又在验证域里");
         Check(CalibrationResolver.Resolve(s, "sscan").Unverified && CalibrationResolver.Resolve(s, "sscan").Chip == "未验证", "S 扫：读法不是档案的 TFM L-L，未验证");

@@ -1,5 +1,5 @@
 // 工作台的三维场景（结果区的副视图，外壳见 WeldForm.cs）：工件（焊缝两块板 + 坡口面 / 平板 / 锻件圆柱，剖切时只留探头截面后面那半块）、
-// 楔块和阵元、主声线、聚焦点、缺陷、当前扫查截面框，以及截面成像贴图。
+// 楔块和阵元、主声线、聚焦点、缺陷、当前扫查截面框，以及截面成像贴图；探头的移动把手（建模软件那种：x / y 箭头 + xy 方块，画在最上面）。
 // 洋红高亮只标局部：选中的那条缺陷、自定义的成像范围（选中「工件」「探头」节点本身不标）；输入框有焦点时换成那个框管的东西（工件外形、坡口、楔块、聚焦声线…），离开后回到节点的。
 using System;
 using System.Collections.Generic;
@@ -54,6 +54,77 @@ namespace UndtSim
         bool Ghost { get { return (hot == HotFocus || hot >= HotFlaw) && (look == LookShadedEdges || look == LookShaded); } }
 
         void BuildScene() { BuildPlate(); BuildProbe(); BuildFlaws(); }
+
+        // ---- 探头的移动把手（建模软件那种，怎么画见 Scene3D.SetGizmo）：原点在探头正中，x 红、y 绿两根箭头 + 中间半透明的 xy 方块。
+        // 按住箭头拖，探头只沿那根轴走；按住方块（或原点小圆）在上表面里随便挪。和截面里拖楔块同一条路（拖着就发，上一帧慢时先看纯单波型，松手补一帧）；
+        // x 夹在焊趾 ~ 工件边，y 夹在 YMin ~ YMax。探头图层关掉时一起藏、也不能拖；按下没落在把手上照旧转视角
+        internal double[] gizmoO;                        // 把手原点（内核坐标 x, y, z）：楔块（接触式是探头壳）外框的正中
+        internal int gizmoHover = -1, gizmoDrag = -1;    // 悬停 / 拖着的那部分（Scene3D.GizmoX / GizmoY / GizmoXY）
+        double[] gizmoAt0, gizmoXY0, gizmoP0;            // 按下时：原点（轴线、平面按它算）、探头 (x, y)、鼠标在轴上的位置（[0]）或在平面上的 (x, y)
+
+        /// <summary>视图里的点 p 落在把手哪一部分（Scene3D.GizmoX / GizmoY / GizmoXY），都不在 −1。探头图层关着时都不算。</summary>
+        internal int GizmoAt(System.Windows.Point p) { return gizmoO != null && layerBar.IsOn(1) ? scene.GizmoHit(p) : -1; }
+
+        // 鼠标按在 a 那部分上：箭头 → 轴上的位置（一个数），方块 → 原点所在水平面上的 (x, y)；拿不稳（视线顺着轴、贴着平面）时 null
+        double[] GizmoGrab(System.Windows.Point p, double[] o, int a)
+        {
+            if (a == Scene3D.GizmoXY) return scene.OnPlane(p, o[2]);
+            double? s = scene.AlongLine(p, o[0], o[1], o[2], a == Scene3D.GizmoX ? 1 : 0, a == Scene3D.GizmoY ? 1 : 0, 0);
+            return s == null ? null : new[] { s.Value };
+        }
+
+        internal bool GizmoPress(System.Windows.Point p)
+        {
+            int a = GizmoAt(p);
+            double[] q = a < 0 ? null : GizmoGrab(p, gizmoO, a);
+            if (q == null) return false;
+            gizmoDrag = a;
+            gizmoAt0 = (double[])gizmoO.Clone();
+            gizmoXY0 = new[] { setup.X, setup.Y };
+            gizmoP0 = q;
+            scene.SetGizmo(gizmoO, a, true);
+            return true;
+        }
+
+        internal void GizmoMove(System.Windows.Point p)
+        {
+            if (gizmoDrag < 0) return;
+            double[] q = GizmoGrab(p, gizmoAt0, gizmoDrag);
+            if (q == null) return;   // 视线几乎顺着这根轴 / 贴着上表面：这一下不动
+            double x = gizmoXY0[0], y = gizmoXY0[1];
+            if (gizmoDrag == Scene3D.GizmoY) y += q[0] - gizmoP0[0]; else x += q[0] - gizmoP0[0];
+            if (gizmoDrag == Scene3D.GizmoXY) y += q[1] - gizmoP0[1];
+            double x0 = setup.X, y0 = setup.Y, ny = Math.Max(setup.YMin, Math.Min(setup.YMax, Math.Round(y, 1)));
+            setup.Y = ny;   // 先定 y：锻件的 x 范围跟着 y 处的弦长变
+            double nx = setup.ClampX(Math.Round(x, 1));
+            if (nx == x0 && ny == y0) return;
+            setup.X = nx;
+            if (nx != x0) SetBox(xBox, nx);
+            if (ny != y0) SetBox(yBox, ny);
+            Touch(WeldSetup.StageProbe);
+            if (ny != y0) BuildScene(); else BuildProbe();   // 换了 y：截面框、剖切面跟着走
+            view.Invalidate();
+            MarkStale();
+            Request();
+        }
+
+        internal void GizmoRelease()
+        {
+            int a = gizmoDrag;
+            if (a < 0) return;
+            gizmoDrag = -1;
+            gizmoHover = a;   // 鼠标还在刚拖的那部分上，下次移动再按实际位置判
+            scene.SetGizmo(gizmoO, a, false);
+            if (setup.Y != gizmoXY0[1]) { Changed(); if (manual) Request(); }   // 换了截面：哪些缺陷在截面里、外推消息重判（实时时 Changed 里已经发了）
+            else if (previewed) { MarkStale(); Request(); }                    // 拖动中是纯单波型预览：松手按用户设置补一帧
+        }
+
+        internal bool GizmoHover(System.Windows.Point? p)
+        {
+            int a = p == null ? -1 : GizmoAt(p.Value);
+            if (a != gizmoHover) { gizmoHover = a; scene.SetGizmo(gizmoO, a, false); }   // 只重画把手，三维不重新渲染
+            return a >= 0;
+        }
 
         static double[] Flat(double[][] pts) { return pts.SelectMany(p => p).ToArray(); }
 
@@ -175,6 +246,9 @@ namespace UndtSim
             double fz = s.Focus <= T ? s.Focus : 2 * T - Math.Min(s.Focus, 2 * T);   // 聚焦深度是展开坐标：过了底面折回去
             g.Children.Add(Scene3D.Model(Scene3D.Sphere(xe + Math.Min(s.Focus, 2 * T) * tn, y, fz, hot == HotFocus ? 1.2 : 0.8), Scene3D.Solid(hot == HotFocus ? Theme.Mark : Theme.Red)));
             scene.SetLayer(Scene3D.Probe, g);
+            // 移动把手的原点：楔块（接触式是探头壳）外框的正中，把手画在最上面、不会被楔块挡
+            gizmoO = new[] { (wp.Min(p => p[0]) + wp.Max(p => p[0])) / 2, y, (wp.Min(p => p[1]) + wp.Max(p => p[1])) / 2 };
+            scene.SetGizmo(gizmoO, gizmoDrag >= 0 ? gizmoDrag : gizmoHover, gizmoDrag >= 0);
         }
 
         // 缺陷：裂纹 / 折线是沿 y 拉伸的薄片，横通孔、刻槽是棱柱，气孔是球，平底孔是圆盘；截面里的红色，别的橙色，正在改的洋红（加粗轮廓线）
