@@ -3,8 +3,9 @@
 // 数据写成契约 v2 的 .undtset.json，求解调离线 CLI python -m undt.expcal fit → validate → publish，出来的 .undtcal.json 可以直接应用到当前工程。
 // 通用：试块表现场增删（预设只是快捷填入），延迟窗按设备最大点数自动算，门、护栏线、读数都是通用机制，没有为哪套试块写的分支。
 // 界面只按名义声速给几何提示（到时、门、最早侧壁波护栏线）；削波只在门内判；声速标定前「到时差」只是提示灯，不拦下一步。
-// 版式：按内容定大小（≤ 1360 × 880，大屏不铺满）；白色标题栏（居中的四步条）| 浅灰底正文 | 白色底栏。正文左栏定宽 476 的白卡片
-// （任务行带编号圆点，探头示意放在它管的那张卡片顶上，读回灯在设备卡片里），右栏白色面板：实时 A 扫 + 一排信号灯，第 ④ 步求解完换成体检单。
+// 版式：按内容定大小（≤ 1360 × 880，大屏不铺满）；白色标题栏（居中的四步条）| 浅灰底正文 | 白色底栏。正文左栏定宽 548 的白卡片
+// （任务行带编号圆点，探头示意放在它管的那张卡片顶上、左栏有空就长高，读回灯在设备卡片里），右栏白色面板：实时 A 扫 + 一排信号灯，第 ④ 步求解完换成体检单。
+// 行距两档：放得下用宽裕的，窄屏（1366×768）放不下用紧凑的。
 // 圆点里的数字 / ✓ / ! 按墨迹居中（Theme.Badge）。每页只有一个蓝色主按钮——当下最该点的那个（Sync 里按各动作的状态算）。
 // 状态：每组采集冻结它依赖的参数（采集源、设备、探头、试块几何、目标件参数……，CalAcq.Key），之后改了就作废那几组、提示重采；
 // 求解结果绑在清单指纹上，再重采、改参数就过期（保存 / 应用变灰）。
@@ -251,11 +252,12 @@ namespace UndtSim
         }
     }
 
-    /// <summary>引导示意（GDI+ 矢量，40 ms 一帧）：Center 探头在试块上左右微调找最大回波；Remount 抬起探头、涂耦合剂、放回；
-    /// Ring 俯视的圆盘上一圈采集位置；Line 平板上横向平移的一排位置（采过的绿、选中的蓝；点圆点选要采 / 重采的那一处）。</summary>
+    /// <summary>引导示意（GDI+ 矢量，40 ms 一帧）：Hold 探头按住不动；Center 探头在试块上左右微调找最大回波；Remount 抬起探头、涂耦合剂、放回；
+    /// Ring 俯视的圆盘上一圈采集位置；Line 平板上横向平移的一排位置（采过的绿、选中的蓝；点圆点选要采 / 重采的那一处）。
+    /// 高度由页面给（左栏有空就长高），整幅按底块比例画。</summary>
     sealed class WizardGuide : Control
     {
-        public enum Kind { Center, Remount, Ring, Line }
+        public enum Kind { Hold, Center, Remount, Ring, Line }
         Kind mode;
         int count = 8, sel;
         bool[] got = new bool[0];
@@ -292,7 +294,7 @@ namespace UndtSim
             g.Clear(BackColor);
             dots.Clear();
             bool pick = mode == Kind.Ring || mode == Kind.Line;
-            int tw = mode == Kind.Line ? Width * 55 / 100 : mode == Kind.Ring ? Height : Math.Min(Theme.Px(156), Width * 42 / 100);
+            int tw = mode == Kind.Line ? Width * 55 / 100 : mode == Kind.Ring ? Height : Math.Min(Height * 16 / 10, Width * 45 / 100);   // 右边留够一行说明（宽 512 时 280）
             if (tw < Theme.Px(60) || Height < Theme.Px(48)) return;
             g.SmoothingMode = SmoothingMode.AntiAlias;
             using (var tile = Theme.Round(new RectangleF(0, 0, tw, Height), Theme.PanelRadius)) using (var b = new SolidBrush(Theme.Back)) g.FillPath(b, tile);
@@ -346,18 +348,32 @@ namespace UndtSim
                     }
                     return;
                 }
-                // 侧视：试块 + 孔 + 探头（试块占底块下 62 %，上面留给探头抬起）
-                var block = new RectangleF(r.Left + r.Width * 0.18f, r.Top + r.Height * 0.38f, r.Width * 0.64f, r.Height * 0.62f);
+                // 侧视：试块 + 孔 + 探头（深灰壳、蓝色晶片面、线缆）+ 声束里一来一回的脉冲。尺寸都按底块比例：底块长高时整幅一起放大（不是试块变大、探头还那么小）
+                var block = new RectangleF(r.Left + r.Width * 0.12f, r.Top + r.Height * 0.44f, r.Width * 0.76f, r.Height * 0.56f);
                 g.FillRectangle(steel, block);
                 g.DrawRectangle(edge, block.X, block.Y, block.Width, block.Height);
-                float hx = block.Left + block.Width / 2, pw = Math.Min(Theme.Px(30), block.Width * 0.34f), ph = Theme.Px(10), holeTop = block.Bottom - block.Height * 0.34f;
-                using (var hole = new SolidBrush(Theme.Back)) g.FillRectangle(hole, hx - Theme.Px(2), holeTop, Theme.Px(4), block.Bottom - holeTop);
-                float dx = mode == Kind.Center ? (s - 0.5f) * block.Width * 0.28f : 0, lift = mode == Kind.Remount ? (float)Math.Sin(Math.PI * Math.Min(1, phase * 2)) * (block.Top - r.Top - ph) : 0;
-                if (lift < 1) g.FillPolygon(beam, new[] { new PointF(hx + dx - pw / 2, block.Top), new PointF(hx + dx + pw / 2, block.Top), new PointF(hx + Theme.Px(4), holeTop), new PointF(hx - Theme.Px(4), holeTop) });
+                float hx = block.Left + block.Width / 2, pw = block.Width * 0.26f, ph = Math.Max(Theme.Px(10), r.Height * 0.16f);
+                float hw = Math.Max(Theme.Px(3), block.Width * 0.022f), holeTop = block.Bottom - block.Height * 0.38f;
+                using (var hole = new SolidBrush(Theme.Back)) g.FillRectangle(hole, hx - hw / 2, holeTop, hw, block.Bottom - holeTop);
+                g.DrawRectangle(edge, hx - hw / 2, holeTop, hw, block.Bottom - holeTop);
+                float dx = mode == Kind.Center ? (s - 0.5f) * block.Width * 0.3f : 0, lift = mode == Kind.Remount ? (float)Math.Sin(Math.PI * Math.Min(1, phase * 2)) * (block.Top - r.Top - ph) : 0;
+                float fx = hx + dx, half = pw * 0.42f, top = block.Top - ph - lift;
+                if (lift < 1)
+                {
+                    g.FillPolygon(beam, new[] { new PointF(fx - half, block.Top), new PointF(fx + half, block.Top), new PointF(hx + hw * 1.5f, holeTop), new PointF(hx - hw * 1.5f, holeTop) });
+                    float q = phase * 4 % 1, u = q < 0.5f ? 2 * q : 2 - 2 * q, wx = fx + (hx - fx) * u, wh = half + (hw * 1.5f - half) * u, wy = block.Top + u * (holeTop - block.Top);
+                    if (wh > Theme.Px(4))   // 下去的弧向下凸、回来的向上凸
+                        using (var wave = new Pen(Color.FromArgb(210, Theme.Orange), Math.Max(1.5f, 2 * Theme.K)) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+                            g.DrawArc(wave, wx - wh, wy - Theme.Px(4), 2 * wh, Theme.Px(8), q < 0.5f ? 25 : 205, 130);
+                }
                 if (mode == Kind.Remount && phase > 0.2f && phase < 0.55f)
-                    using (var drop = new SolidBrush(Color.FromArgb(160, Theme.Accent))) g.FillEllipse(drop, hx - Theme.Px(9), block.Top - Theme.Px(3), Theme.Px(18), Theme.Px(5));
-                using (var shoe = Theme.Round(new RectangleF(hx + dx - pw / 2, block.Top - ph - lift, pw, ph), Theme.Px(2))) g.FillPath(probe, shoe);
-                if (mode == Kind.Center) Theme.Arrow(g, hx + dx + (s > 0.5f ? pw / 2 + Theme.Px(8) : -pw / 2 - Theme.Px(8)), block.Top - ph / 2, Theme.Accent, s <= 0.5f);
+                    using (var drop = new SolidBrush(Color.FromArgb(160, Theme.Accent))) g.FillEllipse(drop, hx - pw * 0.3f, block.Top - Theme.Px(3), pw * 0.6f, Theme.Px(5));
+                using (var cable = new Pen(Theme.Axis, Math.Max(1.5f, 1.6f * Theme.K)))
+                    g.DrawBezier(cable, fx, top, fx, top - (top - r.Top) / 2, fx + pw * 0.7f, r.Top + (top - r.Top) / 2, fx + pw * 0.7f, 0);
+                using (var shell = Theme.Round(new RectangleF(fx - pw / 2, top, pw, ph), Theme.Px(3))) using (var b = new SolidBrush(Theme.Axis)) g.FillPath(b, shell);
+                float fh = Math.Max(Theme.Px(3), ph * 0.24f);
+                g.FillRectangle(probe, fx - pw / 2 + 1, top + ph - fh, pw - 2, fh);
+                if (mode == Kind.Center) Theme.Arrow(g, fx + (s > 0.5f ? pw / 2 + Theme.Px(10) : -pw / 2 - Theme.Px(10)), top + ph / 2, Theme.Accent, s <= 0.5f);
             }
         }
     }
@@ -377,9 +393,10 @@ namespace UndtSim
         }
         public string Title { get { return head.Text; } set { head.Text = value; } }
         public string Sub { get { return sub.Text; } set { sub.Text = value; } }
-        public int Fit(int width)
+        /// <summary>roomy：左栏放得下时用宽裕的行距；窄屏（1366×768）放不下就用紧凑的。</summary>
+        public int Fit(int width, bool roomy)
         {
-            int px = Theme.Px(14), py = Theme.Px(12);
+            int px = Theme.Px(18), py = Theme.Px(roomy ? 16 : 12);
             Width = width;
             head.Location = new Point(px, py);
             sub.Location = new Point(Math.Max(head.Right + Theme.Px(8), width - px - sub.Width), py + (head.Height - sub.Height) / 2);
@@ -387,14 +404,16 @@ namespace UndtSim
             Body.MaximumSize = new Size(w, 0);
             foreach (Control c in Body.Controls)
             {
-                if (c is TaskRow) ((TaskRow)c).Fit(w);
+                if (c is TaskRow) ((TaskRow)c).Fit(w, roomy);
                 else if (c is BlockTable) ((BlockTable)c).Fit(w);
                 else if (c is LampGrid) ((LampGrid)c).Fit(w);
                 else if (c is WizardGuide) c.Width = w;
+                else if (c is FlowLayoutPanel && ((FlowLayoutPanel)c).FlowDirection == FlowDirection.LeftToRight) c.Margin = new Padding(0, Theme.Px(roomy ? 2 : 1), 0, Theme.Px(roomy ? 6 : 3));   // Row() 的一行
             }
             Body.PerformLayout();
-            Body.Location = new Point(px, head.Bottom + Theme.Px(8));
-            Height = Body.Bottom + Theme.Px(12);
+            Body.Location = new Point(px, head.Bottom + Theme.Px(roomy ? 12 : 8));
+            Control last = Body.Controls.Cast<Control>().LastOrDefault(c => c.Visible);   // 最后一行的下边距不算：卡片上下留白一样（窗口还没显示时都不可见，按整个 Body 算）
+            Height = (last != null ? Body.Top + last.Bottom : Body.Bottom) + py;
             return Height;
         }
         protected override void OnPaint(PaintEventArgs e) { Theme.FillRound(e.Graphics, this, ClientRectangle, Theme.PanelRadius, Theme.Panel, Theme.Border); }
@@ -413,7 +432,6 @@ namespace UndtSim
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
             BackColor = Theme.Panel;
             this.number = number; this.title = title;
-            Margin = new Padding(0, Theme.Px(2), 0, Theme.Px(8));
             Tools.Controls.AddRange(tools);
             Controls.Add(Tools);
         }
@@ -421,8 +439,9 @@ namespace UndtSim
         internal string Status { get { return status; } }
         /// <summary>0 没做、1 当前、2 做完、3 不合格、4 提示。</summary>
         public void Set(int s, string text) { if (s == state && (text ?? "") == status) return; state = s; status = text ?? ""; Invalidate(); }
-        public int Fit(int width)
+        public int Fit(int width, bool roomy)
         {
+            Margin = new Padding(0, Theme.Px(2), 0, Theme.Px(roomy ? 14 : 8));
             Tools.Location = new Point(Theme.Px(30), Theme.Px(24));
             Tools.PerformLayout();
             Size = new Size(width, Tools.Bottom + Theme.Px(2));
@@ -700,8 +719,8 @@ namespace UndtSim
 
         // ---------------- 布局 ----------------
 
-        /// <summary>左栏定宽（放得下最宽的编辑行就够，再宽只是卡片里空着）；右栏拿剩下的给 A 扫。</summary>
-        internal static int LeftWidth { get { return Theme.Px(476); } }
+        /// <summary>左栏定宽：476 时编辑行挤到卡片边、示意图只有缩略图大，A 扫却占了 830 宽；548 两边都够（右栏 1360 窗口 764、1366×768 窄屏 722）。</summary>
+        internal static int LeftWidth { get { return Theme.Px(548); } }
 
         void Arrange()
         {
@@ -753,26 +772,35 @@ namespace UndtSim
             Status.Bounds = new Rectangle(Theme.Px(20), Height - foot + 1, Math.Max(10, x - Theme.Px(28)), foot - 2);   // 上下各让 1 px：不盖住底栏的分隔线和窗口边框
         }
 
-        /// <summary>一页的卡片自上而下排，卡片之间 12 px；放不下（要出竖向滚动条）就按扣掉滚动条的宽度再排一遍。返回占了多高。</summary>
+        /// <summary>一页的卡片自上而下排：先按宽裕的间距；放不下（窄屏）换紧凑的；还放不下（要出竖向滚动条）就按扣掉滚动条的宽度再排。
+        /// 排完还空着就让这页的示意图（探头侧视 92 → 168、采集位置图 128 → 228）长高把空白吃掉：卡片不挤在上面、下面空一大块。返回占了多高。</summary>
         int LayoutPage(int k, int w, int h)
         {
             Panel p = Pages[k];
+            bool roomy = true;
             Func<int, int> place = cw =>
             {
-                int y = 0;
+                int y = 0, gap = Theme.Px(roomy ? 16 : 12);
                 foreach (Control c in pageCards[k])
                 {
                     var card = c as WizCard;
                     if (card != null && !Listed(card)) continue;
-                    int ch = card != null ? card.Fit(cw) : c.GetPreferredSize(Size.Empty).Height;
+                    int ch = card != null ? card.Fit(cw, roomy) : c.GetPreferredSize(Size.Empty).Height;
                     c.Location = new Point(0, y - p.VerticalScroll.Value);
-                    y += ch + Theme.Px(12);
+                    y += ch + gap;
                 }
-                return y - Theme.Px(12);
+                return y - gap;
             };
+            WizardGuide g = k == 2 ? Ring : k < 2 ? Guide : null;
+            var host = g != null && g.Parent != null ? g.Parent.Parent as WizCard : null;
+            if (host == null || !pageCards[k].Contains(host) || !Listed(host)) g = null;
+            int g0 = Theme.Px(g == Ring ? 128 : 92), gMax = Theme.Px(g == Ring ? 228 : 168);
+            if (g != null) g.Height = g0;
             p.SuspendLayout();
             int used = place(w);
+            if (used > h) { roomy = false; used = place(w); }
             if (used > h) used = place(w - SystemInformation.VerticalScrollBarWidth - Theme.Px(4));
+            else if (g != null && used < h) { g.Height = Math.Min(gMax, g0 + h - used); used = place(w); }
             p.ResumeLayout();
             return used;
         }
@@ -803,7 +831,7 @@ namespace UndtSim
             // 探头示意只有一个：第 ① 步在「系统体检」卡片顶上，第 ② 步在「当前试块」卡片顶上
             WizCard host = k == 0 ? checkCard : k == 1 ? blockCard : null;
             if (host != null && Guide.Parent != host.Body) { host.Body.Controls.Add(Guide); host.Body.Controls.SetChildIndex(Guide, 0); }
-            if (k == 0) Guide.Show(WizardGuide.Kind.Center, "探头按在任一试块的强回波上不动，约 2 分钟");
+            if (k == 0) Guide.Show(WizardGuide.Kind.Hold, "探头按在任一试块的强回波上不动，约 2 分钟");
             if (k == 1) ShowBlock();
             if (k == 2) ShowTarget();
             if (k == 3) ShowHoldout();
@@ -1038,8 +1066,7 @@ namespace UndtSim
             TNoise = new TaskRow(3, "电子噪底与鬼波", Text2("帧数", Theme.Muted, Theme.Small), Box(noiseFrames, 44),
                 MakeAct(0, () => "原地连采", CheckNoise, () => LNoise.State == 1 || LNoise.State == 2, ready: () => connected),
                 MakeAct(0, () => "PRF 减半检查", CheckGhost, () => LGhost.State == 1 || LGhost.State == 2, () => "✓ 重查", () => connected));
-            Guide.Height = Theme.Px(92);
-            Guide.Margin = new Padding(0, Theme.Px(2), 0, Theme.Px(12));
+            Guide.Margin = new Padding(0, Theme.Px(2), 0, Theme.Px(12));   // 高度在 LayoutPage 里按左栏的空给
             checkCard = new WizCard("系统体检", Guide, TLin, TTim, TNoise) { Sub = "3 项 · 增益、对时、噪底" };
             AddCards(0, card1, checkCard);
             return p;
@@ -1663,7 +1690,6 @@ namespace UndtSim
             var head = new WizCard("目标件", Row(Batch),
                 Row("厚度 T", Box(tgtT, 52), "mm", "声轴到侧壁 e", new Tip(() => "护栏线：底波之后最早的侧壁转换波；门收在它之前。0 = 很宽"), Box(tgtSide, 52), "mm")) { Sub = "和参考块是不是同一批材料" };
             bwCard = new WizCard("底波 → 声速与衰减", TBw);
-            Ring.Height = Theme.Px(128);
             Ring.Margin = new Padding(0, Theme.Px(4), 0, Theme.Px(10));
             bgLabel = Text2("", Theme.Muted, Theme.Small);
             var card2 = new WizCard("母材多位置 → η_eff",
