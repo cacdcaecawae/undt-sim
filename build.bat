@@ -80,6 +80,8 @@ rem TRACE: keep Trace.WriteLine (SDK session diagnostics go to stderr); without 
 echo built bin\TpacGrabSdk.dll
 exit /b 0
 :nosdk
+rem a TpacGrabSdk.dll left from an earlier SDK build would no longer match TpacGrab.exe
+if exist bin\TpacGrabSdk.dll del /q bin\TpacGrabSdk.dll
 echo skipped bin\TpacGrabSdk.dll: no TPAC SDK runtime in "%TPAC%" - TpacGrab.exe runs with --mock only
 exit /b 0
 
