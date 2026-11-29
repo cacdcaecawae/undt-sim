@@ -262,6 +262,7 @@
       "properties": {
         "observation_id": {"type": "string"},
         "feature_id": {"type": ["string", "null"]},
+        "material_id": {"type": ["string", "null"], "description": "这条观测所在采集组的材料（snr 行是孔和背景共同的材料）。validated 要有 material.material_id 自己的盲测；没有这一项的旧档案按这种材料算。"},
         "quantity": {"enum": ["hole_amplitude", "background_power", "snr"]},
         "measured": {"$ref": "#/$defs/number_or_null"},
         "predicted": {"$ref": "#/$defs/number_or_null"},

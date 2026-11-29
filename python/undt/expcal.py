@@ -69,6 +69,14 @@ def _clipped(fmc, ta, tb, warns, what):
         warns.append(f"{what}达到满刻度的 98 %（削波），幅值比和频谱不可信")
 
 
+def _covers(fmc, span, what):
+    """采集窗 [t0, t0 + (n_t − 1)/fs] 要盖住成像要用的时段 span = (t_a, t_b)，否则报错：窗外的样点按 0 成像，背景、噪底都偏低，不能照算。"""
+    end = fmc.t0 + (fmc.rf.shape[-1] - 1) / fmc.fs
+    if span[0] < fmc.t0 - 1e-12 or span[1] > end + 1e-12:
+        raise ValueError(f"{what}：成像要用 {span[0] * 1e6:.2f}–{span[1] * 1e6:.2f} µs 的样点，采集窗只有 {fmc.t0 * 1e6:.2f}–{end * 1e6:.2f} µs"
+                         "（窗外按 0 成像，背景、噪底都会偏低）：按最远阵元收发的走时加长采集窗重采，或把框缩进窗里")
+
+
 def _gated(rf, fs, t0, gate):
     """时间门 gate = (t_a, t_b)（s，相对触发，闭区间见 _gate_slice）之外的样点置 0；gate = None 原样返回。实测和模型用同一个门（观测算子的一部分）。"""
     if gate is None:
@@ -1103,6 +1111,7 @@ class _Reader:
             self.tau = [im.tof(probe, wedge, part, _grid(*r, step), mode) for r in rois]
             self.n = [t.shape[1] for t in self.tau]
             self.t_range = 2 * min(t.min() for t in self.tau + [self.tb]), 2 * max(t.max() for t in self.tau + [self.tb])
+            self.t_roi = 2 * min(t.min() for t in self.tau), 2 * max(t.max() for t in self.tau)
         else:
             z_max = max(max(r[3] for r in rois), cz + box)
             self.kw = dict(angles=np.asarray(sscan["angles"], float), mode=mode, depth=sscan.get("depth"), z_max=z_max,
@@ -1113,7 +1122,7 @@ class _Reader:
             if not all(m.any() for m in self.masks + [self.mbox]):
                 raise ValueError("有 ROI 或缺陷框不在扇扫扇区里")
             self.n = [int(m.sum()) for m in self.masks]
-            self.t_range = 2 * self.t_tx.min(), 2 * self.t_tx.max()
+            self.t_range = self.t_roi = 2 * self.t_tx.min(), 2 * self.t_tx.max()
         self.slices = np.split(np.arange(sum(self.n)), np.cumsum(self.n)[:-1])
 
     def _sscan(self, rf, fs, t0, envelope=True):
@@ -1223,7 +1232,9 @@ def fit_grain_noise(fmc, probe, wedge, part, T, ref_flaw, noise_roi, electronic_
     fmc = None（系统已冻结、换一批材料，母材上没有参考孔）：probe 必须是标过的 CalibratedProbe，各背景位置换到 absolute_gain_db
       （s_cal 的参考增益）后按绝对幅值比，A_exp ≡ A_sim；ref_flaw 只用来定模型窗（None 时在第一个 ROI 中心放一个 λ 半径的孔）。
     位置：fmc（参考缺陷所在位置；ref_background=True 时它的 ROI 也算一个背景位置，扣掉参考缺陷旁瓣）+ background 里的各个位置；
-      每个位置是一帧或原地连采的一组帧（FMCData 的列表），各自按 gain_db 换到参考位置第一帧的增益。ROI 是同一组相对探头的框。
+      每个位置是一帧或原地连采的一组帧（FMCData 的列表），各自按 gain_db 换到 absolute_gain_db（给了 fmc 也一样：calibrate_environment
+      传参考增益 ref_gain_db，噪底 noise_rms_rf_equiv、p_rand_img 就是参考增益下的；不给时按参考位置第一帧的增益）。ROI 是同一组相对探头的框。
+      ROI（参考位置再加缺陷框）成像要用的走时超出某个位置的采集窗就报错：窗外按 0 成像，背景、噪底都偏低，拟合不能照算。
     1) 同一成像算子（TFM；sscan=dict(angles=…, depth=…) 为扇扫）取包络前的复数像素。参考缺陷峰值 A_exp 读在参考位置的复数平均帧上。
     2) 每个位置的稳定背景净功率 P_stable,l（式 (6)）：
          重复帧（M ≥ 2）：estimate_random_noise，P_stable = (1/M)Σ⟨|Z_m|²⟩ − P_rand⁽¹⁾，噪底来自数据本身；
@@ -1262,23 +1273,25 @@ def fit_grain_noise(fmc, probe, wedge, part, T, ref_flaw, noise_roi, electronic_
         nz = _noise_here(electronic_noise, replace(groups[0][0], meta=dict(gain_db=g0)), warns)
     else:
         ref = _frames(fmc)
-        g0 = ref[0].meta.get("gain_db")
-        nz = _noise_here(electronic_noise, ref[0], warns)    # 参考帧增益下；各位置先换到这个增益，噪声就都按它算
+        # 换算基准：给了 absolute_gain_db（参考增益）就一次换到它——旧版按参考孔这次采集的增益算，噪底却标成参考增益下的，
+        # 同一份数据清单 ref_gain_db 0 → 20 dB 时 S_cal ×10、噪底不变，盲背景误差 +0.54 → −1.77 dB
+        g0 = ref[0].meta.get("gain_db") if absolute_gain_db is None else absolute_gain_db
+        nz = _noise_here(electronic_noise, replace(ref[0], meta=dict(gain_db=g0)), warns)   # 基准增益下；各位置先换到它，噪声就都按它算
         groups = ([ref] if ref_background else []) + groups
         if not groups:
             raise ValueError("没有母材背景位置")
         fs = ref[0].fs
+        _covers(ref[0], reader.t_range, "参考位置（ROI + 参考缺陷框）")
         m_ref = _dc(_mean_rf(ref, g0, warns, "参考位置"))   # 各帧去直流后的平均 = 平均帧去直流（线性）
         _clipped(ref[0], *reader.t_range, warns, "参考缺陷 / ROI 段")
         a_exp = reader.peak(m_ref, fs, ref[0].t0)
     n = np.array(reader.n, float)
     pos = []
     for l, frames in enumerate(groups):
+        _covers(frames[0], reader.t_roi, f"背景位置 {l}（记录 {frames[0].meta.get('record_id')}）")
         # 一个位置一个位置、一帧一帧地流过：内存里只有平均帧、当前帧和各帧的 ROI 复数像素，不叠整组原始帧
         mean = m_ref if ref_background and l == 0 else _dc(_mean_rf(frames, g0, warns, f"背景位置 {l}"))
         fs_l, t0_l, n_t, M = frames[0].fs, frames[0].t0, mean.shape[-1], len(frames)
-        if reader.t_range[0] < t0_l or reader.t_range[1] > t0_l + (n_t - 1) / fs_l:
-            warns.append(f"背景位置 {l}：ROI / 缺陷框的回波时刻超出时间窗，窗外按 0 成像，背景会偏低")
         fc = im._fc(im._hilbert_spec(mean), fs_l)
         Z = _stack(frames, g0, [], f"背景位置 {l}", lambda x: reader.complex_rois(_dc(x), fs_l, t0_l, fc))[0]
         if M >= 2:
@@ -1579,9 +1592,9 @@ def calibrate_environment(probe, wedge, part0, mode="T", *, air=None, backwall=N
     if ref is not None:
         rep.probe, rep.spectrum = pc, diag
         rep.warnings += diag["warnings"]
-    if grain is not None:
+    if grain is not None:                                  # 晶粒、噪底都换到参考增益（absolute_gain_db），和 s_cal 同一个基准
         rep.grain = fit_grain_noise(**dict(dict(probe=pc, wedge=wedge, part=part, T=None, mode=mode, box=box,
-                                                electronic_noise=rep.noise), **grain))
+                                                electronic_noise=rep.noise, absolute_gain_db=ref_gain_db), **grain))
         rep.warnings += rep.grain.warnings
     noise_rms = rep.grain.noise_rms_rf_equiv if rep.grain is not None and rep.grain.noise_rms_rf_equiv is not None else \
         (rep.noise.noise_rms if rep.noise else None)
@@ -1598,7 +1611,14 @@ def _calibrate_ref(ref, probe, wedge, part, mode, rep, ref_gain_db, box=4e-3):
     cx, cz = flaw.center
     tb = im.tof(probe, wedge, part, _grid(cx - box, cx + box, cz - box, cz + box, 1e-3), mode)
     pad = 5 / (probe.bw * probe.f0)
-    ta, tb_ = (2 * tb.min() - pad, 2 * tb.max() + pad) if gate is None else (max(gate[0], 2 * tb.min() - pad), min(gate[1], 2 * tb.max() + pad))
+    ta, tb_ = 2 * tb.min() - pad, 2 * tb.max() + pad
+    if gate is not None and (gate[0] > tb_ or gate[1] < ta):
+        # 模型只在名义回波窗里有回波，门和它不相交时门里只有实测、没有模型，S(f) 解不出来（旧版切出空段，numpy 报 FFT 点数为 0）
+        raise ValueError(f"参考反射体（记录 {d0.meta.get('record_id')}，中心 x = {cx * 1e3:.2f} mm、z = {cz * 1e3:.2f} mm）：门 "
+                         f"{gate[0] * 1e6:.2f}–{gate[1] * 1e6:.2f} µs 和名义回波窗 {ta * 1e6:.2f}–{tb_ * 1e6:.2f} µs 不相交——整链延时太长"
+                         "（首样本时刻没扣系统延时）或门开错了；改正首样本时刻 / 门再标")
+    if gate is not None:
+        ta, tb_ = max(gate[0], ta), min(gate[1], tb_)
     s = _gate_slice(d0.rf.shape[-1], fs, t0, (ta, tb_))   # 模型只算这一段：门（闭区间）就是这段的两端，实测和模型同一个
     k0, k1 = s.start, s.stop
     seg = _stack(fr, g, rep.warnings, "参考反射体", lambda x: x[..., s])[0]     # 逐帧只留门里这一段

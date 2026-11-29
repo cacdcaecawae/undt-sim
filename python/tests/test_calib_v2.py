@@ -113,6 +113,11 @@ def test_frozen_system_is_reused_verbatim_for_another_material_and_other_n_prior
     for k, x in (("instrument", "box-2"), ("excitation", "pulser-2"), ("first_element", 16)):
         with pytest.raises(ValueError, match="另一套系统"):
             undtcal._import_system(doc, dict(st, **{k: x}), PROBE)
+    # 同型号的另一只探头（几何一样，只换 probe_id / system_id）：旧版照收，把这一只的实测谱挪给那一只；清单没写编号时只比几何
+    for k, x in (("probe_id", "16el-5MHz-contact#2"), ("system_id", "16el-5MHz-contact#2@synthetic")):
+        with pytest.raises(ValueError, match=k):
+            undtcal._import_system(doc, dict(st, **{k: x}), PROBE)
+    assert undtcal._import_system(doc, {k: x for k, x in st.items() if k not in ("probe_id", "system_id")}, PROBE)["source"] == "imported"
     wd = copy.deepcopy(doc)                                     # 楔块式的同一套 system：楔块材料也要一样（名字不算）
     wd["system"]["acquisition"]["wedge"] = asdict(REXOLITE)
     wd["system"] = undtcal._seal(wd["system"])
@@ -182,6 +187,57 @@ def test_holdout_isolation_catches_relabeled_copied_and_reacquired_features():
     d = copy.deepcopy(g)
     d["records"][0]["config"] = dict(element_offset=16)
     assert any("element_offset" in e for e in undtcal.check_undtset(d))
+
+
+def test_echoes_overlapping_in_time_on_one_record_cannot_be_split_into_fit_and_holdout():
+    # 同一条记录、都不加门：x = ±4 mm、z = 35 mm 的两个 Φ2 平底孔几何不相交，预测到时却重叠（各收发对 11.8–12.0 µs）——参考孔的
+    # S(f) 拟合段里混进另一个孔（审查实测 S(f) 差 8.8 %，本机没复现），不能一个拟合一个盲测。旧版只比几何，零个错误
+    g = json.loads((undtcal.CONTRACTS / "golden" / "minimal.undtset.json").read_text(encoding="utf-8"))
+    hole = lambda fid, split, role, x, z: dict(observation_id=f"o-{fid}", feature_id=fid, role=role, split=split, group_id="A1-fbh",  # noqa: E731
+                                               feature=dict(kind="fbh", center_m=[x, z], diameter_m=2e-3))
+    d = copy.deepcopy(g)
+    d["observations"] += [hole("x1", "fit", "velocity", -4e-3, 35e-3), hole("x2", "holdout", "hole", 4e-3, 35e-3)]
+    assert any("o-x2" in e and "o-x1" in e for e in undtcal.check_undtset(d))
+    # 同一条记录里到时分得开的回波照样可以（z = 8 mm：预测窗 1.0–4.8 µs，离 35 mm 的孔、45 mm 的台阶面都远）
+    d = copy.deepcopy(g)
+    d["observations"].append(hole("x3", "holdout", "hole", 0.0, 8e-3))
+    assert not [e for e in undtcal.check_undtset(d) if "o-x3" in e]
+
+
+def test_off_plane_disc_fbh_path_and_arrival_include_the_y_offset():
+    # 离面平底孔：往返声程 2·√((L/2)² + dy²)，同 C# CalibrationProfile 判外推的写法；正上方 z = 25 mm、dy = 12 mm 是 55.4617 mm
+    # （旧版写平面内的 50.00 mm，照原样回放 C# 判外推）。自动门的预测到时同样按三维距离（接触式正好是阵元到圆盘中心的直线）
+    part, fe = TRUE["A"], dict(kind="fbh", center_m=[0.0, 25e-3], diameter_m=2e-3, y_center_m=12e-3)
+    assert undtcal._extent(fe, PROBE, None, part, "L")[0][0] == pytest.approx(55.4617e-3, abs=1e-7)
+    assert undtcal._extent(dict(fe, y_center_m=0.0), PROBE, None, part, "L")[0][0] == pytest.approx(50e-3, abs=1e-12)
+    t, L, _ = undtcal._arrival(fe, PROBE, None, part, "L")
+    r = np.sqrt(PROBE.elements()[:, 0] ** 2 + 25e-3 ** 2 + 12e-3 ** 2)
+    assert np.allclose(t, (r[:, None] + r[None, :]) / part.cl, rtol=1e-12, atol=0) and L == pytest.approx(2 * r.mean(), rel=1e-12)
+    win = lambda f: undtcal._prep(dict(observation_id="o", feature=f), [], PROBE, None, part, "L", dict(undtcal.READING), None, [],  # noqa: E731
+                                  reject=False)["window"]
+    flat = dict(fe, y_center_m=0.0)
+    t0 = undtcal._arrival(flat, PROBE, None, part, "L")[0]
+    (a, b), (a0, b0) = win(fe), win(flat)                # 自动门整段跟着离面到时挪（正上方晚 0.93 µs）
+    assert a - a0 == pytest.approx(t.min() - t0.min(), rel=1e-9) and b - b0 == pytest.approx(t.max() - t0.max(), rel=1e-9) and a - a0 > 0.9e-6
+
+
+def test_holdout_of_another_material_does_not_validate_the_target(blocks):
+    snap, v, doc = blocks["snap"], blocks["v"], blocks["doc"]
+    # 每条对照带它所在采集组的材料；验证域的扩展按材料分开
+    assert [r["material_id"] for r in v["rows"]] == ["B"] and doc["scope_evidence"]["results"][0]["material_id"] == "B"
+    assert {r["material_id"] for r in snap["fit_results"]} == {"A"} and set(v["scope_by_material"]) == {"B"}
+    # 目标材料 B、唯一通过的盲孔在参考材料 A 上（旧版 publish 只看总 passed，B 的档案成了 validated；审查实测 A 上误差 0.647 dB，
+    # 本机把 B-hold 组改记成材料 A 重跑 fit → validate → publish：误差 1.45 dB、通过，旧版 validated、验证域并进 Φ2）：
+    # 只能 research_only，A 的盲孔也不并进 B 的验证域
+    va = dict(v, rows=[dict(r, material_id="A") for r in v["rows"]], scope_by_material={"A": v["scope_by_material"]["B"]})
+    da = undtcal.publish(snap, va)
+    assert da["identity"]["status"] == "research_only" and da["scope_evidence"]["flaw_size_m"] == [3e-3, 3e-3]
+    assert doc["identity"]["status"] == "validated" and doc["scope_evidence"]["flaw_size_m"] == [2e-3, 3e-3]
+    # 语义校验同样拦：validated 的 B 档案里只有 A 的盲测
+    bad = copy.deepcopy(doc)
+    for r in bad["scope_evidence"]["results"]:
+        r["material_id"] = "A"
+    assert any("B 自己的盲测" in e for e in undtcal.check_undtcal(bad)) and not undtcal.check_undtcal(doc)
 
 
 def test_gate_is_applied_to_both_sides_and_in_gate_clipping_is_rejected(blocks):

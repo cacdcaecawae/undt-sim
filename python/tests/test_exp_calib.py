@@ -19,7 +19,7 @@ from undt import pastudio, undtcal
 from undt.calib import (FlawShot, calibrate_system_spectrum, fit_attenuation_backwall, fit_attenuation_flaws,
                         fit_electronic_noise, fit_grain_noise, r_loaded, sscan_noise_power, tfm_noise_power)
 from undt.data import FMCData, load_pastudio
-from undt.expcal import (_attenuated, _clipped, _complex_tfm, _flaw_paths, _gate_slice, _gated, _grid, _mean_frame, _rf, _span,
+from undt.expcal import (_attenuated, _calibrate_ref, _clipped, _complex_tfm, _flaw_paths, _gate_slice, _gated, _grid, _mean_frame, _rf, _span,
                          background_status, backwall_fmc, estimate_random_noise, estimate_rf_noise, fit_attenuation_joint,
                          spectrum_diagnostics)
 from undt.forward import simulate_fmc
@@ -182,6 +182,40 @@ def test_pastudio_to_npy_writes_the_tpacgrab_frame_and_keeps_mode_gain_and_eleme
     assert undtcal._load_record(rec, out, {}, first_element=2).meta["elements"] == (0, 6)
     with pytest.raises(ValueError, match="起始阵元"):
         undtcal._load_record(rec, out, {}, first_element=0)
+    assert not {"tcg_on_rf", "averaging_count"} & set(hdr[0])                   # .mat 不记 TCG、平均：不写，不编
+
+
+def test_to_npy_copies_tcg_averaging_and_effective_bits_and_loaders_reject_them(tmp_path):
+    # 旧版 to-npy 把 tcg_on_rf=1、averaging_count=8 丢掉、effective_bits=12 写成 14：转出来像干净的 14 位数据
+    sig = np.random.default_rng(4).integers(-2000, 2000, (4, 4, 64)).astype(np.int16)
+    n = iter(range(100))
+
+    def head(extra):                                    # 同一份数据、换文件头里的这几个键；每次新文件（读过的 .npy 是内存映射，Windows 上不能覆盖）
+        p = tmp_path / f"src{next(n)}.npy"
+        write_pastudio_npy(p, sig, FS, 3e-6)
+        with open(p.with_suffix(".txt"), "a", encoding="utf-8") as f:
+            f.write("".join(f"{k}={v}\r\n" for k, v in extra.items()))
+        return str(p)
+
+    src = head(dict(tcg_on_rf=1, averaging_count=8, effective_bits=12))
+    out = pastudio.to_npy([src], tmp_path / "out")[0]
+    h = dict(ln.split("=", 1) for ln in Path(out).with_suffix(".txt").read_text(encoding="utf-8").splitlines() if "=" in ln and not ln.startswith("#"))
+    assert (h["tcg_on_rf"], h["averaging_count"], h["effective_bits"]) == ("1", "8", "12")
+    for p in (src, out):                                # 自己的读法照样拒收 TCG
+        with pytest.raises(ValueError, match="tcg_on_rf"):
+            load_pastudio(str(p))
+    with pytest.raises(ValueError, match="averaging_count"):
+        load_pastudio(head(dict(tcg_on_rf=0, averaging_count=8)))
+    d = load_pastudio(head(dict(tcg_on_rf=0, averaging_count=1, effective_bits=12)))  # 明写的有效位：满刻度 2^11
+    assert (d.meta["bits"], d.meta["full_scale"]) == (12, 2048.0)
+    for e in ("0", "17", "12.5", "x"):                  # 1 到采样类型位数的整数，否则报错不猜
+        with pytest.raises(ValueError, match="effective_bits"):
+            load_pastudio(head(dict(effective_bits=e)))
+    # 清单里写了硬件平均的记录同样拒收（文件头里没写的时候靠它）
+    rec = dict(record_id="r", path="src0.npy", format="pastudio_npy", sha256="0" * 64, tcg_on_rf=False, averaging=dict(count=8, mode="block"),
+               gain_analog_db=dict(value_db=0.0, source="operator_log"), gain_digital_db=dict(value_db=0.0, source="operator_log"))
+    with pytest.raises(ValueError, match="硬件平均"):
+        undtcal._load_record(rec, tmp_path, {"r": True})
 
 
 def test_gate_is_a_closed_interval_and_clipping_just_outside_is_not_in_gate():
@@ -611,6 +645,45 @@ def test_grain_clutter_from_probe_fixed_artifact_reports_neither_eta_nor_upper(l
     assert abs(ab.noise_rms_rf_equiv / lab["sig"] - 1) < 0.05
 
 
+def test_background_roi_needs_the_far_element_span_in_the_record_and_gate(lab):
+    # 64 阵元、0.6 mm 间距、框 ±18.9 mm × 10–20 mm、5900 m/s：按声轴开的门止于 6.78 µs、采集窗止于 10.78 µs，成像却要用到 14.50 µs
+    # （最远阵元收发到对角，再放宽一个脉宽 1/(bw·f0) 到 14.83 µs）。旧版不核对采集窗，缺的样点按 0 成像、晶粒拟合照算
+    probe = WedgeArray(n_el=64, pitch=0.6e-3, width=0.5e-3, f0=5e6, bw=0.6, wedge_deg=0.0, height=0.0, x_center=0.0)
+    part = Material("steel", 7850.0, 5900.0, 3230.0)
+    o = dict(observation_id="o-bg", feature_id="bg", role="background", split="fit", group_id="g",
+             feature=dict(kind="roi", rois_m=[[-18.9e-3, 18.9e-3, 10e-3, 20e-3]]))
+    fr = lambda t1: [FMCData(np.zeros((64, 64, int(round(t1 * FS)) + 1), np.int16), FS, 0.0, meta=dict(record_id="r-bg"))]   # noqa: E731
+    with pytest.raises(ValueError, match="o-bg.*r-bg.*14.83"):
+        undtcal._prep(o, fr(10.78e-6), probe, None, part, "L", dict(undtcal.READING), None, [])
+    w = undtcal._prep(o, fr(15e-6), probe, None, part, "L", dict(undtcal.READING), None, [])["window"]
+    assert w[1] == pytest.approx(2 * np.hypot(37.8e-3, 20e-3) / 5900 + 1 / 3e6, abs=1e-9) and w[0] == pytest.approx(2 * 10e-3 / 5900 - 1 / 3e6)
+    with pytest.raises(ValueError, match="o-bg.*门"):   # 按声轴开的门同样盖不住
+        undtcal._prep(dict(o, gate_s=[3e-6, 6.78e-6]), fr(15e-6), probe, None, part, "L", dict(undtcal.READING), None, [])
+    # 成像本身（fit_grain_noise）也不再只是警告：背景位置的窗比 ROI 的最远走时短就报错
+    part, probe, _, _, rep = lab["env"]
+    short = [replace(d, rf=d.rf[..., :200]) for d in lab["frames"]["p1"]]
+    with pytest.raises(ValueError, match="背景位置 0.*采集窗"):
+        fit_grain_noise(None, probe, None, part, T_LAB, REF, ROIS, mode="L", seeds=(0, 1, 2, 3), step=0.25e-3, model=rep.grain.model,
+                        box=lab["box"], background=[short], absolute_gain_db=0.0)
+
+
+def test_noise_floor_is_converted_once_to_the_manifest_reference_gain(lab):
+    # 同一份数据，只把清单 ref_gain_db 0 → 20 dB：S_cal ×10，噪底也要 ×10（旧版按参考孔这次采集的增益算、却标成参考增益下的，
+    # 两次都是 4.00 计数，盲背景误差 +0.54 → −1.77 dB）。η、盲测误差不变；噪底的来源增益照记采集增益（0 dB）
+    m = json.loads(lab["manifest"].read_text(encoding="utf-8"))
+    m["setup"]["ref_gain_db"] = 20.0
+    man = lab["manifest"].with_name("lab-20dB.undtset.json")
+    man.write_text(json.dumps(m, ensure_ascii=False), encoding="utf-8")
+    s0, s20 = lab["snapshot"], undtcal.fit(man)[0]
+    n0, n20 = s0["system"]["noise"], s20["system"]["noise"]
+    assert n20["noise_rms_rf_equiv"] == pytest.approx(10 * n0["noise_rms_rf_equiv"], rel=1e-6)
+    assert n20["p_rand_img_single"] == pytest.approx(100 * n0["p_rand_img_single"], rel=1e-6) and n20["equiv_gain_db"] == n0["equiv_gain_db"] == 0.0
+    assert np.abs(s20["system"]["probe"]["re"]).max() == pytest.approx(10 * np.abs(s0["system"]["probe"]["re"]).max(), rel=1e-6)
+    assert s20["materials"]["lab-steel"]["grain"]["eta"] == pytest.approx(s0["materials"]["lab-steel"]["grain"]["eta"], rel=1e-6)
+    v0, v20 = undtcal.validate(s0, lab["manifest"]), undtcal.validate(s20, man)
+    assert [r["error_db"] for r in v20["rows"]] == pytest.approx([r["error_db"] for r in v0["rows"]], abs=1e-6)
+
+
 # ---------------------------------------------------------------- v3：S(f) 回放与分通道残差（第 6 节）
 
 def test_spectrum_calibration_replays_positive_delay_amplitude_and_nongaussian_shape():
@@ -641,6 +714,24 @@ def test_spectrum_calibration_replays_positive_delay_amplitude_and_nongaussian_s
                              [hole], "L")
     assert abs(d["trends"]["tx"]["span_db"] - 3) < 0.1 and abs(d["trends"]["rx"]["span_db"] - 3) < 0.1
     assert any("发射阵元" in x for x in d["warnings"]) and any("接收阵元" in x for x in d["warnings"])
+
+
+def test_validation_model_window_follows_the_chain_delay_and_reference_gate_must_meet_the_echo():
+    # 同引擎回归 test_calibrated_delay_extends_the_window：S_cal 自带 13.96 µs 整体延时、深 25 mm 的横通孔。盲测正演的旧窗只按几何定
+    # （6.4–11.6 µs），回波在 22.1 µs，按 20–25 µs 的门裁完模型全是 0；窗尾按引擎加 cal_late 并盖住门以后回波在门里
+    tau, hole, gate = 13.96e-6, SDH((0.0, 25e-3), 1e-3), (20e-6, 25e-6)
+    geo = {k.name: getattr(CONTACT, k.name) for k in fields(WedgeArray)}
+    cal = CalibratedProbe(**geo, f_cal=F_CAL, s_cal=CONTACT.spectrum(F_CAL) * np.exp(2j * np.pi * F_CAL * tau), interp_delay=tau)
+    m = undtcal._model(cal, None, NOM, "L", hole, 2.5e-3, FS, gate)
+    t_peak = m.t0 + np.abs(m.rf).max((0, 1)).argmax() / FS
+    assert np.abs(m.rf).max() > 0 and abs(t_peak - (2 * 24e-3 / NOM.cl + tau)) < 0.3e-6
+    # 名义探头、门在窗里：窗逐位不变（公平基线、拟合集自回放不受影响）
+    a, b = undtcal._model(CONTACT, None, NOM, "L", hole, 2.5e-3, FS), undtcal._model(CONTACT, None, NOM, "L", hole, 2.5e-3, FS, (8e-6, 9e-6))
+    assert (a.t0, a.rf.shape) == (b.t0, b.rf.shape)
+    # 参考孔标定：显式门和名义回波窗不相交（整链延时太长、门开错了）→ 说清楚哪条记录、哪个孔，不再切出空段让 numpy 报 FFT 点数为 0
+    fr = FMCData(np.zeros((16, 16, 700), np.int16), FS, 0.0, meta=dict(record_id="r-ref", gain_db=0.0))
+    with pytest.raises(ValueError, match="r-ref.*门 20.00–25.00 µs.*不相交"):
+        _calibrate_ref((fr, hole, gate), CONTACT, None, NOM, "L", None, 0.0, 2.5e-3)
 
 
 # ---------------------------------------------------------------- v3：衰减三种口径、门宽敏感性、n 可辨识性、联合反演（第 5 节）

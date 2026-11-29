@@ -8,7 +8,8 @@ rem                                           (or in the folder named by UNDT_TP
 rem   build.bat engine                   -> bin\undt.dll only
 rem   build.bat grab                     -> bin\TpacGrab.exe (+ bin\TpacGrabSdk.dll) only
 rem   build.bat test NAME DIR [DIR...]   -> app\tests\NAME.cs + app\src\DIR\*.cs into bin\NAME.exe, then run it (set NORUN=1 to only compile)
-rem   build.bat py [pytest args]         -> Python tests in python\ with .venv (UNDT_CMAKE = the cmake found here, for the hook-DLL test)
+rem   build.bat py [pytest args]         -> Python tests in python\ with .venv (UNDT_CMAKE = the cmake found here, for the hook-DLL test);
+rem                                         the default set (no args / -q) runs as two parallel processes via python\run_tests.py
 setlocal
 cd /d "%~dp0"
 set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -110,7 +111,12 @@ set "ARGS=%*"
 set "ARGS=%ARGS:~3%"
 set "UNDT_CMAKE=%CMAKE%"
 cd /d "%~dp0python"
-..\.venv\Scripts\python.exe -m pytest %ARGS%
+rem the default set (no args, or just -q) is over 15 s in one process: run_tests.py runs it as two processes at once and checks
+rem that the two groups add up to the default collection; any other args go straight to pytest
+set "RUN=-m pytest"
+if "%~2"=="" set "RUN=run_tests.py"
+if "%~2"=="-q" if "%~3"=="" set "RUN=run_tests.py"
+..\.venv\Scripts\python.exe %RUN% %ARGS%
 exit /b %errorlevel%
 
 :engine

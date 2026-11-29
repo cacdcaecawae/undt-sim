@@ -22,9 +22,12 @@ _NOT_FMC = {"raw": "单道 A 扫", "sector": "扇扫", "linear": "线扫", "tofd
 _BITS = {"Bits8": 8, "Bits12": 12, "Bits16": 16}
 
 
-def load_pastudio(path, gain_db=None):
+def load_pastudio(path, gain_db=None, strict=True):
     """PaStudio 导出的一帧 FMC → FMCData (N_tx, N_rx, n_t)，采样是原始有符号 ADC 计数：int16 原样不转浮点（.npy / .bin 是只读内存映射，
     用到才读盘；64 阵元 × 4095 点一帧 int16 33 MB、float64 134 MB），算的时候逐帧 np.asarray(rf, float)。
+    文件头（.txt 的键、.mat 的变量）明写 tcg_on_rf ≠ 0 或 averaging_count > 1 时拒收（TCG 改了原始幅值，硬件平均压低噪底、帧间不独立）；
+    strict=False 只给 to_npy 用：照样读出来，标志原样转存，由导入方拒收。明写的 effective_bits 优先（1 到采样类型位数的整数，否则报错），
+    满刻度 2^(bits−1)，同 grab/src/Core.cs 的 FullScale；没写时按 bit_size 和硬件推（mini / max 的 FMC 14 位）。
 
     .mat 带 sim_params 时同时给出 probe（WedgeArray，bw 是名义值 0.6：PaStudio 不存带宽，用 calibrate_system_spectrum 标定）、
     wedge（流体近似）、part（衰减为 0，待标定）和 meta["T"]（板厚）；.npy/.bin 的 .txt 头不全（没有阵元高度、密度），
@@ -54,6 +57,16 @@ def load_pastudio(path, gain_db=None):
     # 同 PwFrame.FullScale：mini / max 的 FMC 数据是 14 位，头里却报 16 位
     if info.get("hardware") in ("OEMPAmini", "OEMPAmax") and bits > 14:
         bits = 14
+    h = info.get("header", {})
+    if "effective_bits" in h:                          # 明写的优先：旧版不认，12 位的数据按 14 位满刻度判削波、转存时也写成 14
+        e, top = h["effective_bits"], 8 * raw.dtype.itemsize
+        if not (isinstance(e, float) and e.is_integer() and 1 <= e <= top):
+            raise ValueError(f"{name}：文件头 effective_bits = {e!r}，要 1–{top} 的整数（不超过采样类型的位数）")
+        bits = int(e)
+    if strict and h.get("tcg_on_rf") not in (None, 0.0):
+        raise ValueError(f"{name}：文件头 tcg_on_rf = {h['tcg_on_rf']!r}（TCG / TVG 作用在原始 RF 上），不能用于标定")
+    if strict and h.get("averaging_count") not in (None, 1.0):
+        raise ValueError(f"{name}：文件头 averaging_count = {h['averaging_count']!r}（硬件平均），不能用于标定：关掉平均重采，原地多采几帧")
     rf = raw
     if raw.dtype == np.uint16:
         rf = raw.astype(np.int32) - 2 ** (bits - 1)
@@ -196,8 +209,10 @@ def to_npy(files, out_dir, name=None):
     """PaStudio .mat / .npy / .bin 单帧 FMC → TpacGrab 的单帧格式，返回各 .npy 的绝对路径：<out_dir>/<name>_NNN.npy（int16 '<i2'、
     C 序 (接收, 发射, 采样)、NumPy 1.0 头）+ 同名 .txt，键同 grab/src/Core.cs 的 GrabFile.Save（另加 effective_bits、source_file、source_sha256）。
     读法同 load_pastudio：子孔径裁成方阵，文件里阵元从 0 编号（tx_first = 0），探头上的起始阵元记在 element_offset。
-    规矩：mode 不改写（.txt 里的原样；.mat 没有 mode，按 scan_kind / ctfm.with_wedge 定 ctfm_wedge / ctfm）；模拟、数字增益只在源文件
-    两项都记了时才写——不写，TpacGrab 导入就要操作员给，不默认 0 dB；uint16（PaStudio 当检波数据存，偏移没核实）不转。"""
+    规矩：mode 不改写（.txt 里的原样；.mat 没有 mode，按 scan_kind / ctfm.with_wedge 定 ctfm_wedge / ctfm）；模拟、数字增益、tcg_on_rf、
+    averaging_count 源文件明写了才原样照抄，没写就不写、不编（PaStudio .mat 不记 TCG 和平均）——导入方按未知处理，不默认 0 dB / 关；
+    TCG 开着、硬件平均的帧照样转，标志抄过去由导入方拒收；effective_bits 写源文件明写的值，没写按 bit_size / 硬件推（同 load_pastudio）；
+    uint16（PaStudio 当检波数据存，偏移没核实）不转。"""
     import hashlib
     from pathlib import Path
     out = Path(out_dir)
@@ -206,7 +221,7 @@ def to_npy(files, out_dir, name=None):
     paths = []
     for i, src in enumerate(files):
         src = Path(src)
-        d = load_pastudio(str(src))
+        d = load_pastudio(str(src), strict=False)
         if not d.meta["signed"]:
             raise ValueError(f"{src.name}：uint16（PaStudio 当检波数据存，偏移二进制没核实），不转成射频")
         mat = src.suffix.lower() == ".mat"
@@ -226,8 +241,8 @@ def to_npy(files, out_dir, name=None):
               ("seq", h.get("seq") or "0"), ("hardware", d.meta["hardware"] or ""), ("serial", h.get("serial", "")),
               ("simulated", _fmt(d.meta["simulated"]) or "0"), ("pitch_m", pitch), ("tx_first", 0), ("tx_count", 1), ("time_zero_s", 0),
               ("mode", mode), ("tfm_step", 1)]
-        if all(k in h for k in ("gain_analog_db", "gain_digital_db")):
-            kv += [(k, h[k]) for k in ("gain_analog_db", "gain_digital_db")]
+        # 旧版丢了 TCG、平均（tcg_on_rf=1、averaging_count=8 的帧转出来像是干净数据），有效位一律写推出来的 14
+        kv += [(k, h[k]) for k in ("gain_analog_db", "gain_digital_db", "tcg_on_rf", "averaging_count") if k in h]
         kv += [("element_offset", int(float(h.get("element_offset", 0))) + d.meta["elements"][0]), ("effective_bits", d.meta["bits"]),
                ("source_file", src.name), ("source_sha256", hashlib.sha256(src.read_bytes()).hexdigest())]
         lines = [f"# FMC 数据，undt.pastudio to-npy 从 {src.name} 转（格式同 TpacGrab / PaStudio PwFile）。数组按 C 顺序 [接收阵元][发射][采样]，小端"]
