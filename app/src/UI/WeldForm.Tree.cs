@@ -17,8 +17,8 @@ namespace UndtSim
 
         void WireTree()
         {
-            tree.Selected += () => { nodeHot = HotOf(tree.Stage, tree.Flaw); fieldHot = -1; Hot(nodeHot); ShowProps(); };
-            tree.Picked += () => FoldProps(false);   // 属性面板收着：点模型树任一节点（包括已选中的那个）就展开
+            tree.Selected += () => { nodeHot = HotOf(tree.Stage, tree.Flaw); fieldHot = -1; Hot(nodeHot); ShowProps(); SyncRibbon(); };
+            tree.Picked += () => { if (tree.Compact) FoldTree(false); };   // 左栏收成图标条时点一个阶段：展开左栏（属性页在图标条下面放不下）
             tree.Fold.Click += (s, e) => FoldTree(!tree.Compact);
             tree.AddFlaw += kind => BeginInvoke((Action)(() => AddFlaw(kind)));   // 菜单可能是属性页上「新增缺陷」弹的：等菜单关了再重建属性页
             tree.CopyFlaw += CopyFlaw;

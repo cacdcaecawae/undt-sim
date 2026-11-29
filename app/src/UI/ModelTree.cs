@@ -2,8 +2,8 @@
 // 每行：阶段图标、名字（阶段粗体，缺陷子项正常字重、缩进、左边一道引导线）、灰色短摘要（不展开也看得到关键值）、最右边状态点：
 // 只在要人注意时画 —— 橙 ● 改过还没算（手动模式）/ 红 ⚠ 参数不合理 / 空心 ○ 缺陷关闭；最新（Ok）不画（原来满屏绿 ✓，是噪音）。
 // 选中整行浅蓝底；「缺陷」行尾一个 ＋（新增），缺陷上右键：新增、复制、启用 / 关闭、删除；↑ / ↓ 换节点，Delete 删缺陷。
-// 窄屏（Compact）收成 40 px 的竖图标条：5 个阶段图标（有 ⚠ / ● 时右上角一个小点），悬停写名字和摘要，点了属性面板切到那一阶段。
-// 标题行右头一个 ‹（收成图标条），图标条顶上一个 ›（展开）：大屏也能手动收起，给结果区让地方（工作台记住用户收起的，宽窄屏切换时不弹回）。
+// 收起（Compact）是 40 px 的竖图标条：5 个阶段图标（有 ⚠ / ● 时右上角一个小点），悬停写名字和摘要，点一个图标工作台就把左栏展开、属性页换到那一阶段。
+// 标题行右头一个 ‹（左栏收成图标条，属性页一起收），图标条顶上一个 ›（展开）：给图形区让地方（工作台记住用户收起的，宽窄屏切换时不弹回）。
 // 行由工作台按参数和诊断给（WeldForm.RefreshTree），这里只管画、点、键盘和右键菜单。
 using System;
 using System.Collections.Generic;
@@ -268,7 +268,9 @@ namespace UndtSim
         internal ContextMenuStrip FlawMenu(int flaw)
         {
             var m = Ios.Menu();
-            m.Items.Add(new ToolStripMenuItem("新增") { DropDown = AddMenu() });
+            ContextMenuStrip add = AddMenu();
+            m.Items.Add(new ToolStripMenuItem("新增") { DropDown = add });
+            m.Disposed += (s, e) => add.Dispose();   // 自己挂的子菜单不随父菜单释放
             int i = Find(WeldSetup.StageFlaws, flaw);
             if (flaw < 0 || i < 0) return m;
             m.Items.Add(new ToolStripSeparator());

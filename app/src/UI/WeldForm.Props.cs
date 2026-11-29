@@ -13,7 +13,6 @@ namespace UndtSim
     {
         Panel propTitle, propHost;
         internal Label propNote;
-        internal readonly FoldButton propFold = new FoldButton();   // 标题栏右头的 ‹：收起属性面板（点模型树任一节点展开）
         internal string propText = "";
         internal PropPage page;
         int pStage;                  // 正在建的页属于哪个节点（改了它记「改过」）
@@ -35,14 +34,10 @@ namespace UndtSim
             propTitle = new Panel { Dock = DockStyle.Top, Height = ModelTree.TitleH, BackColor = Theme.Panel };
             propTitle.Paint += (s, e) =>
             {
-                TextRenderer.DrawText(e.Graphics, propText, Theme.Head, new Rectangle(Theme.Px(12), 0, propFold.Left - Theme.Px(16), propTitle.Height), Theme.Text,
+                TextRenderer.DrawText(e.Graphics, propText, Theme.Head, new Rectangle(Theme.Px(12), 0, propTitle.Width - Theme.Px(24), propTitle.Height), Theme.Text,
                     TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
                 using (var pen = new Pen(Theme.Border)) e.Graphics.DrawLine(pen, 0, propTitle.Height - 1, propTitle.Width, propTitle.Height - 1);
             };
-            propTitle.Controls.Add(propFold);
-            propTitle.Resize += (s, e) => propFold.Location = new Point(propTitle.Width - Theme.Px(8) - propFold.Width, (propTitle.Height - propFold.Height) / 2);
-            propFold.Click += (s, e) => FoldProps(true);
-            toolTip.SetToolTip(propFold, "收起属性面板（点模型树任一节点展开）");
             propHost = new Panel { Dock = DockStyle.Fill, AutoScroll = true, BackColor = Theme.Panel };
             Ios.Modern(propHost);
             propNote = new Label { Dock = DockStyle.Bottom, AutoSize = false, Height = 0, ForeColor = Theme.Red, Padding = new Padding(Theme.Px(10), Theme.Px(7), Theme.Px(10), Theme.Px(8)) };

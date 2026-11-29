@@ -20,7 +20,9 @@ namespace UndtSim
         [DllImport("user32.dll")] static extern int SetWindowLong(IntPtr hwnd, int index, int value);
         [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
         [DllImport("user32.dll")] static extern bool RedrawWindow(IntPtr hwnd, IntPtr rect, IntPtr rgn, uint flags);
+        [DllImport("user32.dll")] static extern bool RedrawWindow(IntPtr hwnd, ref Rc rect, IntPtr rgn, uint flags);
         [StructLayout(LayoutKind.Sequential)] struct Margins { public int L, R, T, B; }
+        [StructLayout(LayoutKind.Sequential)] struct Rc { public int L, T, R, B; }
 
         /// <summary>拖分隔条、拉窗口边时整个窗口双缓冲（WS_EX_COMPOSITED）：子控件全画好再一起上屏，不闪、不出现画到一半的撕裂。
         /// 只在拖的时候开：开着时任何一块重画都要把叠在一起的控件全画一遍，拖光标就慢了。VTK 三维也一样开（它的画面是面板自己贴的位图，见 VtkView）。</summary>
@@ -37,8 +39,9 @@ namespace UndtSim
         public static bool IsSmooth(Form f) { return (GetWindowLong(f.Handle, -20) & 0x02000000) != 0; }
 
         /// <summary>排版时先不画（WM_SETREDRAW），排完整个窗口一次画好：不然每挪一个控件就画一次，又慢又撕裂
-        /// （实测 1440×860、拖左栏分隔条每步 62 → 43 ms）。now = false：不当场画，等这一轮的事都做完（结果填进去了）再画。</summary>
-        public static void Relayout(Form f, Action layout, bool now = true)
+        /// （实测 1440×860、拖左栏分隔条每步 62 → 43 ms）。now = false：不当场画，等这一轮的事都做完（结果填进去了）再画。
+        /// area：只有这一块变了（拖分隔条：分隔条两边的面板），只重画它 —— 整窗（菜单行、功能区、左栏、状态条）重画一次 1920×1040 要 ~30 ms。</summary>
+        public static void Relayout(Form f, Action layout, bool now = true, Control area = null)
         {
             // 没显示出来、或套在外面一层里（重画关着时 WS_VISIBLE 是清掉的）：直接排，交给外面那层一起画；不然打开重画会把还没 Show 的窗口提前显示出来
             if (f == null || !f.IsHandleCreated || (GetWindowLong(f.Handle, -16) & 0x10000000) == 0) { layout(); return; }
@@ -47,7 +50,14 @@ namespace UndtSim
             finally
             {
                 SendMessage(f.Handle, 0x000B, (IntPtr)1, IntPtr.Zero);
-                RedrawWindow(f.Handle, IntPtr.Zero, IntPtr.Zero, (uint)(0x1 | 0x4 | 0x80 | (now ? 0x100 : 0)));   // INVALIDATE | ERASE | ALLCHILDREN | UPDATENOW
+                uint flags = (uint)(0x1 | 0x4 | 0x80 | (now ? 0x100 : 0));   // INVALIDATE | ERASE | ALLCHILDREN | UPDATENOW
+                if (area == null) RedrawWindow(f.Handle, IntPtr.Zero, IntPtr.Zero, flags);
+                else
+                {
+                    Rectangle r = f.RectangleToClient(area.RectangleToScreen(area.ClientRectangle));
+                    var rc = new Rc { L = r.Left, T = r.Top, R = r.Right, B = r.Bottom };
+                    RedrawWindow(f.Handle, ref rc, IntPtr.Zero, flags);
+                }
             }
         }
 
@@ -259,13 +269,15 @@ namespace UndtSim
     }
 
     /// <summary>分隔条：自己处理拖动（面板跟着鼠标走，不画系统那条粗斜纹预览）；平时是两块面板之间一道 1 px 细线（两边各涂成自己面板的底色），
-    /// 悬停时中间一个细圆角把手，拖动时变蓝。Fixed：不能拖（窄屏的图标条）；DragMin：拖动时左 / 上面板最窄多少（默认 Panel1MinSize）。</summary>
+    /// 悬停时中间一个细圆角把手，拖动时变蓝。Fixed：不能拖（收成图标条的左栏）；DragMin / DragMin2：拖动时左 / 上、右 / 下面板最窄多少（默认 Panel1MinSize / Panel2MinSize）。</summary>
     class SoftSplit : SplitContainer
     {
         bool hover, drag;
         int grab;
         public bool Fixed;
-        public int DragMin = -1;
+        public int DragMin = -1, DragMin2 = -1;   // 拖的时候两边各最少留多少（不用 Panel1/2MinSize：给藏着、还没定大小的分栏设它会抛异常）
+        /// <summary>用户拖完一次（工作台按这时的位置记比例、存进布局文件；代码里挪不算）。</summary>
+        public event Action Dragged;
 
         public SoftSplit()
         {
@@ -305,9 +317,9 @@ namespace UndtSim
         {
             if (drag)
             {
-                int max = (Vertical ? Width : Height) - Panel2MinSize - SplitterWidth;
+                int max = (Vertical ? Width : Height) - Math.Max(Panel2MinSize, DragMin2) - SplitterWidth;
                 int d = Math.Max(Math.Max(Panel1MinSize, DragMin), Math.Min(max, (Vertical ? e.X : e.Y) - grab));
-                if (d != SplitterDistance) Ios.Relayout(FindForm(), () => SetDistance(d));
+                if (d != SplitterDistance) Ios.Relayout(FindForm(), () => SetDistance(d), true, this);   // 只重画分隔条两边：外面没变
                 return;
             }
             bool h = CanDrag && SplitterRectangle.Contains(e.Location);
@@ -347,6 +359,7 @@ namespace UndtSim
             Capture = false;
             Ios.Smooth(FindForm(), false);
             Invalidate();
+            var h = Dragged; if (h != null) h();
         }
 
         protected override void OnMouseLeave(EventArgs e)

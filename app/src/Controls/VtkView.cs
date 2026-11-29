@@ -2,7 +2,8 @@
 // 场景数据还是 Scene3D 那套 WPF 网格（Model3D），这里拆成顶点 / 三角形 / 颜色 / 贴图数组交给 DLL。
 // 画面走普通窗口绘制：VTK 的 OpenGL 子窗口一直藏着，只在里面渲染；每帧读回（ut3d_snapshot）成位图，三维面板在 WM_PAINT 里贴上去。
 // 原来直接显示 OpenGL 子窗口：显卡驱动把它当单独一层合成，和窗口其余部分不同步——拉窗边时三维跟不上、发抖，开整窗双缓冲（WS_EX_COMPOSITED）时狂闪。
-// 读回的代价（RTX 4070，含渲染）：381×513 一帧 4.1 ms，1888×693 一帧 9.8 ms。藏着的窗口照样渲染：和显示时逐像素一样（0 个像素不同，改大小后也是）。
+// 读回的代价（RTX 4070，含渲染）：381×513 一帧 4.1 ms，1888×693 一帧 9.8 ms；拖动中每步还要改窗口大小，1920×1040 下实测每帧 12–18 ms，所以拖分隔条、
+// 拉窗边的过程中不画，贴上一帧（按水平视场角摆，见 Paint），松手补画一帧。藏着的窗口照样渲染：和显示时逐像素一样（0 个像素不同，改大小后也是）。
 // 鼠标直接落在三维面板上（子窗口藏着），旋转、平移、缩放还是 Scene3D 自己算相机。
 using System;
 using System.Drawing;
@@ -73,14 +74,25 @@ namespace UndtSim
         bool dirty = true;
         byte[] rgba;
         Bitmap frame;                // 最近一帧（面板 WM_PAINT 贴它）
+        System.Drawing.Size size;    // 面板多大（Resize 记下，VTK 窗口在 Flush 里改成这个大小再画）
+        readonly System.Drawing.Color top, bottom;            // VTK 背景渐变（上、下）：拖动中露出来的地方补它
+        readonly Timer settle = new Timer { Interval = 80 };   // 拖完（整窗双缓冲关掉）补一帧原大小的
+
+        // 拖分隔条、拉窗边的过程中不画 VTK：每画一帧（改窗口大小 + 8 倍多重采样渲染 + vtkWindowToImageFilter 读回）固定要 ~12 ms，
+        // 和大小几乎无关（1625×480 缩到 20 万像素画也是 12 ms，实测），加上截面、底部面板，1920×1040 拖一步 35–45 ms，手跟不上。
+        // 拖动中按 VTK 相机的规矩摆上一帧（水平视场角固定，见 utsim3d.cpp UseHorizontalViewAngleOn：画面随宽度等比缩放、上下居中），松手补画一帧
 
         /// <summary>显卡和 OpenGL（「NVIDIA GeForce … | 4.5.0 …」），测试和日志用。</summary>
         public string Renderer { get; private set; }
 
-        VtkView(IntPtr v, Control host)
+        VtkView(IntPtr v, Control host, System.Drawing.Color bottom, System.Drawing.Color top)
         {
             this.v = v;
             this.host = host;
+            this.top = top;
+            this.bottom = bottom;
+            size = host.ClientSize;
+            settle.Tick += (s, e) => { if (Preview) return; settle.Stop(); host.Invalidate(); };   // 下一次 WM_PAINT 里 Flush 见到帧比面板小就按原大小重画
             gl = ut3d_hwnd(v);
             ShowWindow(gl, 0);   // SW_HIDE
             var buf = new byte[8192];
@@ -96,7 +108,7 @@ namespace UndtSim
         {
             Func<System.Drawing.Color, double[]> rgb = c => new[] { c.R / 255.0, c.G / 255.0, c.B / 255.0 };
             IntPtr p = ut3d_create(host.Handle, Math.Max(1, host.ClientSize.Width), Math.Max(1, host.ClientSize.Height), 8, rgb(bottom), rgb(top));
-            return p == IntPtr.Zero ? null : new VtkView(p, host);
+            return p == IntPtr.Zero ? null : new VtkView(p, host, bottom, top);
         }
 
         /// <summary>要重画：标脏、让面板重画。一次改动里换几层、改几次相机只画一帧（WM_PAINT 合并）；面板藏着时不画，显示出来时画；
@@ -108,19 +120,43 @@ namespace UndtSim
             host.Invalidate();
         }
 
-        /// <summary>面板的 WM_PAINT：有没画的先按现在的大小画，再贴这一帧。</summary>
+        /// <summary>面板的 WM_PAINT：有没画的先按现在的大小画，再贴这一帧。拖动中贴上一帧（按宽度缩放、上下居中，露出来的补背景），拖完补画一帧。</summary>
         public void Paint(Graphics g)
         {
             Flush();
-            if (frame != null) g.DrawImageUnscaled(frame, 0, 0);
+            if (frame == null) return;
+            g.CompositingMode = System.Drawing.Drawing2D.CompositingMode.SourceCopy;   // 帧是不透明的：不用混合
+            if (frame.Size == size) g.DrawImageUnscaled(frame, 0, 0);
+            else
+            {
+                int h = (int)Math.Round(frame.Height * (double)size.Width / frame.Width), y = (size.Height - h) / 2;
+                if (y > 0)
+                    using (var b = new System.Drawing.Drawing2D.LinearGradientBrush(new Rectangle(0, 0, size.Width, size.Height), top, bottom, 90f))
+                    {
+                        g.FillRectangle(b, 0, 0, size.Width, y);
+                        g.FillRectangle(b, 0, y + h, size.Width, size.Height - y - h);
+                    }
+                g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.NearestNeighbor;   // 只在拖的那一下看到，取快的
+                if (frame.Width == size.Width) g.DrawImageUnscaled(frame, 0, y);
+                else g.DrawImage(frame, new Rectangle(0, y, size.Width, h));
+                // 左下角坐标轴在自己的视口里（utsim3d.cpp：corner SetViewport(0, 0, 0.13, 0.19)），贴着窗口左下角、不跟画面居中：单独按左下角贴，变矮时不被上下居中裁掉
+                int cw = (int)(frame.Width * 0.13), ch = (int)(frame.Height * 0.19), nw = (int)(size.Width * 0.13), nh = (int)(size.Height * 0.19);
+                g.DrawImage(frame, new Rectangle(0, size.Height - nh, nw, nh), new Rectangle(0, frame.Height - ch, cw, ch), GraphicsUnit.Pixel);
+            }
+            if (dirty || frame.Size != size) settle.Start();   // 拖动中攒下的（变了大小、来了新结果）：拖完补画
         }
 
-        /// <summary>有没画的马上画进位图（不上屏，上屏是面板的 WM_PAINT）。</summary>
+        /// <summary>拖分隔条、拉窗边（整窗双缓冲开着）的过程中。</summary>
+        bool Preview { get { Form f = host.FindForm(); return f != null && f.IsHandleCreated && Ios.IsSmooth(f); } }
+
+        /// <summary>有没画的马上画进位图（不上屏，上屏是面板的 WM_PAINT）。拖动中不画（标着脏，拖完补画）；帧和面板大小不一样也要画（拖完那一帧）。</summary>
         public void Flush()
         {
-            System.Drawing.Size s = WindowSize;
-            if (!dirty || v == IntPtr.Zero || s.Width < 1 || s.Height < 1) return;
+            System.Drawing.Size s = size;
+            if (v == IntPtr.Zero || s.Width < 1 || s.Height < 1) return;
+            if (frame != null && (Preview || !dirty && frame.Size == s)) return;
             dirty = false;
+            if (WindowSize != s) ut3d_resize(v, s.Width, s.Height);
             if (frame == null || frame.Size != s)
             {
                 if (frame != null) frame.Dispose();
@@ -147,10 +183,10 @@ namespace UndtSim
         public void Resize(int w, int h)
         {
             if (v == IntPtr.Zero || w <= 0 || h <= 0) return;
-            ut3d_resize(v, w, h);
+            size = new System.Drawing.Size(w, h);   // VTK 窗口在 Flush 里按这一帧该画的大小改（拖动中比面板小）
             dirty = true;
             host.Invalidate();
-            // 拉窗边：这一步当场按新大小画完贴上，和窗口别的部分同一步上屏。批量排版（WM_SETREDRAW 关着，窗口暂时不可见）时不画，排完那次整窗重画再画
+            // 拉窗边：这一步当场贴好（拖动中贴摆好的上一帧，不画 VTK），和窗口别的部分同一步上屏。批量排版（WM_SETREDRAW 关着，窗口暂时不可见）时不贴，排完那次重画再贴
             if (host.IsHandleCreated && IsWindowVisible(host.Handle)) host.Update();
         }
         public void Show(int layer, bool show) { ut3d_show(v, layer, show ? 1 : 0); }
@@ -226,6 +262,7 @@ namespace UndtSim
         {
             var buf = new byte[w * h * 4];
             var bmp = new Bitmap(w, h, PixelFormat.Format32bppArgb);
+            if (WindowSize != new System.Drawing.Size(w, h)) { ut3d_resize(v, w, h); dirty = true; }   // 刚拖完、还没补原大小那帧时 VTK 窗口是缩小的
             if (ut3d_snapshot(v, buf, w, h) != 0) return bmp;
             for (int i = 0; i < buf.Length; i += 4) { byte t = buf[i]; buf[i] = buf[i + 2]; buf[i + 2] = t; buf[i + 3] = 255; }   // RGBA → BGRA
             var bd = bmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.WriteOnly, bmp.PixelFormat);
@@ -237,6 +274,7 @@ namespace UndtSim
         public void Dispose()
         {
             if (v == IntPtr.Zero) return;
+            settle.Dispose();
             ut3d_destroy(v);
             v = IntPtr.Zero;
             if (frame != null) { frame.Dispose(); frame = null; }

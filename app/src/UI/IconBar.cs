@@ -1,8 +1,8 @@
 // 选项控件（高 24、圆角 4，和输入框一套）：
-//   IconBar：分段样式的图标按钮组，浅灰底，选中 / 打开的那格白色块、图标蓝色；悬停显示名字。Radio（单选）、Toggle（各自开关，图层）、Action（点一下做一件事，视角、导出）。
+//   IconBar：分段样式的图标按钮组，浅灰底，选中 / 打开的那格白色块、图标蓝色；悬停显示名字。Radio（单选，三维显示方式）、Toggle（各自开关，图层）、Action（点一下做一件事，视角、导出）。
 //   Segmented：文字分段（2–3 项、经常切换的：成像模式、包络 / 射频、实时 / 手动、有无楔块）。
 //   Dropdown：下拉（低频或 4 项以上的：材料、楔块外形 / 材料、散斑档位、缺陷类型、工件类型），点开是圆角浮层菜单。
-//   ToolRow：一行工具（结果区、三维视口的工具条），放不下时把能收的（IFoldable）收成「一格 + ⌄」，点开是菜单。
+//   ToolRow：一行工具（三维视口的工具条），放不下时把能收的（IFoldable）收成「一格 + ⌄」，点开是菜单。工作台顶部的功能区见 Ribbon.cs。
 // 图标是 GDI+ 画的矢量图（Icons），跟着 DPI 缩放，不用图片文件。
 using System;
 using System.Drawing;
@@ -469,7 +469,7 @@ namespace UndtSim
             Fill(g, k.Right, Color.FromArgb(alpha, c));
         }
 
-        static void Edges(Graphics g, Cube k, Color c)
+        static void Edges(Graphics g, Cube k, Color c, bool hidden = false)
         {
             using (var p = P(c))
             {
@@ -477,7 +477,26 @@ namespace UndtSim
                 g.DrawLines(p, new[] { k.T3, k.T2, k.T1 });
                 g.DrawLine(p, k.T2, k.B2);
             }
+            if (hidden)
+                using (var p = P(c, 1f)) { p.DashStyle = DashStyle.Dot; g.DrawLines(p, new[] { k.B3, k.Back, k.B1 }); g.DrawLine(p, k.Back, k.T0); }
         }
+
+        // ---- 显示方式（三维视口底下那组单选）----
+        public static void ShadedEdges(Graphics g, RectangleF r, Color c, bool on) { var k = new Cube(r); Faces(g, k, c); Edges(g, k, Theme.Shade(c, 0.3f)); }
+        public static void Shaded(Graphics g, RectangleF r, Color c, bool on) { Faces(g, new Cube(r), c); }
+        public static void Wire(Graphics g, RectangleF r, Color c, bool on) { Edges(g, new Cube(r), c, true); }
+        public static void XRay(Graphics g, RectangleF r, Color c, bool on) { var k = new Cube(r); Faces(g, k, c, 70); Edges(g, k, c, true); }
+
+        public static void Section(Graphics g, RectangleF r, Color c, bool on)
+        {
+            var k = new Cube(r);
+            Edges(g, k, c);
+            PointF a = Mid(k.T3, k.T2), b = Mid(k.T0, k.T1), bb = Mid(k.Back, k.B1), ab = Mid(k.B3, k.B2);   // 竖着切开的一刀
+            Fill(g, new[] { a, b, bb, ab }, Color.FromArgb(150, c));
+            using (var p = P(c)) g.DrawPolygon(p, new[] { a, b, bb, ab });
+        }
+
+        static PointF Mid(PointF a, PointF b) { return new PointF((a.X + b.X) / 2, (a.Y + b.Y) / 2); }
 
         // ---- 视角 ----
         static void ViewCube(Graphics g, RectangleF r, Color c, int face)
@@ -658,6 +677,64 @@ namespace UndtSim
                 g.DrawLine(p, cx - a, cy, cx + a, cy);
                 g.DrawLine(p, cx, cy - a, cx, cy + a);
             }
+        }
+
+        // ---- 功能区 ----
+        /// <summary>新建：右上折角的一张纸，中间一个加号。</summary>
+        public static void NewDoc(Graphics g, RectangleF r, Color c, bool on)
+        {
+            float w = r.Width, h = r.Height, x0 = r.X + w * 0.16f, x1 = r.Right - w * 0.16f, y0 = r.Y + h * 0.04f, y1 = r.Bottom - h * 0.04f, f = w * 0.24f;
+            using (var p = P(c))
+            {
+                g.DrawPolygon(p, new[] { new PointF(x0, y0), new PointF(x1 - f, y0), new PointF(x1, y0 + f), new PointF(x1, y1), new PointF(x0, y1) });
+                g.DrawLines(p, new[] { new PointF(x1 - f, y0), new PointF(x1 - f, y0 + f), new PointF(x1, y0 + f) });
+                float cx = (x0 + x1) / 2, cy = r.Y + h * 0.6f, a = w * 0.15f;
+                g.DrawLine(p, cx - a, cy, cx + a, cy);
+                g.DrawLine(p, cx, cy - a, cx, cy + a);
+            }
+        }
+
+        /// <summary>保存：软盘（右上切角，上面标签、下面一块）。</summary>
+        public static void Save(Graphics g, RectangleF r, Color c, bool on)
+        {
+            float w = r.Width, h = r.Height, x0 = r.X + w * 0.1f, x1 = r.Right - w * 0.1f, y0 = r.Y + h * 0.1f, y1 = r.Bottom - h * 0.1f, f = w * 0.18f;
+            using (var p = P(c))
+            {
+                g.DrawPolygon(p, new[] { new PointF(x0, y0), new PointF(x1 - f, y0), new PointF(x1, y0 + f), new PointF(x1, y1), new PointF(x0, y1) });
+                g.DrawLines(p, new[] { new PointF(x0 + w * 0.2f, y0), new PointF(x0 + w * 0.2f, y0 + h * 0.24f), new PointF(x1 - w * 0.3f, y0 + h * 0.24f), new PointF(x1 - w * 0.3f, y0) });
+                g.DrawLines(p, new[] { new PointF(x0 + w * 0.16f, y1), new PointF(x0 + w * 0.16f, y1 - h * 0.32f), new PointF(x1 - w * 0.16f, y1 - h * 0.32f), new PointF(x1 - w * 0.16f, y1) });
+            }
+        }
+
+        /// <summary>截图：相机。</summary>
+        public static void Camera(Graphics g, RectangleF r, Color c, bool on)
+        {
+            float w = r.Width, h = r.Height;
+            var body = new RectangleF(r.X + w * 0.06f, r.Y + h * 0.28f, w * 0.88f, h * 0.58f);
+            using (var p = P(c))
+            {
+                using (var path = Theme.Round(body, w * 0.1f)) g.DrawPath(p, path);
+                g.DrawLines(p, new[] { new PointF(r.X + w * 0.32f, body.Top), new PointF(r.X + w * 0.4f, r.Y + h * 0.14f), new PointF(r.X + w * 0.6f, r.Y + h * 0.14f), new PointF(r.X + w * 0.68f, body.Top) });
+                float d = w * 0.34f;
+                g.DrawEllipse(p, r.X + (w - d) / 2, body.Y + (body.Height - d) / 2, d, d);
+            }
+        }
+
+        /// <summary>底部面板：一个窗框，下面一条涂了色的面板。</summary>
+        public static void PanelBottom(Graphics g, RectangleF r, Color c, bool on)
+        {
+            var b = RectangleF.Inflate(r, -r.Width * 0.06f, -r.Height * 0.12f);
+            float y = b.Y + b.Height * 0.62f;
+            using (var br = new SolidBrush(Color.FromArgb(70, c))) g.FillRectangle(br, b.X, y, b.Width, b.Bottom - y);
+            using (var p = P(c)) { using (var path = Theme.Round(b, r.Width * 0.08f)) g.DrawPath(p, path); g.DrawLine(p, b.Left, y, b.Right, y); }
+        }
+
+        /// <summary>布局：窗框里一横一竖（上面一块、下面左右两块）。</summary>
+        public static void Layout(Graphics g, RectangleF r, Color c, bool on)
+        {
+            var b = RectangleF.Inflate(r, -r.Width * 0.06f, -r.Height * 0.12f);
+            float y = b.Y + b.Height * 0.55f, x = b.X + b.Width / 2;
+            using (var p = P(c)) { using (var path = Theme.Round(b, r.Width * 0.08f)) g.DrawPath(p, path); g.DrawLine(p, b.Left, y, b.Right, y); g.DrawLine(p, x, y, x, b.Bottom); }
         }
     }
 }

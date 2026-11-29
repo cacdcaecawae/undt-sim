@@ -1,5 +1,5 @@
-// 底部抽屉（工作台最下面一整行）：标签条「A 扫 60° | 剖线 | 原始 FMC | 消息 (n) | 日志 …… 读数 · 收起」+ 内容。默认 160 px，一键收成只剩标签条
-// （收起时标签和读数之间画正在看的那条波形的缩略图，有数据才画，点它展开）；展开时按住上沿能拖高矮。
+// 底部面板（图形区里：「三维在上」时在截面右边，「并排」时在最下面一整行）：标签条「A 扫 60° | 剖线 | 原始 FMC | 消息 (n) | 日志 …… 读数 · 收起」+ 内容。
+// 大小由工作台的分隔条定；一键收成只剩标签条（贴在图形区最下面，标签和读数之间画正在看的那条波形的缩略图，有数据才画，点它展开）。
 // 标签跟着成像模式：「A 扫」是 S 扫的（沿所选角度那条声线），只在 S 扫有、也是 S 扫的默认页；TFM / 多视图 / 声场默认看「剖线」；声场没有 FMC，也没有「原始 FMC」。
 //   A 扫：所选角度的 A 扫，和截面十字光标联动；「深度 · 时刻 · 幅值」读数写在标签条右边（深度是蓝色的关键读数）。
 //   剖线：过十字光标的横剖线（固定 z）| 竖剖线（固定 x）左右各一半，工作台从当前帧图像里切（拖光标跟着变，不调内核）。
@@ -30,9 +30,8 @@ namespace UndtSim
         readonly Control profiles, fmcPage;
         readonly bool[] shown = { true, true, true, true, true };
         UndtResult fmcSrc;
-        int tab, openH = Theme.Px(160), hover = -1;   // hover：Parts() 的下标
-        bool open = true, resizing;
-        int grabY, grabH;
+        int tab, hover = -1;   // hover：Parts() 的下标
+        bool open = true;
         string title = "A 扫";
         string[] rl = new string[0], rv = new string[0];
         int rk = -1;
@@ -58,7 +57,6 @@ namespace UndtSim
             profiles = two;
             fmcPage = FmcPage();
             Controls.AddRange(new Control[] { Ascan, profiles, fmcPage, Messages, Log });
-            Height = openH;
             Messages.Changed += Invalidate;
             ShowTab();
         }
@@ -83,7 +81,7 @@ namespace UndtSim
             Invalidate();
         }
 
-        /// <summary>展开（默认 160 px，拖过就是拖成的高度）/ 收起（只剩标签条）。</summary>
+        /// <summary>展开 / 收起（只剩标签条）。放在哪、多大由工作台在 OpenChanged 里排。</summary>
         public bool Open
         {
             get { return open; }
@@ -91,7 +89,7 @@ namespace UndtSim
             {
                 if (open == value) return;
                 open = value;
-                Ios.Relayout(FindForm(), () => { Height = open ? openH : StripH + 1; ShowTab(); }, false);
+                ShowTab();
                 Invalidate();
                 var h = OpenChanged; if (h != null) h();
             }
@@ -204,7 +202,7 @@ namespace UndtSim
         {
             Graphics g = e.Graphics;
             g.Clear(BackColor);
-            using (var p = new Pen(Theme.Border)) { g.DrawLine(p, 0, 0, Width, 0); if (open) g.DrawLine(p, 0, StripH - 1, Width, StripH - 1); }
+            using (var p = new Pen(Theme.Border)) { if (Dock == DockStyle.Bottom) g.DrawLine(p, 0, 0, Width, 0); if (open) g.DrawLine(p, 0, StripH - 1, Width, StripH - 1); }   // 在分栏里时上沿那道线是分隔条画的
             Rectangle[] r = Parts();
             int pad = Theme.Px(10);
             string[] names = { title, "剖线", "原始 FMC", "消息", "日志" };
@@ -234,20 +232,11 @@ namespace UndtSim
         protected override void OnMouseMove(MouseEventArgs e)
         {
             base.OnMouseMove(e);
-            if (resizing)
-            {
-                Control host = Parent;
-                int max = host != null ? Math.Max(Theme.Px(120), host.ClientSize.Height - Theme.Px(300)) : Theme.Px(600);
-                int h = Math.Max(Theme.Px(96), Math.Min(max, grabH + grabY - PointToScreen(e.Location).Y));   // 按这条消息的位置（抽屉自己在动，换成屏幕坐标），不按此刻的光标
-                if (h != Height) { openH = h; Ios.Relayout(FindForm(), () => Height = h); }
-                return;
-            }
-            bool edge = open && e.Y < Theme.Px(4);
             Rectangle[] r = Parts();
             int hv = -1;
             for (int i = 0; i < r.Length; i++) if (r[i].Contains(e.Location) && (i != Mini || !open)) hv = i;
             if (hv != hover) { hover = hv; Invalidate(new Rectangle(0, 0, Width, StripH)); }
-            Cursor = edge ? Cursors.HSplit : hv >= 0 ? Cursors.Hand : Cursors.Default;
+            Cursor = hv >= 0 ? Cursors.Hand : Cursors.Default;
         }
 
         protected override void OnMouseLeave(EventArgs e) { if (hover >= 0) { hover = -1; Invalidate(); } base.OnMouseLeave(e); }
@@ -256,31 +245,10 @@ namespace UndtSim
         {
             base.OnMouseDown(e);
             if (e.Button != MouseButtons.Left) return;
-            if (open && e.Y < Theme.Px(4)) { resizing = true; grabY = PointToScreen(e.Location).Y; grabH = Height; Capture = true; Ios.Smooth(FindForm(), true); return; }
             Rectangle[] r = Parts();
             for (int i = 0; i < Tabs; i++) if (r[i].Contains(e.Location)) { Tab = i; Open = true; return; }
             if (r[Toggle].Contains(e.Location)) { Open = !open; return; }
             if (!open && r[Mini].Contains(e.Location)) Open = true;
-        }
-
-        protected override void OnMouseUp(MouseEventArgs e) { base.OnMouseUp(e); EndResize(); }
-
-        /// <summary>测试用：按住上沿往上拖 up 像素（负数往下），分 steps 步；每步的位置按抽屉此刻在屏幕上的位置换算（和真鼠标一样）。</summary>
-        internal void ResizeForTest(int up, int steps)
-        {
-            int top = PointToScreen(Point.Empty).Y, x = Width / 2;
-            OnMouseDown(new MouseEventArgs(MouseButtons.Left, 1, x, 1, 0));
-            for (int i = 1; i <= steps; i++) OnMouseMove(new MouseEventArgs(MouseButtons.Left, 0, x, top + 1 - up * i / steps - PointToScreen(Point.Empty).Y, 0));
-            OnMouseUp(new MouseEventArgs(MouseButtons.Left, 1, x, 1, 0));
-        }
-        protected override void OnMouseCaptureChanged(EventArgs e) { EndResize(); base.OnMouseCaptureChanged(e); }
-
-        void EndResize()
-        {
-            if (!resizing) return;
-            resizing = false;
-            Capture = false;
-            Ios.Smooth(FindForm(), false);
         }
     }
 

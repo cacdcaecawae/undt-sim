@@ -1,8 +1,9 @@
-// 工作台的结果区（外壳见 WeldForm.cs）：
-//   工具条：[S 扫 | TFM | 多视图 | 声场]、[包络 | 射频]（只 S 扫）、[单图 | 小图墙] + 融合 ⌄ + 全选（只多视图）…… [固定 | 归一]、动态范围 dB、导出、三维开关；放不下时右边起逐个收成「一格 + ⌄」。
-//   主视图截面成像（S 扫 / TFM / 多视图 / 声场叠在工件截面几何上），副视图三维（可折叠，分隔条可拖；双击任一视图放大 / 还原）。
-//   小图墙只是结果区内部换布局：截面那一格左右分成小图墙 | 融合大图（单击勾选进融合、双击单看，都在内存里合、不调内核），不动三维和窗口其它部分。
-//   底下状态条：左边「实时 · GPU · 28 ms · 最新」，右边峰值读数（灰字标签 + 蓝色关键值）。底部抽屉里的 A 扫（只 S 扫）、横 / 竖剖线和截面十字光标联动，原始 FMC 按阵元对看。
+// 工作台的图形区（外壳见 WeldForm.cs）：
+//   三块 —— 截面成像（S 扫 / TFM / 多视图 / 声场叠在工件截面几何上）、三维、底部面板 —— 按布局放进两道分隔条（ArrangeGraphics）：
+//     三维在上：上面整宽三维，下面截面 | 底部面板；并排：上面截面 | 三维，下面整宽底部面板。底部面板收起时只剩标签条，贴在图形区最下面。双击截面 / 三维放大、再双击还原。
+//   看结果的选项（[S 扫 | TFM | 多视图 | 声场]、[包络 | 射频]、[单图 | 小图墙] 融合 ⌄ 全选、[固定 | 归一]、动态范围）在功能区的「成像」「色窗」两组。
+//   小图墙只是截面那一格里换布局：小图墙 | 融合大图（单击勾选进融合、双击单看，都在内存里合、不调内核），不动三维和窗口其它部分。
+//   窗口最下面的状态条：左边「实时 · GPU · 28 ms · 最新」，右边峰值读数（灰字标签 + 蓝色关键值）。底部面板里的 A 扫（只 S 扫）、横 / 竖剖线和截面十字光标联动，原始 FMC 按阵元对看。
 using System;
 using System.Drawing;
 using System.Linq;
@@ -21,7 +22,9 @@ namespace UndtSim
         internal readonly Segmented layoutSeg = new Segmented("单图", "小图墙") { Margin = Gap };
         internal readonly RButton allButton = new RButton { Text = "全选", FillColor = Theme.Fill, TextColor = Theme.Text, AutoSize = true, Margin = Gap };
         internal readonly ViewGrid grid = new ViewGrid { Dock = DockStyle.Fill };
-        internal SoftSplit imgSplit, viewSplit;      // 小图墙 | 截面大图（单图时左边收起）；截面 | 三维
+        internal SoftSplit imgSplit, gfx, pair;      // 小图墙 | 截面大图（单图时左边收起）；图形区上 / 下；两排里左右分开的那一排
+        internal Panel gfxHost, imgPane, freshNote;  // 图形区（底部面板收起时标签条贴它底下）；截面那一格；还没算时三维上面那条提示
+        internal Control scenePane;
         internal bool noFusion;                     // 小图墙上一个都没勾（「全不选」后再挑）：融合大图空着；配置里的 FusionMask 留着上一次的
         internal readonly Segmented dispSeg = new Segmented("包络", "射频") { Margin = Gap };
         internal readonly Segmented gainSeg = new Segmented("固定", "归一") { Margin = Gap };
@@ -29,11 +32,11 @@ namespace UndtSim
         internal double topDb = 6;                  // 色窗上沿（dB）：固定增益默认 +6（相对参考孔）、归一默认 0；下沿 = topDb − 动态范围。主图、三维贴图、剖线、色标共用
         bool topFixed = true;                       // topDb 是按固定增益定的（固定 ↔ 归一一换就复位）
         internal readonly StateBar stateBar = new StateBar { Dock = DockStyle.Bottom };
-        internal ToolRow resultBar, sceneBar;
-        internal Dropdown lookDrop;                 // 三维显示方式（低频、5 项：下拉，不占 5 个图标格）
-        internal IconBar layerBar, view3dBar;
+        internal ToolRow sceneBar;
+        internal IconBar lookBar;                   // 三维显示方式：一排 5 个图标单选（实机看过下拉框「剖切 ⌄」，白底灰框放在工具条里像表单，不如图标一眼看到当前是哪种）
+        internal IconBar layerBar;
         internal int maxed = -1;                    // 双击放大的那块：0 截面成像、1 三维；−1 没有
-        internal bool show3d = true;                // 三维副视图开着（工具条右边的开关；窄屏默认关）
+        internal bool show3d = true;                // 三维开着（功能区「视图」组的开关）
         int look = LookSection;                     // 默认剖切：钢板只留探头截面后面那半块，截面贴图在切面上看得见（不剖切时埋在钢板里）
         static readonly string[] Modes = { "sscan", "tfm", "multiview_tfm", "beam_field" };
         static readonly string[] Looks = { "着色+边线", "着色", "线框", "透明", "剖切" };
@@ -53,51 +56,88 @@ namespace UndtSim
 
         static IconBar ActionIcon(string tip, IconBar.IconPainter icon) { return new IconBar(IconBar.Kind.Action, new[] { tip }, new[] { icon }) { Margin = Padding.Empty }; }
 
-        Control ResultsPanel()
+        // 图形区：截面那一格（小图墙 | 大图）、三维、底部面板三块，放进 gfx（上 / 下）、pair（左 / 右）两道分隔条 —— 谁放哪儿见 ArrangeGraphics。
+        // 分隔条拖完记比例（两种布局各记各的），拉窗口时按比例走
+        Control GraphicsArea()
         {
-            var p = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Panel };
-            // 工具条
-            var export = ActionIcon("导出截面图", Icons.Export);
-            export.Changed += i => ExportPng("截面成像.png", path => { using (var b = new Bitmap(view.Width, view.Height)) { view.DrawToBitmap(b, view.ClientRectangle); b.Save(path); } });
-            var rangeField = new Field(rangeBox) { Width = Theme.Px(44), Margin = new Padding(0, 0, Theme.Px(3), 0) };
-            toolTip.SetToolTip(rangeBox, "动态范围");
-            var dbLbl = new Label { Text = "dB", AutoSize = true, ForeColor = Theme.Muted, Margin = new Padding(0, Theme.Px(4), Theme.Px(8), 0) };
-            view3dBar = new IconBar(IconBar.Kind.Toggle, new[] { "三维视图（窄屏默认收起）" }, new IconBar.IconPainter[] { Icons.Iso }) { Margin = new Padding(Theme.Px(2), 0, 0, 0) };
-            view3dBar.Set(0, true);
-            view3dBar.Changed += i => { show3d = view3dBar.IsOn(0); maxed = -1; ShowPanes(); };
-            ContextMenuStrip viewMenu = ViewMenu();
-            viewButton.Click += (s, e) => viewMenu.Show(viewButton, new Point(0, viewButton.Height + Theme.Px(2)));
-            viewButton.ContextMenuStrip = viewMenu;
-            Disposed += (s, e) => viewMenu.Dispose();
-            resultBar = new ToolRow { Dock = DockStyle.Top, Height = Theme.Px(40) };
-            resultBar.LeftGroup.Controls.AddRange(new Control[] { modeSeg, dispSeg, layoutSeg, viewButton, allButton });
-            resultBar.RightGroup.Controls.AddRange(new Control[] { gainSeg, rangeField, dbLbl, export, view3dBar });
-
-            // 截面（小图墙 | 大图）| 三维
             imgSplit = Split();
             imgSplit.Panel1.Controls.Add(grid);
             imgSplit.Panel2.Controls.Add(view);
             imgSplit.Panel1Collapsed = true;
             imgSplit.SizeChanged += (s, e) => OrientGrid();
-            viewSplit = Split();
-            viewSplit.Panel1.Controls.Add(imgSplit);
-            viewSplit.Panel2.Controls.Add(ScenePane());
-            var body = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Panel, Padding = new Padding(Theme.Px(6), Theme.Px(6), Theme.Px(8), Theme.Px(4)) };
-            body.Controls.Add(viewSplit);
-            stateBar.Height = Theme.Px(28);
-            p.Controls.Add(body);
-            p.Controls.Add(stateBar);
-            p.Controls.Add(resultBar);
-            return p;
+            imgPane = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Panel, Padding = new Padding(Theme.Px(6), Theme.Px(6), Theme.Px(8), Theme.Px(4)) };
+            imgPane.Controls.Add(imgSplit);
+            scenePane = ScenePane();
+            pair = Split();
+            gfx = Split(Orientation.Horizontal);
+            pair.DragMin = pair.DragMin2 = gfx.DragMin = gfx.DragMin2 = Theme.Px(120);
+            pair.Dragged += () => { double f = Frac(pair); if (Stacked) stackLeft = f; else sideLeft = f; };
+            gfx.Dragged += () => { double f = Frac(gfx); if (Stacked) stackTop = f; else sideTop = f; };
+            gfxHost = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Panel };
+            gfxHost.Controls.Add(gfx);
+            return gfxHost;
         }
 
-        // 三维副视图：视口 + 下面一行工具：显示方式 ⌄ | 视角与复位 | 图层 | 导出（细竖线分组；放不下时图标组收起）。
-        // 原来显示方式也是 5 个图标，一排 15 个雷同的灰色小方块分不出组
+        /// <summary>分隔条现在的位置占可分长度的比例（夹在 0.15 ~ 0.85）。</summary>
+        static double Frac(SoftSplit s)
+        {
+            int n = (s.Orientation == Orientation.Vertical ? s.Width : s.Height) - s.SplitterWidth;
+            return n > 0 ? Math.Max(.15, Math.Min(.85, s.SplitterDistance / (double)n)) : .5;
+        }
+
+        /// <summary>按比例放分隔条（有一边收着就不动）。</summary>
+        static void FitSplit(SoftSplit s, double f)
+        {
+            if (s.Panel1Collapsed || s.Panel2Collapsed) return;
+            int n = (s.Orientation == Orientation.Vertical ? s.Width : s.Height) - s.SplitterWidth;
+            if (n > 0) s.SetDistance((int)Math.Round(f * n));
+        }
+
+        /// <summary>图形区怎么排（布局、还没算、三维开关、底部面板展开 / 收起、双击放大、左栏收起）都在这一处：
+        /// 三维在上 = gfx 上三维、下 pair（截面 | 底部面板）；并排 = gfx 上 pair（截面 | 三维）、下底部面板。底部面板收起时只剩标签条，贴在图形区最下面（两种布局一样）。
+        /// 新建 / 打开还没算：没有截面，三维铺满（底部面板也不出，除非用户自己打开了消息 / 日志）。放大：那一块占满图形区、左栏收起，底部面板留着（A 扫照样联动）。
+        /// 一次 Relayout 排完：VTK 三维每次布局变化只画一帧（UiSmokeTest 数帧）。</summary>
+        internal void ArrangeGraphics()
+        {
+            if (!laidOut) return;
+            bool stack = Stacked, sec = !fresh && maxed != 1, s3 = fresh || maxed == 1 || maxed < 0 && show3d;
+            bool dv = !fresh || drawerPinned, dOpen = dv && drawer.Open;
+            Ios.Relayout(this, () =>
+            {
+                Put(stack ? gfx.Panel1 : pair.Panel2, scenePane, DockStyle.Fill);
+                Put(pair.Panel1, imgPane, DockStyle.Fill);
+                Put(stack ? gfx.Panel2 : gfx.Panel1, pair, DockStyle.Fill);
+                if (dOpen) Put(stack ? pair.Panel2 : gfx.Panel2, drawer, DockStyle.Fill);
+                else { Put(gfxHost, drawer, DockStyle.Bottom); drawer.Height = Drawer.StripH + 1; }
+                drawer.Visible = dv;
+                if (stack) { Collapse(gfx, !s3, !sec && !dOpen); if (sec || dOpen) Collapse(pair, !sec, !dOpen); }
+                else { Collapse(pair, !sec, !s3); Collapse(gfx, false, !dOpen); }
+                Collapse(cols, maxed >= 0, false);
+                SetTreeCompact(treeFolded);
+                freshNote.Visible = fresh;
+                FitSplit(gfx, stack ? stackTop : sideTop);
+                FitSplit(pair, stack ? stackLeft : sideLeft);
+                if (s3) scene.Fit();
+            }, true);
+            SyncRibbon();
+        }
+
+        /// <summary>把 c 放进 host（已经在就只改停靠）。Controls.Add 会先从原来的容器里拿出来；后加的先停靠，所以收起的底部面板贴在图形区最下面整宽。</summary>
+        static void Put(Control host, Control c, DockStyle dock)
+        {
+            if (c.Parent != host) host.Controls.Add(c);
+            c.Dock = dock;
+        }
+
+        /// <summary>现在是哪种排法（测试、读屏用）：「三维在上」/「并排」+ 还没算 / 放大。</summary>
+        internal string Arrangement { get { return (Stacked ? "三维在上" : "并排") + (fresh ? " · 还没算" : "") + (maxed == 0 ? " · 放大截面" : maxed == 1 ? " · 放大三维" : ""); } }
+
+        // 三维副视图：视口 + 下面一行工具：显示方式（5 个图标单选）| 视角与复位 | 图层 | 导出（细竖线分组，组之间分得开；放不下时图标组收起）
         Control ScenePane()
         {
-            lookDrop = new Dropdown(Looks, look) { Margin = Padding.Empty, AccessibleName = "三维显示方式" };
-            toolTip.SetToolTip(lookDrop, "三维显示方式（剖切：钢板只留探头截面后面那半块，截面图像露在切面上）");
-            lookDrop.Changed += i => { look = i; BuildScene(); };
+            lookBar = new IconBar(IconBar.Kind.Radio, Looks, new IconBar.IconPainter[] { Icons.ShadedEdges, Icons.Shaded, Icons.Wire, Icons.XRay, Icons.Section }) { Margin = Padding.Empty, AccessibleName = "三维显示方式" };
+            lookBar.Selected = look;
+            lookBar.Changed += i => { look = i; BuildScene(); };
             var presets = new[] { Tuple.Create(-30.0, 16.0), Tuple.Create(0.0, 0.0), Tuple.Create(0.0, 89.0), Tuple.Create(90.0, 0.0) };
             var viewBar = new IconBar(IconBar.Kind.Action, new[] { "等轴", "正视（看扫查截面）", "俯视", "侧视", "复位（对准探头）" }, new IconBar.IconPainter[] { Icons.Iso, Icons.Front, Icons.Top, Icons.Side, Icons.Fit }) { Margin = Padding.Empty };
             viewBar.Changed += i => { if (i < presets.Length) scene.View(presets[i].Item1, presets[i].Item2); else { FrameProbe(); scene.Home(); } };
@@ -106,16 +146,44 @@ namespace UndtSim
             for (int k = 0; k < 4; k++) layerBar.SetOn(k, true);
             layerBar.Changed += k => { foreach (int id in layerIds[k]) scene.ShowLayer(id, layerBar.IsOn(k)); };
             var shot = ActionIcon("导出三维图", Icons.Export);
-            shot.Changed += i => ExportPng("三维.png", path => { using (var b = scene.Snapshot()) b.Save(path); });
+            shot.Changed += i => Export3d();
             sceneBar = new ToolRow { Dock = DockStyle.Bottom, Height = Theme.Px(32), Rule = false };
             Func<Control> rule = () => new Label { AutoSize = false, Size = new Size(1, Theme.Px(16)), BackColor = Theme.Border, Margin = new Padding(Theme.Px(8), Theme.Px(4), Theme.Px(8), 0) };
-            sceneBar.LeftGroup.Controls.AddRange(new Control[] { lookDrop, rule(), viewBar, rule(), layerBar, rule(), shot });
+            sceneBar.LeftGroup.Controls.AddRange(new Control[] { lookBar, rule(), viewBar, rule(), layerBar, rule(), shot });
+            // 还没算时三维上面一条提示（深色药丸居中）：点功能区 ▶ 计算或按 F5 出截面和 A 扫
+            freshNote = new Panel { Dock = DockStyle.Top, Height = Theme.Px(44), BackColor = Theme.Panel, Visible = false };
+            freshNote.Paint += (s, e) => PaintFreshNote(e.Graphics);
             var pane = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Panel, Padding = new Padding(Theme.Px(2), 0, 0, 0) };
             pane.Controls.Add(scene);
             pane.Controls.Add(sceneBar);
+            pane.Controls.Add(freshNote);
             scene.Leave += (s, e) => FieldLeave();
             return pane;
         }
+
+        internal string FreshText { get { return "还没计算 · 点 ▶ 计算或按 F5 出截面和 A 扫，之后改参数" + (manual ? "按 F5 重算" : "实时重算"); } }
+
+        void PaintFreshNote(System.Drawing.Graphics g)
+        {
+            g.Clear(Theme.Panel);
+            const TextFormatFlags one = TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix;
+            string t = FreshText;
+            int tw = TextRenderer.MeasureText(g, t, Theme.Body, Size.Empty, one).Width, h = Theme.Px(28), pad = Theme.Px(16);
+            int w = Math.Min(freshNote.Width - Theme.Px(16), tw + 2 * pad), x = (freshNote.Width - w) / 2, y = (freshNote.Height - h) / 2 + Theme.Px(2);
+            if (w < Theme.Px(60)) return;
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            using (var path = Theme.Round(new RectangleF(x, y, w, h), h / 2f)) using (var b = new SolidBrush(Theme.Axis)) g.FillPath(b, path);
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.None;
+            TextRenderer.DrawText(g, t, Theme.Body, new Rectangle(x + pad, y, w - 2 * pad, h), Color.White, one | TextFormatFlags.VerticalCenter | TextFormatFlags.HorizontalCenter | TextFormatFlags.EndEllipsis);
+        }
+
+        void ExportSection()
+        {
+            if (fresh || view.Width < 1 || view.Height < 1) return;   // 还没算：截面那格收着、可能从没排过版（0×0 时 new Bitmap 抛 ArgumentException，ExportPng 不接）
+            ExportPng("截面成像.png", path => { using (var b = new Bitmap(view.Width, view.Height)) { view.DrawToBitmap(b, view.ClientRectangle); b.Save(path); } });
+        }
+
+        void Export3d() { ExportPng("三维.png", path => { using (var b = scene.Snapshot()) b.Save(path); }); }
 
         void WireResults()
         {
@@ -310,14 +378,7 @@ namespace UndtSim
             imgSplit.SetDistance((o == Orientation.Vertical ? imgSplit.Width : imgSplit.Height) / 2);   // 分隔条能拖
         }
 
-        internal void ToggleMax(int which) { maxed = maxed == which ? -1 : which; ShowPanes(); }
-
-        /// <summary>哪几块收起：放大的那块占满结果区，模型树、属性面板也收起（抽屉留着，A 扫照样联动）；没放大时三维按开关。</summary>
-        void ShowPanes()
-        {
-            bool side = maxed < 0, v2 = maxed != 1, v3 = maxed == 1 || maxed < 0 && show3d;
-            Ios.Relayout(this, () => { Collapse(cols, !side, false); Collapse(inner, !side || propsFolded, false); Collapse(viewSplit, !v2, !v3); PlaceViews(); if (v3) scene.Fit(); }, true);
-        }
+        internal void ToggleMax(int which) { maxed = maxed == which ? -1 : which; ArrangeGraphics(); }
 
         /// <summary>两边各收不收起。两边不能同时收起：先展开要展开的那边，再收。</summary>
         static void Collapse(SplitContainer sp, bool p1, bool p2)
@@ -326,17 +387,6 @@ namespace UndtSim
             if (!p2) sp.Panel2Collapsed = false;
             if (p1) sp.Panel1Collapsed = true;
             if (p2) sp.Panel2Collapsed = true;
-        }
-
-        bool placedViews;
-
-        // 截面 | 三维第一次两边都在时：截面占 62%（截面是主视图，三维是副视图；原来 58%）
-        void PlaceViews()
-        {
-            if (placedViews || !laidOut || viewSplit.Panel1Collapsed || viewSplit.Panel2Collapsed || viewSplit.Width < Theme.Px(300)) return;
-            viewSplit.Panel1MinSize = viewSplit.Panel2MinSize = Theme.Px(120);
-            viewSplit.SetDistance(viewSplit.Width * 62 / 100);
-            placedViews = true;
         }
 
         // ---------------- 结果 → 画面、读数 ----------------
