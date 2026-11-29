@@ -353,7 +353,10 @@ namespace UndtSim
         IntPtr ctx, refCtx, cancel;        // cancel：内核轮询的 int32（非托管内存，地址不动）
         Action pending;
         Thread worker;
-        bool busy, disposed;
+        bool busy;
+        volatile bool disposed;            // 在 gate 锁里置；io 锁里的人退出前看它（Dispose 等不到 io 锁时由最后一个出 io 锁的人释放）
+        internal static int DisposeWaitMs = 3000;   // 测试改成 0：模拟内核迟迟不响应取消
+        internal string ReleasedBy;        // "dispose" / "worker"：谁放的 ctx（测试看）
         public int Computed;               // 内核真正算完（没取消）的次数（测试看只算最新一帧）
         /// <summary>主场景 ctx 实际用的计算后端："CUDA: 显卡名" 或 "CPU (n threads)"（建 ctx 时按环境变量 UNDT_BACKEND 选）；还没算过为 null，GPU 中途出错改用 CPU 后会变。</summary>
         public string Backend { get; private set; }
@@ -421,7 +424,7 @@ namespace UndtSim
             }
             lock (io)
             {
-                if (disposed) return;
+                if (disposed) { ReleaseLocked("worker"); return; }
                 Environment.SetEnvironmentVariable("UNDT_BACKEND", mode);
                 if (ctx != IntPtr.Zero) UndtNative.undt_destroy(ctx);
                 if (refCtx != IntPtr.Zero) UndtNative.undt_destroy(refCtx);
@@ -429,8 +432,22 @@ namespace UndtSim
                 Backend = null;
                 // 拿到 io 锁时要取消的那帧已经返回：清掉标志，不然直接调 Compute 的（测试）会一上来就被取消；排着新事时不清（那是 Post 要取消正在等锁的旧帧）
                 lock (gate) if (pending == null) Marshal.WriteInt32(cancel, 0);
+                if (disposed) ReleaseLocked("worker");
             }
         }
+
+        /// <summary>放两个 ctx、复谱句柄、取消标志（只在 io 锁里调，可重复调）。</summary>
+        void ReleaseLocked(string who)
+        {
+            if (ctx != IntPtr.Zero) UndtNative.undt_destroy(ctx);
+            if (refCtx != IntPtr.Zero) UndtNative.undt_destroy(refCtx);
+            ctx = refCtx = IntPtr.Zero;
+            if (spectrum != null) spectrum.Dispose();
+            spectrum = null;
+            if (cancel != IntPtr.Zero) { Marshal.FreeHGlobal(cancel); cancel = IntPtr.Zero; ReleasedBy = who; }
+        }
+
+        internal bool Released { get { lock (io) return ctx == IntPtr.Zero && refCtx == IntPtr.Zero && cancel == IntPtr.Zero; } }
 
         /// <summary>有排着或正在算的事。</summary>
         public bool Busy { get { lock (gate) return busy || pending != null; } }
@@ -502,7 +519,11 @@ namespace UndtSim
                 {
                     return UndtResult.Fail(Missing + "：" + ex.Message);
                 }
-                finally { foreach (GCHandle h in pins) h.Free(); }
+                finally
+                {
+                    foreach (GCHandle h in pins) h.Free();
+                    if (disposed) ReleaseLocked("worker");   // Dispose 没等到 io 锁就走了：这一帧返回后由这里放，不漏
+                }
             }
         }
 
@@ -538,7 +559,8 @@ namespace UndtSim
             }
         }
 
-        /// <summary>关掉：没开始的事丢掉，正在算的取消；等它返回（最多 3 s）再释放两个 ctx。内核不按取消返回时 ctx 留着不放（放了它还在用会崩）。</summary>
+        /// <summary>关掉：没开始的事丢掉，正在算的取消；等它返回（最多 3 s）再释放。等不到（内核迟迟不按取消返回）就不等了：
+        /// 那一帧返回、出 io 锁之前由 Compute 自己放（放早了内核还在用会崩），不漏 ctx 和取消标志。</summary>
         public void Dispose()
         {
             lock (gate)
@@ -549,17 +571,8 @@ namespace UndtSim
                 Marshal.WriteInt32(cancel, 1);
                 Monitor.PulseAll(gate);
             }
-            if (!Monitor.TryEnter(io, 3000)) return;
-            try
-            {
-                if (ctx != IntPtr.Zero) UndtNative.undt_destroy(ctx);
-                if (refCtx != IntPtr.Zero) UndtNative.undt_destroy(refCtx);
-                ctx = refCtx = IntPtr.Zero;
-                if (spectrum != null) spectrum.Dispose();
-                spectrum = null;
-                Marshal.FreeHGlobal(cancel);
-                cancel = IntPtr.Zero;
-            }
+            if (!Monitor.TryEnter(io, DisposeWaitMs)) return;
+            try { ReleaseLocked("dispose"); }
             finally { Monitor.Exit(io); }
         }
     }

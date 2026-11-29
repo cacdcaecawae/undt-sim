@@ -532,6 +532,31 @@ static class UndtTests
             }
         }
         finally { eng.Dispose(); }
+
+        // #17 Dispose 等不到 io 锁（内核迟迟不按取消返回，这里把等待改成 0 模拟）：那一帧返回、出 io 锁前由算的人放掉 ctx 和取消标志，不漏
+        var e2 = new UndtEngine();
+        int wait = UndtEngine.DisposeWaitMs;
+        try
+        {
+            var big = WeldSetup.NewBlank("weld");
+            big.Elements = 64;
+            UndtRequest heavy = big.Job("multiview_tfm");
+            UndtJob hj = heavy.Job;
+            hj.grid_step = 0.1e-3;                            // 细网格：这一帧在内核里待得够久
+            heavy.Job = hj;
+            e2.Compute(big.Job("tfm"));                       // 先建好 ctx（之后那帧就在内核里）
+            var inside = new System.Threading.ManualResetEventSlim();
+            e2.Post(() => { inside.Set(); e2.Compute(heavy); });
+            inside.Wait(5000);
+            System.Threading.Thread.Sleep(20);
+            UndtEngine.DisposeWaitMs = 0;
+            e2.Dispose();
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            while (!e2.Released && sw.ElapsedMilliseconds < 20000) System.Threading.Thread.Sleep(10);
+            Console.WriteLine("Dispose 等不到 io 锁：由 " + (e2.ReleasedBy ?? "没人") + " 放，" + sw.ElapsedMilliseconds + " ms");
+            Check(e2.Released && e2.ReleasedBy == "worker", "Dispose 等不到 io 锁：在算的那帧返回后自己放 ctx、取消标志（" + e2.ReleasedBy + "）");
+        }
+        finally { UndtEngine.DisposeWaitMs = wait; }
     }
 
     // 空白工程（启动页、文件 ▾ → 新建）：和示例工程一样的工件、探头和其余参数，只是没有缺陷；参数合理，直接能算
@@ -562,11 +587,21 @@ static class UndtTests
     static Dictionary<string, object> Sys(object d, string k) { return G(G(d, "system"), k); }
     static object[] Arr(Dictionary<string, object> d, string k) { object[] a = UndtJson.Arr(d, k); d[k] = a; return a; }   // 放回去：改元素就是改字典里那个数组
 
-    /// <summary>黄金档案解开、改几处（edit 直接改字典）、再写回原始字节。</summary>
-    static byte[] Derive(Action<Dictionary<string, object>> edit)
+    /// <summary>黄金档案解开、改几处（edit 直接改字典）、再写回原始字节。reseal：edit 没碰过哈希的那两节按新内容重算节 SHA-256
+    /// （像 publish 重新发布一样；false = 留着旧哈希，模拟有人手改档案）。</summary>
+    static byte[] Derive(Action<Dictionary<string, object>> edit, bool reseal = true)
     {
         var d = (Dictionary<string, object>)UndtJson.Read(File.ReadAllText(Golden, Encoding.UTF8));
+        string[] secs = { "system", "material" };
+        var old = secs.Select(k => UndtJson.Str(UndtJson.Get(d, k), "sha256")).ToArray();
         edit(d);
+        byte[] b = Encoding.UTF8.GetBytes(UndtJson.Write(d));
+        if (!reseal) return b;
+        for (int i = 0; i < secs.Length; i++)
+        {
+            var sec = UndtJson.Get(d, secs[i]) as Dictionary<string, object>;
+            if (sec != null && UndtJson.Str(sec, "sha256") == old[i]) sec["sha256"] = CalibrationProfile.SectionHash(b, secs[i]);
+        }
         return Encoding.UTF8.GetBytes(UndtJson.Write(d));
     }
 
@@ -662,6 +697,38 @@ static class UndtTests
             Check(why != null && why.Contains(kv.Key), "坏档案应拒收并写明「" + kv.Key + "」：" + why);
         }
         Check(CalibrationProfile.Parse(Encoding.UTF8.GetBytes("{ 不是 json"), out why) == null && why.StartsWith("不是 JSON"), "不是 JSON：" + why);
+        // Schema 里的可选字段（Python 发布时写：起始阵元段、参考材料衰减的来源）照收；同一节里 Schema 没有的字段照样拒收
+        Check(Profile(Derive(d => { Sys(d, "acquisition")["first_element"] = 0; Sys(d, "amplitude_reference")["attenuation"] = new Dictionary<string, object> { { "method", "spectral_ratio" }, { "independent", true } }; })) != null,
+            "acquisition.first_element、amplitude_reference.attenuation（Schema 可选）照收");
+        CalibrationProfile.Parse(Derive(d => Sys(d, "acquisition")["gain"] = 1.0), out why);
+        Check(why != null && why.Contains("Schema 里没有这个字段"), "acquisition 里 Schema 没有的字段照样拒收：" + why);
+        // 节 SHA-256 按契约重算（#12）：规范化写法和 Python undtcal._canonical 逐字节一致（这串期望值是 Python 算的：-0、科学计数、次正规数、
+        // 大整数、转义、非 ASCII 键），黄金档案两节对得上；改 material 的密度 7850 → 7800、留旧哈希的档案拒收
+        const string vec = "{\"b\":[1,-0,7850.0,1e-05,0.0001,1.5e16,1e16,1234567890123456.0,0.1,2.675,-3.4e-310,5e-324,1.7976931348623157e308,123456789012345678,-0.0,100.0,1e22,0.001,12345.678e-3],"
+            + "\"a\":\"中\\\"\\\\\\n\\t\\u0001é\\u007f\",\"é\":true,\"Z\":null,\"sha256\":\"x\",\"n\":{\"k\":0.30000000000000004,\"j\":[]}}";
+        string canon = CalibrationProfile.Canonical(vec);
+        Check(canon == "{\"Z\":null,\"a\":\"中\\\"\\\\\\n\\t\\u0001é\u007f\",\"b\":[1,0,7850.0,1e-05,0.0001,1.5e+16,1e+16,1234567890123456.0,0.1,2.675,-3.4e-310,5e-324,1.7976931348623157e+308,123456789012345678,-0.0,100.0,1e+22,0.001,12.345678],\"n\":{\"j\":[],\"k\":0.30000000000000004},\"sha256\":\"x\",\"é\":true}"
+            && CalibrationProfile.Hash(Encoding.UTF8.GetBytes(canon)) == "b7da1c56bc67e47ca7e115de982854571619d3ad9205fea260037ecb349a0122", "规范化 JSON 和 Python 逐字节一致：" + canon);
+        Check(CalibrationProfile.SectionHash(bytes, "system") == p.SystemSha && CalibrationProfile.SectionHash(bytes, "material") == p.MaterialSha, "黄金档案两节的 SHA-256 按内容重算对得上");
+        // 浮点按 Python repr 写、按 Python float() 读：这几个是 .NET Framework 自己的 16 位 / 次正规数格式化写错过的（向导求出的档案里 771802.6561826325 写成 …26，
+        // 节哈希对不上被拒收），读回也要按位一样（Framework 的 double.Parse 把 3.4e-310 读偏一个 ulp）。期望值是 Python repr，按位给 double。
+        // 另外 30 万个随机 double 的写、读都和 Python 逐个比过一致（没进仓库的一次性核对）
+        var reprs = new Dictionary<long, string>
+        {
+            { 0x41278DB54FF72B86L, "771802.6561826325" }, { 0x0006B0D56F03675AL, "9.30464244595729e-309" }, { 0x00014F473E7D1BFBL, "1.821335387061207e-309" },
+            { 0x0009A2EF58EE8571L, "1.3401153490064067e-308" }, { 0x000A4963FA7F0EABL, "1.430539172867379e-308" }, { 0x0000000000000001L, "5e-324" },
+            { 0x0010000000000000L, "2.2250738585072014e-308" }, { 0x4340000000000000L, "9007199254740992.0" }, { 0x00003E96A6E641C6L, "3.4e-310" },
+        };
+        foreach (var kv in reprs)
+        {
+            string got = CalibrationProfile.PyRepr(BitConverter.Int64BitsToDouble(kv.Key));
+            long back = BitConverter.DoubleToInt64Bits(CalibrationProfile.ParseExact(kv.Value));
+            Check(got == kv.Value && back == kv.Key, "浮点按 Python repr 写、按 float() 读：" + kv.Value + "，本程序写成 " + got + "，读回 0x" + back.ToString("X16"));
+        }
+        CalibrationProfile.Parse(Derive(d => G(d, "material")["rho"] = 7800.0, false), out why);
+        Check(why != null && why.Contains("material 节的 SHA-256 和内容对不上"), "改密度 7850 → 7800、留旧节哈希：拒收：" + why);
+        CalibrationProfile.Parse(Derive(d => Sys(d, "acquisition")["fs_hz"] = 50e6, false), out why);
+        Check(why != null && why.Contains("system 节的 SHA-256 和内容对不上"), "改 system 节、留旧哈希：拒收：" + why);
         // 先验 n 不限 2：辨识不了时 value_used 就是清单给的先验（这里 4）；体检不合格的研究用档案照样能读，Resolver 出一条说明
         CalibrationProfile n4 = Profile(Derive(d => { var n = G(G(G(G(d, "material"), "modes"), "L"), "n"); n["status"] = "not_identified"; n["value_used"] = 4.0; }));
         Check(n4 != null && n4.Modes["L"].N == 4 && n4.Modes["L"].NStatus == "not_identified", "先验 n = 4（not_identified、fixed_prior）照样合格");
@@ -719,6 +786,14 @@ static class UndtTests
         Check(CalibrationResolver.Resolve(s, "tfm").Notes.Any(n => n.Level == 1 && n.Text.Contains("底面回波不在档案验证的反射体（平底孔）里")), "打开底面回波：底面没验证过，外推");
         s.Backwall = false;
         Check(CalibrationResolver.Resolve(s, "tfm").Quantitative, "换回参考孔、关掉底面：又在验证域里");
+        // #16 离面点状缺陷：内核照算（engine.cpp prepare：点状的不在截面里也参与），外推也要按它判，声程带上出平面距离
+        WeldFlaw off = s.AddFlaw(Array.IndexOf(WeldFlaw.Kinds, "fbh"));
+        off.X = 0; off.Z = 20; off.Size = 3; off.Angle = 0; off.Y0 = s.Y + 200;
+        c = CalibrationResolver.Resolve(s, "tfm");
+        Check(!off.InSection(s.Y) && c.Extrapolated && c.Notes.Any(n => n.Flaw == 1 && n.Text.Contains("往返声程 402 mm")),
+            "离面 200 mm 的平底孔不在截面里也判外推（往返 2√(20² + 200²) ≈ 402 mm）："+ string.Join(" | ", c.Notes.Select(n => n.Text)));
+        s.Flaws.Remove(off);
+        Check(CalibrationResolver.Resolve(s, "tfm").Quantitative, "去掉离面孔：又在验证域里");
         Check(CalibrationResolver.Resolve(s, "sscan").Unverified && CalibrationResolver.Resolve(s, "sscan").Chip == "未验证", "S 扫：读法不是档案的 TFM L-L，未验证");
         Check(CalibrationResolver.Resolve(s, "multiview_tfm").Unverified, "多视图融合：未验证");
         s.SingleView = 2;

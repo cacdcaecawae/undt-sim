@@ -18,8 +18,8 @@ namespace UndtSim
 {
     /// <summary>一份 .undtcal.json（契约 v2）：原始 UTF-8 字节（工程里内嵌的就是它）、SHA-256，和桌面端要用的字段（SI 单位，同档案）。
     /// system 节随探头和仪器走（采集、整链复谱、系统零点、噪底、参考幅值、体检），material 节随工件走（声速、衰减、η_eff），各带编号和节 SHA-256。
-    /// 节 SHA-256 这里只查格式并显示、不重算：它按 Python 的规范化 JSON（键排序、紧凑分隔、repr 浮点）算，C# 的浮点格式化和它不逐字一致；
-    /// 整份档案有没有被改过由工程里记的原始字节 SHA-256 保证（WeldSetup.Resolve），节哈希由 undt.undtcal.check_undtcal 在发布时核对。</summary>
+    /// 节 SHA-256 导入时按契约重算比对（Canonical：同 Python undtcal._canonical——键按码点排序、紧凑分隔、ensure_ascii=False、浮点按 repr），
+    /// 改了节内任何一个值却留着旧哈希的档案拒收；工程里另记整份原始字节的 SHA-256（WeldSetup.Resolve）。</summary>
     sealed class CalibrationProfile
     {
         public const int Abi = 4;                                   // 本程序能跑的标定 ABI（undt.dll v4 入口）
@@ -156,8 +156,286 @@ namespace UndtSim
             try { p.Read(root as Dictionary<string, object>, errs); }
             catch (Exception ex) when (ex is InvalidCastException || ex is FormatException || ex is OverflowException || ex is KeyNotFoundException || ex is NullReferenceException)
             { errs.Add("字段类型不对：" + ex.Message); }
+            if (errs.Count == 0)
+                foreach (var kv in new[] { new[] { "system", p.SystemSha }, new[] { "material", p.MaterialSha } })
+                {
+                    string got = SectionHash(utf8, kv[0]);
+                    if (got != kv[1]) errs.Add(kv[0] + " 节的 SHA-256 和内容对不上（" + (got == null ? "算不出" : "按内容算是 " + got.Substring(0, 12) + "…") + "，档案记的是 " + kv[1].Substring(0, Math.Min(12, kv[1].Length)) + "…）：节里的值被改过，拒收");
+                }
             error = errs.Count == 0 ? null : string.Join("；", errs.Take(3)) + (errs.Count > 3 ? "（另有 " + (errs.Count - 3) + " 处）" : "");
             return error == null ? p : null;
+        }
+
+        // ---------------- 节 SHA-256：按 Python json.dumps(sort_keys=True, ensure_ascii=False, separators=(",", ":")) 重写一遍再哈希 ----------------
+        // 直接扫原文（不走 JavaScriptSerializer：它把 7850.0 读成 decimal、整数和浮点分不清）。浮点按 Python repr：最短往返位数，
+        // 十进制指数 decpt ≤ −4 或 > 16 用科学计数（1e-05、1.5e+16），否则定点且至少一位小数（7850.0）；整数原样（-0 → 0）。
+
+        /// <summary>顶层某一节（去掉它自己的 sha256 键）的规范化 JSON 的 SHA-256；原文不是合法 JSON 或没有这一节返回 null。</summary>
+        internal static string SectionHash(byte[] utf8, string section)
+        {
+            try
+            {
+                string s = Encoding.UTF8.GetString(utf8).TrimStart('﻿');
+                int i = 0;
+                var root = (SortedDictionary<string, string>)CanonValue(s, ref i, 0);
+                string body;
+                if (root == null || !root.TryGetValue(section, out body) || !body.StartsWith("{")) return null;
+                // 节已经规范化过：去掉它的 sha256 键再拼一次（重新扫这一段，键序不变）
+                int j = 0;
+                var sec = (SortedDictionary<string, string>)CanonValue(body, ref j, 0);
+                sec.Remove("sha256");
+                return Hash(Encoding.UTF8.GetBytes(Join(sec)));
+            }
+            catch (FormatException) { return null; }
+            catch (InvalidCastException) { return null; }
+        }
+
+        internal static string Canonical(string json) { int i = 0; object v = CanonValue(json, ref i, 0); Ws(json, ref i); if (i != json.Length) throw new FormatException("多余字符"); return v as string ?? Join((SortedDictionary<string, string>)v); }
+
+        sealed class CodePoint : IComparer<string>
+        {
+            public static readonly CodePoint Order = new CodePoint();
+            public int Compare(string a, string b)   // Python 按码点比；UTF-16 序数比在 U+E000 以上和代理对之间会不同
+            {
+                for (int i = 0, j = 0; i < a.Length && j < b.Length; )
+                {
+                    int x = char.ConvertToUtf32(a, i), y = char.ConvertToUtf32(b, j);
+                    if (x != y) return x.CompareTo(y);
+                    i += char.IsSurrogatePair(a, i) ? 2 : 1; j += char.IsSurrogatePair(b, j) ? 2 : 1;
+                }
+                return a.Length.CompareTo(b.Length);
+            }
+        }
+
+        static string Join(SortedDictionary<string, string> o) { return "{" + string.Join(",", o.Select(kv => PyStr(kv.Key) + ":" + kv.Value)) + "}"; }
+
+        static void Ws(string s, ref int i) { while (i < s.Length && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) i++; }
+
+        /// <summary>对象返回 SortedDictionary（键 → 规范化后的值文本），别的返回规范化文本。</summary>
+        static object CanonValue(string s, ref int i, int depth)
+        {
+            if (depth > 64) throw new FormatException("嵌套太深");
+            Ws(s, ref i);
+            if (i >= s.Length) throw new FormatException("意外结束");
+            char c = s[i];
+            if (c == '{')
+            {
+                var o = new SortedDictionary<string, string>(CodePoint.Order);
+                i++; Ws(s, ref i);
+                if (i < s.Length && s[i] == '}') { i++; return o; }
+                while (true)
+                {
+                    Ws(s, ref i);
+                    string k = ReadStr(s, ref i);
+                    Ws(s, ref i);
+                    if (i >= s.Length || s[i++] != ':') throw new FormatException("缺冒号");
+                    object v = CanonValue(s, ref i, depth + 1);
+                    o[k] = v as string ?? Join((SortedDictionary<string, string>)v);   // 重复键：后一个算（同 Python）
+                    Ws(s, ref i);
+                    if (i < s.Length && s[i] == ',') { i++; continue; }
+                    if (i < s.Length && s[i] == '}') { i++; return o; }
+                    throw new FormatException("对象没闭合");
+                }
+            }
+            if (c == '[')
+            {
+                var a = new List<string>();
+                i++; Ws(s, ref i);
+                if (i < s.Length && s[i] == ']') { i++; return "[]"; }
+                while (true)
+                {
+                    object v = CanonValue(s, ref i, depth + 1);
+                    a.Add(v as string ?? Join((SortedDictionary<string, string>)v));
+                    Ws(s, ref i);
+                    if (i < s.Length && s[i] == ',') { i++; continue; }
+                    if (i < s.Length && s[i] == ']') { i++; return "[" + string.Join(",", a) + "]"; }
+                    throw new FormatException("数组没闭合");
+                }
+            }
+            if (c == '"') return PyStr(ReadStr(s, ref i));
+            foreach (string w in new[] { "true", "false", "null" })
+                if (string.CompareOrdinal(s, i, w, 0, w.Length) == 0) { i += w.Length; return w; }
+            int st = i;
+            if (s[i] == '-') i++;
+            while (i < s.Length && "0123456789+-.eE".IndexOf(s[i]) >= 0) i++;
+            string tok = s.Substring(st, i - st);
+            if (tok.Length == 0 || tok == "-") throw new FormatException("不认识的值");
+            if (tok.IndexOfAny(new[] { '.', 'e', 'E' }) < 0)
+            {
+                // Python 的 int 不限位数、原样写回；JSON 整数没有前导零和 +，只有 -0 会变成 0
+                string mag = tok.TrimStart('-');
+                if (mag.Length == 0 || mag.Any(ch => ch < '0' || ch > '9') || tok.LastIndexOf('-') > 0) throw new FormatException("整数 " + tok);
+                return mag.All(ch => ch == '0') ? "0" : tok;
+            }
+            double d = ParseExact(tok);
+            if (d == 0 && tok[0] == '-') return "-0.0";   // .NET Framework 把 "-0.0" 读成 +0
+            return PyRepr(d);
+        }
+
+        static string ReadStr(string s, ref int i)
+        {
+            if (i >= s.Length || s[i] != '"') throw new FormatException("要字符串");
+            var b = new StringBuilder();
+            for (i++; ; i++)
+            {
+                if (i >= s.Length) throw new FormatException("字符串没闭合");
+                char c = s[i];
+                if (c == '"') { i++; return b.ToString(); }
+                if (c != '\\') { b.Append(c); continue; }
+                char e = s[++i];
+                switch (e)
+                {
+                    case '"': case '\\': case '/': b.Append(e); break;
+                    case 'b': b.Append('\b'); break;
+                    case 'f': b.Append('\f'); break;
+                    case 'n': b.Append('\n'); break;
+                    case 'r': b.Append('\r'); break;
+                    case 't': b.Append('\t'); break;
+                    case 'u': b.Append((char)Convert.ToInt32(s.Substring(i + 1, 4), 16)); i += 4; break;
+                    default: throw new FormatException("转义 \\" + e);
+                }
+            }
+        }
+
+        /// <summary>Python json.dumps(ensure_ascii=False) 的字符串：只转 " \ 和控制字符（\b \f \n \r \t 用短写，其余 \u00xx 小写）。</summary>
+        static string PyStr(string v)
+        {
+            var b = new StringBuilder(v.Length + 2).Append('"');
+            foreach (char c in v)
+            {
+                switch (c)
+                {
+                    case '"': b.Append("\\\""); break;
+                    case '\\': b.Append("\\\\"); break;
+                    case '\b': b.Append("\\b"); break;
+                    case '\f': b.Append("\\f"); break;
+                    case '\n': b.Append("\\n"); break;
+                    case '\r': b.Append("\\r"); break;
+                    case '\t': b.Append("\\t"); break;
+                    default: if (c < 0x20) b.Append("\\u").Append(((int)c).ToString("x4")); else b.Append(c); break;
+                }
+            }
+            return b.Append('"').ToString();
+        }
+
+        /// <summary>Python repr(float)：读回来还是这个数的最短十进制，同样位数里取离真值近的。
+        /// 不能用 .NET Framework 的 ToString("E15") 试位数：它的 16 位是从自己的 17 位再四舍五入（第 17 位是 5 就可能进错），
+        /// 次正规数更乱——4 万个随机数里 3686 个和 Python 不同（771802.6561826325 写成 …26），向导求出的档案节哈希对不上被拒收。
+        /// 这里把 double 精确展开成十进制（尾数 × 2^e 是有限小数），读回判定也按精确的舍入区间算，不靠 double.Parse。</summary>
+        internal static string PyRepr(double d)
+        {
+            if (d == 0) return 1 / d < 0 ? "-0.0" : "0.0";
+            bool neg = d < 0;
+            Tuple<string, int> x;
+            Func<Tuple<string, int>, bool> inside = RoundTrip(BitConverter.DoubleToInt64Bits(d) & long.MaxValue, out x);
+            Tuple<string, int> best = x;
+            for (int k = 1; k < x.Item1.Length; k++)
+            {
+                // 截到 k 位的两个候选（往下截、往上进一位）；都在区间里取四舍六入五成双的那个（离真值近），只有一个就取它
+                var down = Tuple.Create(x.Item1.Substring(0, k).TrimEnd('0'), x.Item2);
+                var up = Inc(x.Item1.Substring(0, k), x.Item2);
+                char next = x.Item1[k];
+                bool roundUp = next > '5' || next == '5' && (x.Item1.Length > k + 1 || (x.Item1[k - 1] - '0') % 2 == 1);
+                bool di = down.Item1.Length > 0 && inside(down), ui = inside(up);
+                if (di && ui) { best = roundUp ? up : down; break; }
+                if (di || ui) { best = di ? down : up; break; }
+            }
+            string digits = best.Item1;
+            int decpt = best.Item2;   // 值 = 0.d1d2… × 10^decpt
+            string r;
+            if (decpt <= -4 || decpt > 16)
+            {
+                int p10 = decpt - 1;
+                r = digits.Substring(0, 1) + (digits.Length > 1 ? "." + digits.Substring(1) : "") + "e" + (p10 < 0 ? "-" : "+") + Math.Abs(p10).ToString("00", CultureInfo.InvariantCulture);
+            }
+            else if (decpt <= 0) r = "0." + new string('0', -decpt) + digits;
+            else if (decpt < digits.Length) r = digits.Substring(0, decpt) + "." + digits.Substring(decpt);
+            else r = digits + new string('0', decpt - digits.Length) + ".0";
+            return neg ? "-" + r : r;
+        }
+
+        /// <summary>正的有限 double（按位给）的精确十进制 x，和「这个十进制读回来是不是它」的判定：舍入区间上下各半个间距，
+        /// 2 的整次幂下面的间距只有一半，正好落在端点时尾数是偶数才读回成它（就近取偶）。</summary>
+        static Func<Tuple<string, int>, bool> RoundTrip(long bits, out Tuple<string, int> x)
+        {
+            int be = (int)(bits >> 52);
+            ulong m = (ulong)(bits & ((1L << 52) - 1));
+            int e2 = be == 0 ? -1074 : be - 1075;
+            if (be != 0) m |= 1UL << 52;
+            x = Exact(m, e2);
+            var hi = Exact(2 * m + 1, e2 - 1);
+            var lo = m == 1UL << 52 && be > 1 ? Exact(4 * m - 1, e2 - 2) : Exact(2 * m - 1, e2 - 1);
+            bool even = (m & 1) == 0;
+            return c => { int a = Cmp(c, lo), b = Cmp(c, hi); return (a > 0 || a == 0 && even) && (b < 0 || b == 0 && even); };
+        }
+
+        /// <summary>JSON 浮点 → double，同 Python float()（就近取偶）。.NET Framework 的 double.Parse 读次正规数会差一个 ulp
+        /// （3.4e-310 读偏，再写回成 3.39999999999997e-310）：先用它粗读，再在前后 8 个 ulp 里找舍入区间包住这个十进制的那个。</summary>
+        internal static double ParseExact(string tok)
+        {
+            double d0;
+            if (!double.TryParse(tok, NumberStyles.Float, CultureInfo.InvariantCulture, out d0) || double.IsInfinity(d0)) throw new FormatException("浮点 " + tok);
+            if (d0 == 0) return d0;   // shortcut: 小于最小次正规数一半的才读成 0；正好在 2.5e-324 附近的读法没核对（档案里不会有）
+            string t = tok.TrimStart('-', '+');
+            int ei = t.IndexOfAny(new[] { 'e', 'E' });
+            string mant = ei < 0 ? t : t.Substring(0, ei);
+            int dot = mant.IndexOf('.');
+            string ip = dot < 0 ? mant : mant.Substring(0, dot), all = ip + (dot < 0 ? "" : mant.Substring(dot + 1));
+            int decpt = ip.Length + (ei < 0 ? 0 : int.Parse(t.Substring(ei + 1), NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture));
+            int lead = 0;
+            while (lead < all.Length - 1 && all[lead] == '0') lead++;
+            var x = Tuple.Create(all.Substring(lead).TrimEnd('0'), decpt - lead);
+            long b0 = BitConverter.DoubleToInt64Bits(d0) & long.MaxValue;
+            for (int k = 0; k <= 8; k++)
+                foreach (long b in k == 0 ? new[] { b0 } : new[] { b0 - k, b0 + k })
+                {
+                    Tuple<string, int> unused;
+                    if (b >= 1 && b < 0x7FF0000000000000L && RoundTrip(b, out unused)(x)) return (d0 < 0 ? -1 : 1) * BitConverter.Int64BitsToDouble(b);
+                }
+            return d0;
+        }
+
+        /// <summary>m × 2^e2 的精确十进制：(数字串，去掉末尾的 0；decpt)，值 = 0.数字串 × 10^decpt。大整数按 10^9 一节存（最多约 85 节）。</summary>
+        static Tuple<string, int> Exact(ulong m, int e2)
+        {
+            const uint B = 1000000000;
+            var a = new List<uint> { (uint)(m % B), (uint)(m / B % B), (uint)(m / B / B) };
+            Action<uint> mul = f =>
+            {
+                ulong carry = 0;
+                for (int i = 0; i < a.Count; i++) { ulong p = (ulong)a[i] * f + carry; a[i] = (uint)(p % B); carry = p / B; }
+                for (; carry > 0; carry /= B) a.Add((uint)(carry % B));
+            };
+            for (int k = e2; k > 0; k -= 30) mul(1u << Math.Min(30, k));
+            for (int k = -e2; k > 0; k -= 13) mul((uint)Math.Pow(5, Math.Min(13, k)));   // m / 2^n = m × 5^n / 10^n；5^13 < 2^32
+            int top = a.Count - 1;
+            while (top > 0 && a[top] == 0) top--;
+            var sb = new StringBuilder(a[top].ToString(CultureInfo.InvariantCulture));
+            for (int i = top - 1; i >= 0; i--) sb.Append(a[i].ToString("D9", CultureInfo.InvariantCulture));
+            string s = sb.ToString();
+            return Tuple.Create(s.TrimEnd('0'), s.Length + Math.Min(0, e2));
+        }
+
+        /// <summary>两个正的 0.数字串 × 10^decpt 比大小。</summary>
+        static int Cmp(Tuple<string, int> a, Tuple<string, int> b)
+        {
+            if (a.Item2 != b.Item2) return a.Item2.CompareTo(b.Item2);
+            for (int i = 0; i < Math.Max(a.Item1.Length, b.Item1.Length); i++)
+            {
+                char x = i < a.Item1.Length ? a.Item1[i] : '0', y = i < b.Item1.Length ? b.Item1[i] : '0';
+                if (x != y) return x.CompareTo(y);
+            }
+            return 0;
+        }
+
+        /// <summary>数字串末位加 1（99 → 100 时 decpt 进一位），去掉末尾的 0。</summary>
+        static Tuple<string, int> Inc(string s, int decpt)
+        {
+            char[] c = s.ToCharArray();
+            int i = c.Length - 1;
+            for (; i >= 0 && c[i] == '9'; i--) c[i] = '0';
+            if (i >= 0) { c[i]++; return Tuple.Create(new string(c).TrimEnd('0'), decpt); }
+            return Tuple.Create("1", decpt + 1);
         }
 
         // ---------------- 读 + 结构校验（Schema 用到的关键字：required、additionalProperties、const、enum、类型、下限）+ 语义校验 ----------------
@@ -248,7 +526,7 @@ namespace UndtSim
                 SystemId = Str(sy, "system", "system_id", errs);
                 SystemSha = Sha(sy, "system", "sha256", errs);
                 SysStatus = Str(sy, "system", "status", errs, Statuses);
-                ReadAcquisition(Group(sy, "acquisition", Required["system.acquisition"], errs, null, true, "system.acquisition"), errs);
+                ReadAcquisition(Group(sy, "acquisition", Required["system.acquisition"], errs, new[] { "first_element" }, true, "system.acquisition"), errs);
                 ReadChain(Group(sy, "chain_response", Required["system.chain_response"], errs, null, true, "system.chain_response"), errs);
 
                 var ns = Group(sy, "noise", Required["system.noise"], errs, new[] { "equiv_gain_db" }, true, "system.noise");
@@ -270,7 +548,7 @@ namespace UndtSim
                     Group(ns, "p_rand_img_single", new[] { "value", "unit", "operator", "roi_m", "status" }, errs, null, false, "system.noise.p_rand_img_single");
                 }
 
-                var ar = Group(sy, "amplitude_reference", Required["system.amplitude_reference"], errs, new[] { "material_id", "feature" }, true, "system.amplitude_reference");
+                var ar = Group(sy, "amplitude_reference", Required["system.amplitude_reference"], errs, new[] { "material_id", "feature", "attenuation" }, true, "system.amplitude_reference");
                 if (ar != null)
                 {
                     Str(ar, "system.amplitude_reference", "unit", errs, "adc_count_at_ref_gain");
@@ -658,7 +936,8 @@ namespace UndtSim
             for (int k = 0; k < s.Flaws.Count; k++)
             {
                 WeldFlaw f = s.Flaws[k];
-                if (!f.InSection(s.Y)) continue;
+                // 按内核实际参与正演的缺陷判（engine.cpp prepare：点状的气孔 / 平底孔不在截面里也参与，离面按出平面因子衰减），不只看截面里的
+                if (!f.On || !(f.Point || f.InSection(s.Y))) continue;
                 if (!p.FlawTypes.Contains(f.Type))
                 {
                     c.Extrapolated = true;
@@ -672,6 +951,8 @@ namespace UndtSim
                     note(1, "外推：" + f.Id + " 直径 " + Mm(dia) + " mm 小于已验证的最小孔径 " + Mm(p.FlawSize[0] * 1e3) + " mm", WeldSetup.StageFlaws, k);
                 }
                 double[] pa = PathAngle(s, f.X, f.Z);
+                // 离面点状缺陷：单程声程加上出平面距离 dy（√(L² + dy²)；楔块里那段也离面，这里按工件里的声程近似）
+                if (f.Point) { double dy = s.Y - f.Y0; pa[0] = 2 * Math.Sqrt(pa[0] * pa[0] / 4 + dy * dy); }
                 if (pa[0] < p.PathM[0] * 1e3 - 1e-6 || pa[0] > p.PathM[1] * 1e3 + 1e-6)
                 {
                     c.Extrapolated = true;   // 验证范围 = 实测采集窗和反射体覆盖的深度：用深窗数据仿真浅层（或反过来）就是这一条
