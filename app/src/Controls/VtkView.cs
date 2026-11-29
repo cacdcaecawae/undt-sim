@@ -1,13 +1,21 @@
 // 可选 VTK 渲染（预编译的 utsim3d.dll + VTK 运行库，手动放在仓库根 ext\vtk\，不入库）：Scene3D 有它时用它画，没有时用 WPF。
-// 场景数据还是 Scene3D 那套 WPF 网格（Model3D），这里拆成顶点 / 三角形 / 颜色 / 贴图数组交给 DLL；
-// VTK 的子窗口对鼠标透明（WM_NCHITTEST 回 HTTRANSPARENT），鼠标落到下面的面板上，旋转、平移、缩放还是 Scene3D 自己算相机。
+// 场景数据还是 Scene3D 那套 WPF 网格（Model3D），这里拆成顶点 / 三角形 / 颜色 / 贴图数组交给 DLL。
+// 画面走普通窗口绘制：VTK 的 OpenGL 子窗口一直藏着，只在里面渲染；每帧读回（ut3d_snapshot）成位图，三维面板在 WM_PAINT 里贴上去。
+// 原来直接显示 OpenGL 子窗口：显卡驱动把它当单独一层合成，和窗口其余部分不同步——拉窗边时三维跟不上、发抖，开整窗双缓冲（WS_EX_COMPOSITED）时狂闪。
+// 读回的代价（RTX 4070，含渲染）：381×513 一帧 4.1 ms，1888×693 一帧 9.8 ms。藏着的窗口照样渲染：和显示时逐像素一样（0 个像素不同，改大小后也是）。
+// 鼠标直接落在三维面板上（子窗口藏着），旋转、平移、缩放还是 Scene3D 自己算相机。
 using System;
+using System.Drawing;
+using System.Drawing.Imaging;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
-using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Media.Media3D;
+using Color = System.Windows.Media.Color;
+using SolidColorBrush = System.Windows.Media.SolidColorBrush;
+using ImageBrush = System.Windows.Media.ImageBrush;
+using PixelFormats = System.Windows.Media.PixelFormats;
 
 namespace UndtSim
 {
@@ -16,14 +24,12 @@ namespace UndtSim
         [DllImport("kernel32", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool SetDllDirectory(string dir);
         [DllImport("kernel32", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr LoadLibrary(string path);
         [DllImport("user32")] static extern bool IsWindowVisible(IntPtr hwnd);
-        [DllImport("user32")] static extern bool ValidateRect(IntPtr hwnd, IntPtr rect);
-        [DllImport("user32")] static extern bool GetUpdateRect(IntPtr hwnd, IntPtr rect, bool erase);
+        [DllImport("user32")] static extern bool ShowWindow(IntPtr hwnd, int cmd);
         [DllImport("user32")] static extern bool GetClientRect(IntPtr hwnd, out Rect r);
         [StructLayout(LayoutKind.Sequential)] struct Rect { public int L, T, R, B; }
         [DllImport("utsim3d.dll")] static extern IntPtr ut3d_create(IntPtr parent, int w, int h, int samples, double[] bottom, double[] top);
         [DllImport("utsim3d.dll")] static extern IntPtr ut3d_hwnd(IntPtr v);
         [DllImport("utsim3d.dll")] static extern void ut3d_resize(IntPtr v, int w, int h);
-        [DllImport("utsim3d.dll")] static extern void ut3d_render(IntPtr v);
         [DllImport("utsim3d.dll")] static extern void ut3d_clear(IntPtr v, int layer);
         [DllImport("utsim3d.dll")] static extern void ut3d_mesh(IntPtr v, int layer, double[] xyz, int npts, int[] tri, int ntri, double[] nrm,
             double r, double g, double b, double a, double[] uv, byte[] rgba, int tw, int th);
@@ -45,10 +51,6 @@ namespace UndtSim
             }
         }
         static bool? loaded;
-        static int live;   // 现有几个 VTK 窗口：DLL 装上了但显卡不支持、退回 WPF 的，照样能开整窗双缓冲
-
-        /// <summary>有 VTK 窗口（硬件 OpenGL 子窗口）在用：这时窗口不能开 WS_EX_COMPOSITED（GDI 离屏合成和 OpenGL 的 SwapBuffers 打架，三维狂闪）。</summary>
-        public static bool Active { get { return live > 0; } }
 
         /// <summary>DLL 只加载一次；没装（ext\vtk 没有）、加载失败、或环境变量 UNDT_RENDERER=wpf 时返回 false，三维用 WPF。</summary>
         public static bool Load()
@@ -66,9 +68,11 @@ namespace UndtSim
         }
 
         IntPtr v;
-        readonly PassThrough pass;
+        readonly IntPtr gl;          // VTK 的 OpenGL 子窗口（藏着）
         readonly Control host;
-        bool queued, dirty;
+        bool dirty = true;
+        byte[] rgba;
+        Bitmap frame;                // 最近一帧（面板 WM_PAINT 贴它）
 
         /// <summary>显卡和 OpenGL（「NVIDIA GeForce … | 4.5.0 …」），测试和日志用。</summary>
         public string Renderer { get; private set; }
@@ -77,9 +81,8 @@ namespace UndtSim
         {
             this.v = v;
             this.host = host;
-            pass = new PassThrough(this);
-            pass.AssignHandle(ut3d_hwnd(v));
-            live++;
+            gl = ut3d_hwnd(v);
+            ShowWindow(gl, 0);   // SW_HIDE
             var buf = new byte[8192];
             int n = ut3d_info(v, buf, buf.Length);
             Renderer = "";
@@ -96,45 +99,59 @@ namespace UndtSim
             return p == IntPtr.Zero ? null : new VtkView(p, host);
         }
 
-        /// <summary>要重画：排到这一轮消息处理完再画一帧。一次改动里换几层、改几次大小只画一次；原来每次当场画，
-        /// 改参数时屏幕上会出现只换了一半的几帧，收起 / 展开各块时按中间的大小画出来（三维挤在一角、旁边空白）。</summary>
+        /// <summary>要重画：标脏、让面板重画。一次改动里换几层、改几次相机只画一帧（WM_PAINT 合并）；面板藏着时不画，显示出来时画；
+        /// 排版时（WM_SETREDRAW 关着）等排完那次整窗重画，按最终大小画。</summary>
         public void Render()
         {
             if (v == IntPtr.Zero) return;
             dirty = true;
-            if (queued) return;
-            if (!host.IsHandleCreated) { Flush(); return; }
-            queued = true;
-            // 窗口自己有待画的区域（排完版整窗重画、刚显示出来）：WM_PAINT 紧跟着来、在那儿画，这里再画就是同一帧画两遍。
-            // 藏着（三维收起，放大截面时先挤了一下三维再收起）：不画中间那个大小，留着 dirty，显示出来时 WM_PAINT 画
-            host.BeginInvoke((Action)(() => { queued = false; if (v != IntPtr.Zero && IsWindowVisible(pass.Handle) && !GetUpdateRect(pass.Handle, IntPtr.Zero, false)) Flush(); }));
+            host.Invalidate();
         }
 
-        /// <summary>有没画的马上画（窗口要重画时、测试量耗时用）。</summary>
+        /// <summary>面板的 WM_PAINT：有没画的先按现在的大小画，再贴这一帧。</summary>
+        public void Paint(Graphics g)
+        {
+            Flush();
+            if (frame != null) g.DrawImageUnscaled(frame, 0, 0);
+        }
+
+        /// <summary>有没画的马上画进位图（不上屏，上屏是面板的 WM_PAINT）。</summary>
         public void Flush()
         {
-            if (!dirty || v == IntPtr.Zero) return;
+            System.Drawing.Size s = WindowSize;
+            if (!dirty || v == IntPtr.Zero || s.Width < 1 || s.Height < 1) return;
             dirty = false;
+            if (frame == null || frame.Size != s)
+            {
+                if (frame != null) frame.Dispose();
+                frame = new Bitmap(s.Width, s.Height, PixelFormat.Format32bppPArgb);
+                rgba = new byte[s.Width * s.Height * 4];
+            }
             Renders++;
-            ut3d_render(v);
-            RenderedSize = WindowSize;
+            if (ut3d_snapshot(v, rgba, s.Width, s.Height) != 0) return;
+            for (int i = 0; i < rgba.Length; i += 4) { byte t = rgba[i]; rgba[i] = rgba[i + 2]; rgba[i + 2] = t; rgba[i + 3] = 255; }   // RGBA → BGRA，不透明
+            BitmapData bd = frame.LockBits(new Rectangle(0, 0, s.Width, s.Height), ImageLockMode.WriteOnly, frame.PixelFormat);
+            Marshal.Copy(rgba, 0, bd.Scan0, rgba.Length);
+            frame.UnlockBits(bd);
+            RenderedSize = s;
         }
 
         /// <summary>画了几帧（测试看改一次布局 / 参数是不是只画一次）。</summary>
         public int Renders { get; private set; }
         /// <summary>VTK 窗口现在多大、最近一帧是按多大画的（测试看改完布局画的是不是最终大小）。</summary>
-        public System.Drawing.Size WindowSize { get { Rect r; return v != IntPtr.Zero && GetClientRect(pass.Handle, out r) ? new System.Drawing.Size(r.R - r.L, r.B - r.T) : System.Drawing.Size.Empty; } }
+        public System.Drawing.Size WindowSize { get { Rect r; return v != IntPtr.Zero && GetClientRect(gl, out r) ? new System.Drawing.Size(r.R - r.L, r.B - r.T) : System.Drawing.Size.Empty; } }
         public System.Drawing.Size RenderedSize { get; private set; }
+        /// <summary>OpenGL 子窗口是不是藏着（测试核对：三维只走普通窗口绘制）。</summary>
+        public bool GlHidden { get { return !IsWindowVisible(gl); } }
 
         public void Resize(int w, int h)
         {
             if (v == IntPtr.Zero || w <= 0 || h <= 0) return;
             ut3d_resize(v, w, h);
             dirty = true;
-            // 批量排版（WM_SETREDRAW 关着，窗口暂时不可见）：只记下，排完那次整窗重画的 WM_PAINT 画一帧。
-            // 拉窗边：当场画完（等 WM_PAINT 的话 DWM 可能先合成一帧，新露出来的那块是黑的），再把改大小带来的待画区域清掉，免得紧跟着的 WM_PAINT 又画一遍
-            if (host.IsHandleCreated && IsWindowVisible(host.Handle)) { Flush(); ValidateRect(pass.Handle, IntPtr.Zero); }
-            else Render();
+            host.Invalidate();
+            // 拉窗边：这一步当场按新大小画完贴上，和窗口别的部分同一步上屏。批量排版（WM_SETREDRAW 关着，窗口暂时不可见）时不画，排完那次整窗重画再画
+            if (host.IsHandleCreated && IsWindowVisible(host.Handle)) host.Update();
         }
         public void Show(int layer, bool show) { ut3d_show(v, layer, show ? 1 : 0); }
 
@@ -180,7 +197,7 @@ namespace UndtSim
             }
             double r = 0.7, g = 0.7, b = 0.7, a = 1;
             double[] uv = null;
-            byte[] rgba = null;
+            byte[] px2 = null;
             int tw = 0, th = 0;
             var dm = gm.Material as DiffuseMaterial;
             var solid = dm != null ? dm.Brush as SolidColorBrush : null;
@@ -192,27 +209,27 @@ namespace UndtSim
                 tw = src.PixelWidth; th = src.PixelHeight;
                 var px = new byte[tw * th * 4];
                 src.CopyPixels(px, tw * 4, 0);
-                rgba = new byte[px.Length];
+                px2 = new byte[px.Length];
                 for (int i = 0; i < px.Length; i += 4)   // 预乘的 BGRA → 不预乘的 RGBA
                 {
                     int al = px[i + 3];
                     if (al == 0) continue;
-                    rgba[i] = (byte)Math.Min(255, px[i + 2] * 255 / al); rgba[i + 1] = (byte)Math.Min(255, px[i + 1] * 255 / al); rgba[i + 2] = (byte)Math.Min(255, px[i] * 255 / al); rgba[i + 3] = (byte)al;
+                    px2[i] = (byte)Math.Min(255, px[i + 2] * 255 / al); px2[i + 1] = (byte)Math.Min(255, px[i + 1] * 255 / al); px2[i + 2] = (byte)Math.Min(255, px[i] * 255 / al); px2[i + 3] = (byte)al;
                 }
                 uv = new double[n * 2];
                 for (int i = 0; i < n; i++) { System.Windows.Point t = mesh.TextureCoordinates[i]; uv[2 * i] = t.X; uv[2 * i + 1] = t.Y; }
             }
-            ut3d_mesh(v, layer, xyz, n, tri, tri.Length / 3, nrm, r, g, b, a, uv, rgba, tw, th);
+            ut3d_mesh(v, layer, xyz, n, tri, tri.Length / 3, nrm, r, g, b, a, uv, px2, tw, th);
         }
 
-        public System.Drawing.Bitmap Snapshot(int w, int h)
+        public Bitmap Snapshot(int w, int h)
         {
-            var rgba = new byte[w * h * 4];
-            var bmp = new System.Drawing.Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
-            if (ut3d_snapshot(v, rgba, w, h) != 0) return bmp;
-            for (int i = 0; i < rgba.Length; i += 4) { byte t = rgba[i]; rgba[i] = rgba[i + 2]; rgba[i + 2] = t; rgba[i + 3] = 255; }   // RGBA → BGRA
-            var bd = bmp.LockBits(new System.Drawing.Rectangle(0, 0, w, h), System.Drawing.Imaging.ImageLockMode.WriteOnly, bmp.PixelFormat);
-            Marshal.Copy(rgba, 0, bd.Scan0, rgba.Length);
+            var buf = new byte[w * h * 4];
+            var bmp = new Bitmap(w, h, PixelFormat.Format32bppArgb);
+            if (ut3d_snapshot(v, buf, w, h) != 0) return bmp;
+            for (int i = 0; i < buf.Length; i += 4) { byte t = buf[i]; buf[i] = buf[i + 2]; buf[i + 2] = t; buf[i + 3] = 255; }   // RGBA → BGRA
+            var bd = bmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.WriteOnly, bmp.PixelFormat);
+            Marshal.Copy(buf, 0, bd.Scan0, buf.Length);
             bmp.UnlockBits(bd);
             return bmp;
         }
@@ -220,40 +237,9 @@ namespace UndtSim
         public void Dispose()
         {
             if (v == IntPtr.Zero) return;
-            pass.ReleaseHandle();
             ut3d_destroy(v);
             v = IntPtr.Zero;
-            live--;
-        }
-
-        /// <summary>挂在 VTK 子窗口上：对鼠标透明（鼠标消息给下面的面板）；滚轮转给面板；要重画时直接渲染一帧。</summary>
-        sealed class PassThrough : NativeWindow
-        {
-            [StructLayout(LayoutKind.Sequential)] struct PAINTSTRUCT { public IntPtr hdc; public int fErase; public int l, t, r, b; public int fRestore, fIncUpdate; [MarshalAs(UnmanagedType.ByValArray, SizeConst = 32)] public byte[] rgbReserved; }
-            [DllImport("user32")] static extern IntPtr BeginPaint(IntPtr hwnd, out PAINTSTRUCT ps);
-            [DllImport("user32")] static extern bool EndPaint(IntPtr hwnd, ref PAINTSTRUCT ps);
-            [DllImport("user32")] static extern IntPtr GetParent(IntPtr hwnd);
-            [DllImport("user32")] static extern IntPtr SendMessage(IntPtr hwnd, int msg, IntPtr w, IntPtr l);
-            readonly VtkView owner;
-            public PassThrough(VtkView owner) { this.owner = owner; }
-
-            protected override void WndProc(ref Message m)
-            {
-                switch (m.Msg)
-                {
-                    case 0x0084: m.Result = (IntPtr)(-1); return;                                   // WM_NCHITTEST → HTTRANSPARENT
-                    case 0x020A: m.Result = SendMessage(GetParent(m.HWnd), m.Msg, m.WParam, m.LParam); return;   // WM_MOUSEWHEEL
-                    case 0x0014: m.Result = (IntPtr)1; return;                                      // WM_ERASEBKGND：不擦，免得闪
-                    case 0x000F:                                                                    // WM_PAINT
-                        PAINTSTRUCT ps;
-                        BeginPaint(m.HWnd, out ps);
-                        EndPaint(m.HWnd, ref ps);
-                        owner.dirty = true;
-                        owner.Flush();   // 窗口要内容了（排完版、整窗重画时）：当场画，不排队
-                        return;
-                }
-                base.WndProc(ref m);
-            }
+            if (frame != null) { frame.Dispose(); frame = null; }
         }
     }
 }

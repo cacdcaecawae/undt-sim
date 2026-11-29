@@ -1458,12 +1458,11 @@ class UiSmokeTest
         await Idle(f);
     }
 
-    [System.Runtime.InteropServices.DllImport("user32.dll")] static extern int GetWindowLong(IntPtr h, int index);
 
-    // 三维改布局不闪：VTK（默认）时整窗不开 WS_EX_COMPOSITED（GDI 离屏合成和 OpenGL 的 SwapBuffers 打架），VTK 子窗口往上整条父链都带 WS_CLIPCHILDREN（底色不刷到三维上）；
-    // 拖截面 | 三维分隔条、拖模型树分隔条、拖抽屉上沿、收起 / 展开模型树和属性面板、抽屉收起 / 展开、放大 / 还原、三维开关、切小图墙 ——
-    // 每一下三维只画一帧（排完版整窗重画那一次：不画中间大小、不画两遍），画的就是最终大小（面板 = VTK 窗口 = 那一帧的大小）。
-    // WPF（UNDT_RENDERER=wpf 或没有 ext\vtk）：拖分隔条时照旧整窗双缓冲，松手关掉
+    // 三维改布局不闪、拉窗边不抖：VTK（默认）的 OpenGL 子窗口藏着，三维面板在 WM_PAINT 里贴 VTK 读回的那一帧（和窗口其余部分同一次上屏）；
+    // 拖分隔条、拉窗边时和 WPF 一样开整窗双缓冲，松手关掉。拖截面 | 三维分隔条、拖模型树分隔条、拖抽屉上沿、收起 / 展开模型树和属性面板、抽屉收起 / 展开、
+    // 放大 / 还原、三维开关、切小图墙 —— 每一下三维只画一帧（排完版整窗重画那一次：不画中间大小、不画两遍），画的就是最终大小（面板 = VTK 窗口 = 那一帧的大小）；
+    // 拉窗边每一步改完大小当场画好（不等下一轮消息，屏上不会先出旧的一帧）。
     static async Task WeldVtk(WeldForm f, bool live)
     {
         for (int t = 0; t < 60 && (f.engine.Busy || live && f.stale); t++) await Task.Delay(100);
@@ -1473,12 +1472,20 @@ class UiSmokeTest
         {
             f.viewSplit.DragForTest(-20, 2, () => smooth |= Ios.IsSmooth(f));
             f.viewSplit.DragForTest(20, 2);
-            Check(smooth && !Ios.IsSmooth(f) && !VtkView.Active, "WPF 三维（" + sc.Backend + "）：拖分隔条时照旧整窗双缓冲，松手关掉");
+            Check(smooth && !Ios.IsSmooth(f), "WPF 三维（" + sc.Backend + "）：拖分隔条时照旧整窗双缓冲，松手关掉");
             Console.WriteLine("三维用 WPF：拖分隔条时整窗双缓冲" + (smooth ? "开着" : "没开") + "，松手" + (Ios.IsSmooth(f) ? "没关" : "关掉"));
             return;
         }
-        for (Control c = sc.VtkHostControl; c != null; c = c.Parent)
-            Check((GetWindowLong(c.Handle, -16) & 0x02000000) != 0, "VTK 子窗口往上的父链都带 WS_CLIPCHILDREN：" + c.GetType().Name);
+        Control vh = sc.VtkHostControl;
+        int same = 0, all = 0;
+        using (var a = new Bitmap(vh.Width, vh.Height))
+        using (Bitmap b = sc.Snapshot())
+        {
+            vh.DrawToBitmap(a, new Rectangle(0, 0, vh.Width, vh.Height));   // WM_PRINT 走面板自己的 OnPaint
+            for (int y = 0; y < a.Height; y += 3)
+                for (int x = 0; x < a.Width; x += 3) { all++; Color p = a.GetPixel(x, y), q = b.GetPixel(x, y); if (Math.Abs(p.R - q.R) <= 2 && Math.Abs(p.G - q.G) <= 2 && Math.Abs(p.B - q.B) <= 2) same++; }
+        }
+        Check(sc.GlHidden && same == all, "VTK 三维走普通窗口绘制：OpenGL 子窗口藏着，面板贴的和 VTK 现画的一帧逐点一样（" + same + " / " + all + "）");
         int steps = 0;
         Func<string, int, Action, Task> one = async (what, want, act) =>
         {
@@ -1499,8 +1506,24 @@ class UiSmokeTest
         await one("拖回去", 4, () => f.cols.DragForTest(-40, 4));
         await one("拖抽屉上沿 4 步", 4, () => f.drawer.ResizeForTest(40, 4));
         await one("拖回去", 4, () => f.drawer.ResizeForTest(-40, 4));
-        Check(!smooth && f.viewSplit.SplitterDistance == d0 && f.cols.SplitterDistance == c0 && f.drawer.Height == h0,
-            "拖的全程没开整窗双缓冲，拖回去布局照旧：" + f.viewSplit.SplitterDistance + "/" + d0 + " " + f.cols.SplitterDistance + "/" + c0 + " " + f.drawer.Height + "/" + h0);
+        Check(smooth && f.viewSplit.SplitterDistance == d0 && f.cols.SplitterDistance == c0 && f.drawer.Height == h0,
+            "拖的时候开整窗双缓冲（和 WPF 一样），拖回去布局照旧：" + f.viewSplit.SplitterDistance + "/" + d0 + " " + f.cols.SplitterDistance + "/" + c0 + " " + f.drawer.Height + "/" + h0);
+        // 拉窗边（系统拖动循环 WM_ENTERSIZEMOVE … WM_EXITSIZEMOVE，这里不用鼠标、直接改大小）：整窗双缓冲开着；每一步改完大小就已经按新大小画好贴上、只画一帧
+        for (int t = 0, last = -1; t < 30 && sc.Renders != last; t++) { last = sc.Renders; await Task.Delay(100); }
+        Size keep = f.Size;
+        var lag = new System.Collections.Generic.List<string>();
+        SendMessage(f.Handle, 0x0231, IntPtr.Zero, IntPtr.Zero);
+        bool sizing = Ios.IsSmooth(f);
+        foreach (Size st in new[] { new Size(9, 0), new Size(9, 0), new Size(9, 7), new Size(-9, 0), new Size(-9, -7), new Size(-9, 0) })
+        {
+            int r0 = sc.Renders;
+            f.Size = new Size(f.Width + st.Width, f.Height + st.Height);
+            Size[] z = sc.VtkSizes;
+            if (sc.Renders - r0 != 1 || z[0] != z[1] || z[1] != z[2]) lag.Add((sc.Renders - r0) + " 帧，面板 / VTK 窗口 / 那一帧 " + string.Join(" / ", z.Select(s => s.Width + "×" + s.Height)));
+        }
+        SendMessage(f.Handle, 0x0232, IntPtr.Zero, IntPtr.Zero);
+        Check(sizing && lag.Count == 0 && !Ios.IsSmooth(f) && f.Size == keep, "VTK 拉窗边 6 步：整窗双缓冲开着，每一步改完大小当场按新大小画好一帧：" + string.Join("；", lag));
+        steps++;
         await one("模型树 ‹ 收成图标条", 1, () => f.tree.Fold.PerformClick());
         await one("模型树 › 展开", 1, () => f.tree.Fold.PerformClick());
         await one("属性面板 ‹ 收起", 1, () => f.propFold.PerformClick());

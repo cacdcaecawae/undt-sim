@@ -23,12 +23,10 @@ namespace UndtSim
         [StructLayout(LayoutKind.Sequential)] struct Margins { public int L, R, T, B; }
 
         /// <summary>拖分隔条、拉窗口边时整个窗口双缓冲（WS_EX_COMPOSITED）：子控件全画好再一起上屏，不闪、不出现画到一半的撕裂。
-        /// 只在拖的时候开：开着时任何一块重画都要把叠在一起的控件全画一遍，拖光标就慢了；VTK（硬件 OpenGL 子窗口）激活时不能开，
-        /// 否则 GDI 离屏合成会和 OpenGL SwapBuffers 打架导致三维剧烈闪烁。</summary>
+        /// 只在拖的时候开：开着时任何一块重画都要把叠在一起的控件全画一遍，拖光标就慢了。VTK 三维也一样开（它的画面是面板自己贴的位图，见 VtkView）。</summary>
         public static void Smooth(Form f, bool on)
         {
             if (f == null || !f.IsHandleCreated) return;
-            if (on && VtkView.Active) return;
             int ex = GetWindowLong(f.Handle, -20);   // GWL_EXSTYLE
             int want = on ? ex | 0x02000000 : ex & ~0x02000000;
             if (want == ex) return;

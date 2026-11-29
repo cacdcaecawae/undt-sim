@@ -112,12 +112,12 @@ namespace UndtSim
                     BeginInvoke((Action)(() => { var h = vhost; vhost = null; Controls.Remove(h); h.Dispose(); BuildWpf(); UpdateCamera(); }));
                     return;
                 }
-                vhost.HasVtk = true;
+                vhost.View = vtk;
                 vhost.ApplyRound();
                 for (int i = 0; i < layers.Length; i++) { if (contents[i] != null) vtk.SetLayer(i, contents[i]); vtk.Show(i, shown[i]); }
                 UpdateCamera();
             };
-            vhost.HandleDestroyed += (s, e) => { vhost.HasVtk = false; if (vtk != null) { vtk.Dispose(); vtk = null; } };
+            vhost.HandleDestroyed += (s, e) => { vhost.View = null; if (vtk != null) { vtk.Dispose(); vtk = null; } };
             vhost.Resize += (s, e) =>
             {
                 var r = vhost.ClientRectangle;
@@ -165,10 +165,10 @@ namespace UndtSim
         /// <summary>现在用的渲染（测试、日志用）：「VTK：显卡 | OpenGL 版本」或「WPF」。</summary>
         public string Backend { get { return vtk != null ? "VTK：" + vtk.Renderer : "WPF"; } }
 
-        /// <summary>VTK 排着没画的马上画（测试量「改完到画好」的耗时）；VTK 画了几帧。</summary>
-        internal void Flush() { if (vtk != null) vtk.Flush(); }
+        /// <summary>VTK 画了几帧；OpenGL 子窗口藏着没有（测试用）。</summary>
         internal int Renders { get { return vtk != null ? vtk.Renders : 0; } }
-        /// <summary>测试用：VTK 子窗口的父面板（查整条父链的 WS_CLIPCHILDREN）；面板、VTK 窗口、最近一帧画的大小（改完布局三者该一样）。没有 VTK 时 null。</summary>
+        internal bool GlHidden { get { return vtk != null && vtk.GlHidden; } }
+        /// <summary>测试用：贴 VTK 画面的三维面板；面板、VTK 窗口、最近一帧画的大小（改完布局三者该一样）。没有 VTK 时 null。</summary>
         internal System.Windows.Forms.Control VtkHostControl { get { return vtk != null ? vhost : null; } }
         internal System.Drawing.Size[] VtkSizes { get { return vtk != null ? new[] { vhost.ClientSize, vtk.WindowSize, vtk.RenderedSize } : null; } }
 
@@ -188,13 +188,13 @@ namespace UndtSim
             }
         }
 
-        /// <summary>VTK 子窗口的父面板：能拿焦点（滚轮），带 WS_CLIPCHILDREN 且不擦背景（VTK 盖满）；圆角用 SetWindowRgn(..., false) 不触发重绘闪白。</summary>
+        /// <summary>三维面板：能拿焦点（滚轮）；有 VTK 时 WM_PAINT 里贴 VTK 读回的那一帧（贴满，不擦背景）；圆角用 SetWindowRgn(..., false) 不触发重绘闪白。</summary>
         sealed class VtkHost : System.Windows.Forms.Panel
         {
             [DllImport("gdi32")] static extern IntPtr CreateRoundRectRgn(int l, int t, int r, int b, int w, int h);
             [DllImport("gdi32")] static extern bool DeleteObject(IntPtr h);
             [DllImport("user32")] static extern int SetWindowRgn(IntPtr hwnd, IntPtr rgn, bool redraw);
-            public bool HasVtk;
+            public VtkView View;
             System.Drawing.Size rounded;
 
             public VtkHost() { SetStyle(System.Windows.Forms.ControlStyles.Selectable, true); TabStop = false; }
@@ -214,8 +214,8 @@ namespace UndtSim
                 if (rgn != IntPtr.Zero && SetWindowRgn(Handle, rgn, false) == 0) DeleteObject(rgn);
             }
 
-            protected override void OnPaintBackground(System.Windows.Forms.PaintEventArgs e) { if (!HasVtk) base.OnPaintBackground(e); }
-            protected override void OnPaint(System.Windows.Forms.PaintEventArgs e) { if (!HasVtk) base.OnPaint(e); }
+            protected override void OnPaintBackground(System.Windows.Forms.PaintEventArgs e) { if (View == null) base.OnPaintBackground(e); }
+            protected override void OnPaint(System.Windows.Forms.PaintEventArgs e) { if (View != null) View.Paint(e.Graphics); else base.OnPaint(e); }
         }
 
         /// <summary>只截程序自己的窗口（不抓屏幕，用户在用电脑时也不会截到别的窗口）：WinForms 部分 DrawToBitmap，
