@@ -14,10 +14,12 @@
 //   configure {probe:{n_el, pitch, width, f0, bw, elevation=0, first_element=0}, point_factor=1|2, voltage_v?, pulse_width_s?}
 //             → 锁定的参数 {probe, point_factor, fs_hz, voltage_v, pulse_width_s, mode:"ctfm", tx_count:1, rectification:"signed"}。
 //             已经配置过时先关发射再换（换 25 MHz 就这样）；失败后算没配置。每个 cycle 要收的阵元数超过设备的 aperture 时报错。
-//   status    → {connected, configured, simulated, hardware, serial, fs_hz, max_points, locked, checks}。checks（没配置时 null）：
-//             tgc_off、averaging_off、raw_rf、ctfm_tx1、rx_aperture、window、high_voltage_v 各一个 {state: confirmed|mismatch|unsupported, value, expected,
+//   status    → {connected, configured, simulated, hardware, serial, fs_hz, max_points, locked, checks, emission_off_pending}。checks（没配置时 null）：
+//             tgc_off、averaging_off、raw_rf、ctfm_tx1、rx_aperture、window、high_voltage_v、gain 各一个 {state: confirmed|mismatch|unsupported, value, expected,
 //             source: readback|setup_file|mock, note}（见 Readback），逐 cycle 的项查全部 cycle。有 mismatch 时 preview / grab 拒采，error 里点名
-//             （源在开发射前查；这里对每一帧再查一道）。
+//             （源在开发射前查；这里对每一帧再查一道）。gain：value / expected = {analog_db, digital_db}；各 cycle 读回不同 = mismatch，
+//             都相同但和设的不同（设备量化）= confirmed、记录读回值（preview / grab 回的 gain_analog_db / gain_digital_db 也是它）。
+//             emission_off_pending = 关发射还没确认（见 stop）。
 //   window    {t_s:[起, 止], margin_s=4e-6, point_factor?} → {start_s, range_s, points, fs_hz, fits, suggest_point_factor}。不碰设备，连接前就能用：
 //             point_factor 不给时用已配置的，再没有就 1；没连接时按 4095 点。
 //   preview   {gain_analog_db, gain_digital_db=0, start_s, range_s, prf_scale=1, element=n_el/2, gate_s?, gates_s?, mock?}
@@ -29,15 +31,21 @@
 //   import    {files:[.npy 路径], dir, name, batch?, element?, gate_s?, gates_s?, gain_analog_db?, gain_digital_db?}
 //             → {t0_s, dt_s, full_scale, ascan, gain_analog_db, gain_digital_db, gain_readback, n_el, records, metrics, metrics_by_gate, batch}：
 //             把已有的 .npy + 同名 .txt 当一次 grab（不碰设备，存法同 grab）。.npy 头逐项查（GrabFile.ReadNpy）；mode 只收 ctfm（ctfm_wedge 等拒收）；
-//             effective_bits 文件头有就用，没有按 bit_size + 型号（同 pastudio.py）；增益逐项：文件头有 = file_header，没有就要请求里给 = operator_log，
-//             两边都没有报错；文件头的 source_* 进 record.config。
-//   stop      → {}：关发射（预览停下时发；不发的话 5 s 没人取帧也自己关）。
-//   scene     （仅 mock）{truth, materials, specimens, checks?} → {}：换场景；checks = {键: "mismatch"|"unsupported"|"confirmed"} 强制读回检查的状态。
+//             bit_size 只收线性的 Bits8 / 12 / 16；effective_bits 文件头有就用（1–16 的整数），没有按 bit_size + 型号（同 pastudio.py）；
+//             tcg_on_rf / averaging_count 文件头有且不是 0 / 1 拒收，没有（PaStudio 的 .mat 不记）照收、记成不知道：config.readback 的那项
+//             value = null、state = unsupported、source = file_header_missing（记录的 tcg_on_rf / averaging 是契约必填，照写 false / 1），存的 .txt 也不写这两个键；
+//             增益逐项：文件头有 = file_header，没有就要请求里给 = operator_log，两边都没有报错；文件头的 source_* 进 record.config。
+//   stop      → {}：关发射（预览停下时发；不发的话 5 s 没人取帧也自己关）。连着时每次都真的关一次、读回 IsPulserEnabled 是关的才回 ok；
+//             关不掉 / 读回没确认回 ok:false，emission_off_pending 变 true：之后 preview / grab 先重试关发射，还关不掉就拒采（不开发射），
+//             每次 stop 都重试硬件，空闲时每秒自动重试，确认关了才清。断开、退出照旧关发射并读回确认。
+//   scene     （仅 mock）{truth, materials, specimens, checks?, device?} → {}：换场景；checks = {键: "mismatch"|"unsupported"|"confirmed"} 强制读回检查的状态；
+//             device = {fail_off: 接下来几次关发射失败, gain_step_db: 增益读回按这个步进量化, gain_cycle_delta_db: 最后一个 cycle 的模拟增益读回多这么多}（模拟设备故障）。
 //   quit      → {bye:true}
 // 门：gate_s（一个）在前、gates_s（[[起, 止], …]）接着；闭区间：第 k 个采样在门里当且仅当 起 ≤ t0 + k·dt ≤ 止。metrics = 第一个门（没给门时整个窗）
 //   + clip_any；metrics_by_gate 每个门一份 {clip_gate, peak_gate, rms_gate, snr_gate_db, frame_corr_min, jitter_samples, noise_rms}（没给门时 []）。
 //   rms_gate = 平均帧门内全部发收对的 RMS（计数）；noise_rms = 帧间差分估的单帧噪声（≥ 2 帧才有，否则 null）。
-// 记录（契约 v2 record）：tcg_on_rf = 读回值（读不回时是设置文件保证的 false），averaging = {1, none}；来源在 record.config：
+// 门内指标流式算（只累加和、削波数），≥ 2 帧的帧间相关 / 抖动 / 噪声从已落盘的帧读第二遍；采样范围相同的门只算一份。
+// 记录（契约 v2 record）：tcg_on_rf = 读回值（读不回时是设置文件保证的 false；import 的文件头没记时是不知道，见 import），averaging = {1, none}；来源在 record.config：
 //   {readback:{tcg_on_rf, averaging: {value, state, source}, gain_analog_db, gain_digital_db: {value, source}}, checks（grab：整份读回检查）,
 //    element_offset, hardware, serial, batch, seq, source_*（import）}。
 // 每条 preview / grab 都是新的帧边界：收到请求之前就开始拼的帧不要（同一组设置连着预览时不交出旧帧）；改了设置（增益 / 窗 / PRF）后的第一帧也不要。
@@ -275,11 +283,11 @@ namespace TpacGrab
                 {
                     { "connected", true }, { "hardware", info["hardware"] }, { "serial", info["serial"] }, { "configured", cfg != null }, { "simulated", mockMode },
                     { "fs_hz", cfg != null ? (object)cfg.Fs : null }, { "max_points", s.MaxPoints },
-                    { "checks", cfg != null ? s.Checks() : null }, { "locked", cfgEcho },
+                    { "checks", cfg != null ? s.Checks() : null }, { "locked", cfgEcho }, { "emission_off_pending", s is IStoppable p && p.OffPending },
                 };
             if (cmd == "stop")
             {
-                (s as IStoppable)?.Stop();
+                (s as IStoppable)?.Stop();   // 关不掉、读回没确认时抛出去 = 回 ok:false（原来第二次 stop 不碰硬件就回成功）
                 return new Dictionary<string, object>();
             }
             return Acquire(s, q, cmd == "grab", cancelled, ticks);
@@ -376,10 +384,10 @@ namespace TpacGrab
                     if (num("tcg_on_rf", 0) != 0 || num("averaging_count", 1) != 1) throw new InvalidDataException(fn + "：文件头记着 TCG 作用在 RF 上或做了平均，不是原始 RF");
                     short[] data = GrabFile.ReadNpy(path, rx, shots, ns);
                     string hw = opt("hardware") ?? "", bitSize = opt("bit_size") ?? "Bits16";
-                    int bits;
-                    if (opt("effective_bits") == null) bits = Bits(bitSize, hw, fn);
-                    else if (!int.TryParse(opt("effective_bits"), NumberStyles.None, CultureInfo.InvariantCulture, out bits) || bits < 1 || bits > 16)
-                        throw new InvalidDataException(fn + "：effective_bits = " + opt("effective_bits") + "，要是 1–16 的整数");
+                    // bit_size 总要查（原来文件头写了 effective_bits 就跳过：Log8 的对数压缩数据能混进来）；effective_bits 有就用它，不超过 int16 的 16 位
+                    int bits = Bits(bitSize, hw, fn);
+                    if (opt("effective_bits") != null && (!int.TryParse(opt("effective_bits"), NumberStyles.None, CultureInfo.InvariantCulture, out bits) || bits < 1 || bits > 16))
+                        throw new InvalidDataException(fn + "：effective_bits = " + opt("effective_bits") + "，要是 1–16 的整数（数据是 int16）");
                     double ga, gd;
                     string sa = Gain(h, q, "gain_analog_db", fn, out ga), sd = Gain(h, q, "gain_digital_db", fn, out gd);
                     var f = new GrabFrame
@@ -389,12 +397,14 @@ namespace TpacGrab
                         Simulated = num("simulated", 0) != 0, GainReadback = sa == "file_header" && sd == "file_header", EffectiveBits = bits,
                     };
                     if (st == null) st = new GateStats(Json.Gates(q), el >= 0 && el < rx ? el : rx / 2);
-                    st.Add(f);
-                    // 读回来源：TpacGrab 自己写的头里有（*_state、*_source），原样带回；PaStudio 的头里没有：没读回过，来源不明
-                    Func<string, object, Dictionary<string, object>> prov = (k, v) => new Dictionary<string, object> { { "value", v }, { "state", opt(k + "_state") ?? "unsupported" }, { "source", opt(k + "_source") ?? "unknown" } };
+                    st.Add(f, Path.Combine(dir, FileName(name, batch, records.Count)));
+                    // 读回来源：TpacGrab 自己写的头里有（*_state、*_source），原样带回；别的头里只有值：有 = file_header。
+                    // 头里没记（PaStudio 的 .mat 根本不记 TCG / 平均）：不知道——value = null、unsupported、file_header_missing，不按默认记成「关 / 1」
+                    Func<string, string, object, Dictionary<string, object>> prov = (k, key, v) => new Dictionary<string, object>
+                        { { "value", opt(key) != null ? v : null }, { "state", opt(k + "_state") ?? "unsupported" }, { "source", opt(k + "_source") ?? (opt(key) != null ? "file_header" : "file_header_missing") } };
                     var config = new Dictionary<string, object>
                     {
-                        { "readback", new Dictionary<string, object> { { "tcg_on_rf", prov("tcg_on_rf", false) }, { "averaging", prov("averaging", new Dictionary<string, object> { { "count", 1 }, { "mode", "none" } }) } } },
+                        { "readback", new Dictionary<string, object> { { "tcg_on_rf", prov("tcg_on_rf", "tcg_on_rf", false) }, { "averaging", prov("averaging", "averaging_count", new Dictionary<string, object> { { "count", 1 }, { "mode", "none" } }) } } },
                         { "element_offset", (int)num("element_offset", 0) }, { "hardware", hw }, { "serial", f.Serial }, { "batch", batch }, { "seq", f.Seq },
                     };
                     foreach (var kv in h) if (kv.Key.StartsWith("source_", StringComparison.Ordinal)) config[kv.Key] = kv.Value;
@@ -471,7 +481,7 @@ namespace TpacGrab
                     // 源在开发射前已经查过；这里再拦一道：读回不符的帧不进统计、不落盘
                     string bad = Readback.Mismatch(f.Checks);
                     if (bad != null) throw new InvalidOperationException("设备读回和设置不符，不采：" + bad);
-                    st.Add(f);
+                    st.Add(f, grab ? Path.Combine(dir, FileName(name, batch, records.Count)) : null);
                     if (grab) records.Add(GrabFile.Save(f, dir, FileName(name, batch, records.Count), cfg, Config(f, batch), created));
                 });
                 if (st.First == null) throw new InvalidOperationException("没有采到帧");
@@ -518,8 +528,14 @@ namespace TpacGrab
         }
     }
 
-    /// <summary>真机源另有「关发射」：预览停下时向导发 stop（不发的话 5 s 没人取帧也自己关）。</summary>
-    public interface IStoppable { void Stop(); }
+    /// <summary>「关发射」：预览停下时向导发 stop（不发的话 5 s 没人取帧也自己关）。Stop 连着时每次都真的关一次、读回确认才返回，
+    /// 关不掉就抛出、记 OffPending：之后不再开发射，stop 每次重试硬件，空闲定时器每秒重试，直到确认关了。</summary>
+    public interface IStoppable
+    {
+        void Stop();
+        /// <summary>关发射还没确认（上一次关失败或读回仍开着）。</summary>
+        bool OffPending { get; }
+    }
 
     /// <summary>写不进去就算了的 stderr（管道断了抛的 IOException 吞掉）。SDK 的 Trace 也写它。</summary>
     sealed class QuietWriter : TextWriter

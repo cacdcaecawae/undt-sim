@@ -8,6 +8,7 @@
 using System;
 using System.Diagnostics;
 using System.Globalization;
+using System.IO;
 using System.Linq;
 using System.Text;
 using System.Threading;
@@ -141,6 +142,25 @@ namespace TpacGrab
                 L("FocalTimeOfFlight.count=1"); L("FocalTimeOfFlight=0.0 us"); L("");
             }
             return s.ToString();
+        }
+
+        /// <summary>
+        /// 设置文本落成一个只给这一次下载用的文件，交给 read（SDK 的 ReadFileWriteHW）读，读完（成功、失败都）删掉。
+        /// 文件名带进程号 + GUID、CreateNew：原来两个 TpacGrab 进程共用一个 tpacgrab_setup.txt，一个能在另一个写完、SDK 还没读的空当里把文件换掉。
+        /// 删不掉（SDK 还拿着）只记日志：名字不会再有人用。
+        /// </summary>
+        public static void Download(string dir, string text, Action<string> read)
+        {
+            Directory.CreateDirectory(dir);
+            string file = Path.Combine(dir, "tpacgrab_setup_" + Process.GetCurrentProcess().Id + "_" + Guid.NewGuid().ToString("N") + ".txt");
+            byte[] b = Encoding.ASCII.GetBytes(text);
+            using (var f = new FileStream(file, FileMode.CreateNew)) f.Write(b, 0, b.Length);
+            try { read(file); }
+            finally
+            {
+                try { File.Delete(file); }
+                catch (Exception e) when (e is IOException || e is UnauthorizedAccessException) { Console.Error.WriteLine("TpacGrab：删设置文件 " + file + "：" + e.Message); }
+            }
         }
 
         // 一行 8 个：Element_0=0;1;…;7、Element_8=…（厂商 setup.txt 的写法）

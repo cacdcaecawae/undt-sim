@@ -1,7 +1,9 @@
 // bin\TpacGrab.exe 的进程级测试（全部 --mock，走它的 stdio 协议）：延迟开窗（含连接前、25 MHz）、设置文件强制项（离线）、存盘（.npy / .txt 头 / 记录片段 / SHA-256 / 批号）、
 // 同名不覆盖、失败或取消的这一批删干净、门是闭区间（门外紧挨着的削波不算门内）、多个门、读回检查三态与 mismatch 拒采、取消（正在采的、排着的、不漏到之后的）、
 // quit / EOF / --parent 退出、import 的 .npy 头 / mode / 增益来源 / effective_bits / source_*、换 25 MHz、削波只按门内判、三档 6 dB 增益线性、延迟窗对时、
-// 帧间差分噪底、PRF 减半查鬼波、出错不退进程、没有 SDK 时非 mock 报清楚的错。
+// 帧间差分噪底、PRF 减半查鬼波、出错不退进程、没有 SDK 时非 mock 报清楚的错；
+// 关发射没确认（stop 每次重试、拒采、空闲定时器重试）、增益逐 cycle 读回（量化记读回值、cycle 不一致拒采）、设置文件每次一个新名字读完删、
+// 流式门内指标和原来的写法逐位对拍 + 大 grab 的峰值内存、import 的文件头没记 TCG / 平均时记成不知道、bit_size 总要查。
 // --mock 的确定性部分调 TpacGrab.exe 旁边的 undt.dll（要有 ABI 4 标定入口）；没有时那几项打印 SKIP 并通过（同 UndtTests 的约定）。
 //   build.bat grab，再 build.bat test GrabTests
 using System;
@@ -23,7 +25,7 @@ static class GrabTests
     static readonly string Bin = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
     static readonly string Exe = Path.Combine(Bin, "TpacGrab.exe");
     static readonly JavaScriptSerializer Js = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
-    static readonly string[] CheckKeys = { "tgc_off", "averaging_off", "raw_rf", "ctfm_tx1", "rx_aperture", "window", "high_voltage_v" };
+    static readonly string[] CheckKeys = { "tgc_off", "averaging_off", "raw_rf", "ctfm_tx1", "rx_aperture", "window", "high_voltage_v", "gain" };
     const double Fs = 50e6, Cl = 5900;
 
     static Process serve;
@@ -88,7 +90,7 @@ static class GrabTests
     }
 
     // 测试场景：一种材料、一块 70 mm 厚的试块，50 mm 深 Φ3 平底孔 + 65 mm 深 Φ15 台阶面 + 底面；没有散斑、没有耦合起伏（比值、时刻都是确定的）
-    static Dictionary<string, object> Scene(double gainStepErr = 0, int timingErr = 0, bool ghost = false, Dictionary<string, object> checks = null)
+    static Dictionary<string, object> Scene(double gainStepErr = 0, int timingErr = 0, bool ghost = false, Dictionary<string, object> checks = null, Dictionary<string, object> device = null)
     {
         return D("cmd", "scene",
             "truth", D("f0_scale", 0.93, "bw", 0.6, "delay_s", 3e-7, "ripple", 0.2, "counts_per_unit", 3e6, "noise_input_rms", 0.03, "adc_noise_rms", 0.4,
@@ -96,7 +98,7 @@ static class GrabTests
             "materials", D("A", D("rho", 7850, "cl", Cl, "ct", 3230, "att_l", 0.02, "att_t", 0, "f_ref", 5e6, "att_n", 2, "eta", 0)),
             "specimens", D("blk", D("material", "A", "thickness_m", 0.07, "backwall", true, "sidewall_e_m", null,
                                     "flaws", new object[] { D("kind", "fbh", "x_m", 0, "z_m", 0.05, "diameter_m", 0.003), D("kind", "fbh", "x_m", 0, "z_m", 0.065, "diameter_m", 0.015) })),
-            "checks", checks);
+            "checks", checks, "device", device);
     }
 
     static readonly double TFbh = 2 * 0.05 / Cl + 3e-7;      // 平底孔回波时刻（含真谱的整体延时）
@@ -143,8 +145,11 @@ static class GrabTests
                 Time("Protocol", Protocol);
                 Time("Files", Files);
                 Time("Gates", Gates);
+                Time("Streaming", Streaming);
                 Time("Import", ImportChecks);
                 Time("Checks", Checks);
+                Time("GainReadback", GainReadback);
+                Time("Pulser", Pulser);
                 Time("NoOverwrite", NoOverwrite);
                 Time("Cancel", Cancel);
                 Time("Reconfigure", Reconfigure);
@@ -161,6 +166,7 @@ static class GrabTests
         {
             Time("Quit", Quit);
             Time("ParentGone", ParentGone);
+            Time("Memory", Memory);
         }
         Console.WriteLine("  total " + total.ElapsedMilliseconds + " ms");
         Console.WriteLine(fails == 0 ? "GRAB TESTS PASSED" : fails + " FAILED");
@@ -204,6 +210,29 @@ static class GrabTests
             int p = Array.IndexOf(lines, "[Cycle:" + c + "\\Pulser]"), q = Array.IndexOf(lines, "[Cycle:" + c + "\\Receiver]");
             Check(p > 0 && lines[p + 2] == "Element.count=1" && lines[p + 3] == "Element_0=" + (24 + c) && lines[p + 5] == "Delay_0=0.000000 us", "设置文件：cycle " + c + " 单阵元发射、延时 0");
             Check(q > 0 && lines[q + 2] == "Element.count=16" && lines[q + 3] == "Element_0=24;25;26;27;28;29;30;31" && lines[q + 4] == "Element_8=32;33;34;35;36;37;38;39", "设置文件：cycle " + c + " 收整个子孔径");
+        }
+        // 设置文件下载（真机 SdkSource.Write 走它）：每次一个新文件名，另一个进程这时下载不会换掉这一份；读完删，读的时候出错也删
+        MethodInfo dl = t.GetMethod("Download", BindingFlags.Public | BindingFlags.Static);
+        Check(dl != null, "PwSetup.Download：每次下载一个新的设置文件（原来两个进程共用 tpacgrab_setup.txt）");
+        if (dl != null)
+        {
+            string sd = TempDir("setup"), outer = null, inner = null;
+            bool both = false;
+            try
+            {
+                dl.Invoke(null, new object[] { sd, "A", (Action<string>)(f =>
+                {
+                    outer = f;
+                    dl.Invoke(null, new object[] { sd, "B", (Action<string>)(g => { inner = g; both = File.ReadAllText(f) == "A" && File.ReadAllText(g) == "B"; }) });
+                    both &= File.ReadAllText(f) == "A";
+                }) });
+                Check(outer != null && inner != null && outer != inner && both && Path.GetFileName(outer).StartsWith("tpacgrab_setup_" + Process.GetCurrentProcess().Id + "_"),
+                    "设置文件：两次下载各用各的文件（" + Path.GetFileName(outer) + "、" + Path.GetFileName(inner) + "），一份在读时另一份不动");
+                try { dl.Invoke(null, new object[] { sd, "C", (Action<string>)(f => { inner = f; throw new IOException("SDK 没读进去"); }) }); }
+                catch (TargetInvocationException) { }
+                Check(!File.Exists(outer) && !File.Exists(inner) && Directory.GetFiles(sd).Length == 0, "设置文件：读完删掉，读的时候出错也删");
+            }
+            finally { Clean(sd); }
         }
 
         int exit;
@@ -256,7 +285,7 @@ static class GrabTests
         var checks = (Dictionary<string, object>)r["checks"];
         Check(Ok(r) && (bool)r["configured"] && checks.Count == CheckKeys.Length && CheckKeys.All(k => checks.ContainsKey(k) && (string)O(checks[k], "state") == "confirmed" && (string)O(checks[k], "source") == "mock"
                 && ((Dictionary<string, object>)checks[k]).ContainsKey("value") && ((Dictionary<string, object>)checks[k]).ContainsKey("expected") && O(checks[k], "note") != null && O(checks[k], "ok") == null)
-            && (int)O(O(r["locked"], "probe"), "n_el") == 16, "status：七项检查都是 {state, value, expected, source, note}（mock = confirmed），没有旧的 ok 布尔；locked 是锁定的参数");
+            && (int)O(O(r["locked"], "probe"), "n_el") == 16, "status：八项检查（含 gain）都是 {state, value, expected, source, note}（mock = confirmed），没有旧的 ok 布尔；locked 是锁定的参数");
         Check((int)O(O(checks["window"], "value"), "points") == 1001 && (int)O(O(checks["window"], "expected"), "device_point_factor") == 2 && ((object[])O(O(checks["ctfm_tx1"], "value"), "tx_elements")).Length == 16,
             "status：window 读回 configure 写的 20 µs（1001 点、PointFactor 2），ctfm_tx1 逐 cycle 16 个发射阵元");
         // 延迟开窗
@@ -426,6 +455,103 @@ static class GrabTests
         finally { Clean(dir); }
     }
 
+    // 读 TpacGrab 写的 .npy（NumPy 1.0 头）的数据
+    static short[] Npy(string path)
+    {
+        byte[] b = File.ReadAllBytes(path);
+        int start = 10 + BitConverter.ToUInt16(b, 8);
+        var d = new short[(b.Length - start) / 2];
+        Buffer.BlockCopy(b, start, d, 0, d.Length * 2);
+        return d;
+    }
+
+    // 原来的门内指标写法（审查 #11 之前的 GateStats：每个门留每帧门内那一段，再一次算完），只当流式写法的对拍参考，逐行照抄
+    static Dictionary<string, object> OldResult(List<short[]> frames, int n, int samples, double t0, double dt, double fullScale, double[] gate)
+    {
+        const double Eps = 1e-6;
+        int k0 = (int)Math.Min(samples, Math.Max(0, Math.Ceiling((gate[0] - t0) / dt - Eps)));
+        int k1 = (int)Math.Max(-1, Math.Min(samples - 1, Math.Floor((gate[1] - t0) / dt + Eps)));
+        int nw = k1 - k0 + 1, pairs = n * n;
+        var ss = frames.Select(f => { var seg = new short[pairs * nw]; for (int p = 0; p < pairs; p++) Array.Copy(f, p * samples + k0, seg, p * nw, nw); return seg; }).ToList();
+        int M = ss.Count, len = ss[0].Length;
+        double lim = 0.98 * fullScale;
+        long clip = 0;
+        var mean = new double[len];
+        foreach (short[] s in ss)
+            for (int i = 0; i < len; i++) { mean[i] += s[i]; if (Math.Abs((int)s[i]) >= lim) clip++; }
+        double peak = 0, mm = 0;
+        for (int i = 0; i < len; i++) { mean[i] /= M; peak = Math.Max(peak, Math.Abs(mean[i])); mm += mean[i] * mean[i]; }
+        var r = new Dictionary<string, object>
+        {
+            { "clip_gate", clip / ((double)len * M) }, { "peak_gate", peak }, { "rms_gate", Math.Sqrt(mm / len) },
+            { "snr_gate_db", null }, { "frame_corr_min", null }, { "jitter_samples", null }, { "noise_rms", null },
+        };
+        if (M < 2) return r;
+        double dd = 0, corr = 1, jit = 0;
+        foreach (short[] s in ss)
+        {
+            double sm = 0, sq = 0;
+            for (int i = 0; i < len; i++) { double e = s[i] - mean[i]; dd += e * e; sm += s[i] * mean[i]; sq += (double)s[i] * s[i]; }
+            corr = Math.Min(corr, sm / Math.Sqrt(Math.Max(sq * mm, 1e-300)));
+            var c = new double[7];
+            for (int L = -3; L <= 3; L++)
+                for (int e = 0; e < n; e++)
+                {
+                    int o = (e * n + e) * nw;
+                    for (int i = Math.Max(0, -L); i < Math.Min(nw, nw - L); i++) c[L + 3] += s[o + i + L] * mean[o + i];
+                }
+            int b = Array.IndexOf(c, c.Max());
+            double den = b > 0 && b < 6 ? c[b - 1] - 2 * c[b] + c[b + 1] : 0;
+            jit = Math.Max(jit, Math.Abs(b - 3 + (den < 0 ? 0.5 * (c[b - 1] - c[b + 1]) / den : 0)));
+        }
+        double noise = Math.Sqrt(dd / ((double)len * (M - 1)));
+        r["noise_rms"] = noise;
+        r["snr_gate_db"] = noise > 0 ? (object)(20 * Math.Log10(Math.Max(peak, 1e-300) / noise)) : null;
+        r["frame_corr_min"] = corr;
+        r["jitter_samples"] = jit;
+        return r;
+    }
+
+    // 两份指标相同：都是 null，或差在 JSON 往返的舍入里（JavaScriptSerializer 读成 decimal 再转 double）
+    static bool Same(object a, object b)
+    {
+        if (a == null || b == null) return a == null && b == null;
+        double x = Convert.ToDouble(a, CultureInfo.InvariantCulture), y = Convert.ToDouble(b, CultureInfo.InvariantCulture);
+        return Math.Abs(x - y) <= 1e-12 * Math.Max(1, Math.Abs(y));
+    }
+
+    static readonly string[] GateKeys = { "clip_gate", "peak_gate", "rms_gate", "snr_gate_db", "frame_corr_min", "jitter_samples", "noise_rms" };
+
+    // 流式门内指标（审查 #11）：和原来逐帧留段的写法逐位一样（这里差在 JSON 的舍入里）；重复的门（和 gate_s 一样的、gates_s 里重复的）各回一份、值相同
+    static void Streaming()
+    {
+        string dir = TempDir("stream");
+        try
+        {
+            double end = 40e-6;
+            var gates = new[] { (double[])new[] { (double)Gate[0], (double)Gate[1] }, new[] { (double)Gate[0], (double)Gate[1] }, new[] { 4e-6, 12e-6 }, new[] { 0, end }, new[] { (double)Gate[0] + 1e-9, (double)Gate[1] - 1e-9 } };
+            Dictionary<string, object> q = Shot("grab", 46);
+            q["frames"] = 6; q["dir"] = dir; q["name"] = "s"; q["batch"] = "b";
+            q["gates_s"] = gates.Skip(1).Select(g => (object)new object[] { g[0], g[1] }).ToArray();
+            Dictionary<string, object> r = Rq(q);
+            Check(Ok(r), "grab（流式指标）：" + Err(r));
+            if (!Ok(r)) return;
+            var by = (object[])r["metrics_by_gate"];
+            var frames = ((object[])r["records"]).Select(x => Npy(Path.Combine(dir, (string)O(x, "path")))).ToList();
+            bool same = by.Length == gates.Length;
+            for (int g = 0; same && g < gates.Length; g++)
+            {
+                Dictionary<string, object> want = OldResult(frames, 16, (int)Math.Round(end * Fs) + 1, N(r, "t0_s"), N(r, "dt_s"), N(r, "full_scale"), gates[g]);
+                foreach (string k in GateKeys)
+                    if (!Same(O(by[g], k), want[k])) { same = false; Console.WriteLine("  门 " + g + " 的 " + k + "：流式 " + O(by[g], k) + "，原来 " + want[k]); }
+            }
+            Check(same && O(by[0], "noise_rms") != null && O(by[0], "jitter_samples") != null, "流式门内指标：5 个门 × 7 项和原来逐帧留段的写法一致（含帧间相关、抖动、噪声）");
+            Check(GateKeys.All(k => Same(O(by[0], k), O(by[1], k)) && Same(O(by[0], k), O(by[4], k)) && Same(O(by[0], k), O(r["metrics"], k))),
+                "重复的门（gates_s 里再给一次 gate_s、起止差 1 ns 落在同样采样上的）各回一份、值相同，metrics = 第一个门");
+        }
+        finally { Clean(dir); }
+    }
+
     // import 的入口检查：.npy 头逐项查、mode 只收 ctfm、增益逐项来源、effective_bits、source_* 进 config
     static void ImportChecks()
     {
@@ -448,8 +574,28 @@ static class GrabTests
             Check(Ok(r) && (string)O(O(rec, "gain_analog_db"), "source") == "file_header" && N(O(rec, "gain_analog_db"), "value_db") == 30
                   && (string)O(O(rec, "gain_digital_db"), "source") == "operator_log" && N(O(rec, "gain_digital_db"), "value_db") == 6 && N(r, "gain_digital_db") == 6 && !(bool)r["gain_readback"],
                 "import：增益逐项定来源（模拟 file_header、数字 operator_log）");
-            Check(Ok(r) && (string)O(O(O(O(rec, "config"), "readback"), "tcg_on_rf"), "source") == "unknown" && (int)O(O(rec, "encoding"), "effective_bits") == 14 && N(r, "full_scale") == 8192,
-                "import：PaStudio 的头没有读回来源（source = unknown）；没写 effective_bits 时 mini 按 14 位");
+            Check(Ok(r) && (int)O(O(rec, "encoding"), "effective_bits") == 14 && N(r, "full_scale") == 8192, "import：没写 effective_bits 时 mini 按 14 位");
+            // 文件头没记 TCG / 平均（PaStudio 的 .mat 根本不记）：照收，但记成不知道——不按默认冒充「关 / 1」；记录的 tcg_on_rf / averaging 是契约必填，照写
+            Func<object, string, object> rb = (x, k) => O(O(O(x, "config"), "readback"), k);
+            Func<object, bool> unknown = x => new[] { "tcg_on_rf", "averaging" }.All(k => rb(x, k) is Dictionary<string, object> v && v.ContainsKey("value") && v["value"] == null
+                && (string)v["state"] == "unsupported" && (string)v["source"] == "file_header_missing") && !(bool)O(x, "tcg_on_rf") && (int)O(O(x, "averaging"), "count") == 1;
+            Check(Ok(r) && unknown(rec), "import：文件头没记 tcg_on_rf / averaging_count → readback 的 value = null、unsupported、file_header_missing（原来记成 false / 1、来源 unknown）");
+            if (Ok(r))
+            {
+                string saved = Path.Combine(o, (string)O(rec, "path"));
+                string[] sl = File.ReadAllLines(Path.ChangeExtension(saved, ".txt"));
+                Check(!sl.Any(l => l.StartsWith("tcg_on_rf=") || l.StartsWith("averaging_count=")) && sl.Contains("tcg_on_rf_source=file_header_missing"), "import：存的 .txt 也不写 tcg_on_rf / averaging_count（不知道不写成 0 / 1），带着来源");
+                Dictionary<string, object> again = Import(saved, Path.Combine(dir, "again"), "gain_digital_db", 6);
+                Check(Ok(again) && unknown(((object[])again["records"])[0]), "import：再导入存下来的那份，仍是不知道");
+            }
+            r = Import(Synth(dir, "stated", Block(), null, 0, "ctfm", null, "tcg_on_rf=0", "averaging_count=1"), o);
+            rec = Ok(r) ? ((object[])r["records"])[0] : null;
+            Check(Ok(r) && (bool)O(rb(rec, "tcg_on_rf"), "value") == false && (int)O(O(rb(rec, "averaging"), "value"), "count") == 1 && (string)O(rb(rec, "tcg_on_rf"), "source") == "file_header"
+                  && (string)O(rb(rec, "averaging"), "source") == "file_header", "import：文件头写明 tcg_on_rf = 0、averaging_count = 1 → 值照记，来源 file_header");
+            Check(bad(Import(Synth(dir, "tcg", null, null, 0, "ctfm", null, "tcg_on_rf=1"), o), "TCG"), "import：文件头记着 TCG 作用在 RF 上拒收");
+            foreach (string eb in new[] { "17", "0", "14.5", "+14" })
+                Check(bad(Import(Synth(dir, "eb" + eb.Replace(".", "_").Replace("+", "p"), null, null, 0, "ctfm", null, "effective_bits=" + eb), o), "effective_bits"), "import：effective_bits = " + eb + " 拒收（要 1–16 的整数）");
+            Check(bad(Import(Synth(dir, "log8", null, null, 0, "ctfm", null, "bit_size=Log8", "effective_bits=8"), o), "Log8"), "import：bit_size = Log8 拒收，文件头另写了 effective_bits 也不收（原来写了就跳过 bit_size 检查）");
             r = Import(Synth(dir, "conv", Block(), null, 0, "ctfm", null, "effective_bits=12", "source_file=probe scan.mat", "source_sha256=abc123"), o);
             rec = Ok(r) ? ((object[])r["records"])[0] : null;
             Check(Ok(r) && N(r, "full_scale") == 2048 && (int)O(O(rec, "encoding"), "effective_bits") == 12 && (string)O(O(rec, "config"), "source_file") == "probe scan.mat" && (string)O(O(rec, "config"), "source_sha256") == "abc123",
@@ -486,6 +632,72 @@ static class GrabTests
             Check(Ok(Rq(Scene())), "scene：换回测试场景");
         }
         finally { Clean(dir); }
+    }
+
+    // 增益逐 cycle 读回（审查 #9，原来只读 cycle 0、整帧记它）：设备按 0.5 dB 量化时回的、文件头、记录都是读回值；有 cycle 读回不一样 = mismatch 拒采；读不回记设的
+    static void GainReadback()
+    {
+        string dir = TempDir("gain");
+        try
+        {
+            Check(Ok(Rq(Scene(device: D("gain_step_db", 0.5)))), "scene：增益读回按 0.5 dB 量化");
+            Dictionary<string, object> q = Shot("grab", 40.3);
+            q["gain_digital_db"] = 1.2; q["frames"] = 2; q["dir"] = dir; q["name"] = "g"; q["batch"] = "q";
+            Dictionary<string, object> r = Rq(q);
+            object rec = Ok(r) ? ((object[])r["records"])[0] : null;
+            Check(Ok(r) && N(r, "gain_analog_db") == 40.5 && N(r, "gain_digital_db") == 1.0 && (bool)r["gain_readback"]
+                  && N(O(rec, "gain_analog_db"), "value_db") == 40.5 && N(O(rec, "gain_digital_db"), "value_db") == 1.0 && N(O(O(O(rec, "config"), "readback"), "gain_analog_db"), "value") == 40.5,
+                "增益量化：设 40.3 + 1.2 dB、读回 40.5 + 1.0 dB → 回的、记录、config.readback 都记读回值（" + (Ok(r) ? r["gain_analog_db"] + " + " + r["gain_digital_db"] : Err(r)) + "）");
+            if (Ok(r))
+            {
+                string[] t = File.ReadAllLines(Path.Combine(dir, Path.ChangeExtension((string)O(rec, "path"), ".txt")));
+                object g = O(O(O(rec, "config"), "checks"), "gain");
+                Check(t.Contains("gain_analog_db=40.5") && t.Contains("gain_digital_db=1") && (string)O(g, "state") == "confirmed" && N(O(g, "value"), "analog_db") == 40.5 && N(O(g, "expected"), "analog_db") == 40.3,
+                    ".txt 头记读回值；config.checks.gain = confirmed，value 读回、expected 设的");
+            }
+            object sg = O(O(Rq(D("cmd", "status")), "checks"), "gain");
+            Check((string)O(sg, "state") == "confirmed" && N(O(sg, "value"), "digital_db") == 1.0 && N(O(sg, "expected"), "digital_db") == 1.2, "status：gain 项逐 cycle 读回、量化后 confirmed");
+            Check(Ok(Rq(Scene(device: D("gain_cycle_delta_db", 0.5)))), "scene：最后一个 cycle 的模拟增益读回多 0.5 dB");
+            r = Rq(Shot("preview", 40));
+            sg = O(O(Rq(D("cmd", "status")), "checks"), "gain");
+            Check(!Ok(r) && Err(r).Contains("gain") && (string)O(sg, "state") == "mismatch" && N(O(sg, "value"), "analog_db") == 40.5, "各 cycle 增益读回不一样：preview 拒采、点名 gain（" + Err(r) + "），status 里 mismatch、value 是不一样的那个 cycle");
+            Check(Ok(Rq(Scene(checks: D("gain", "unsupported")))), "scene：增益读不回");
+            r = Rq(Shot("preview", 40.3));
+            Check(Ok(r) && N(r, "gain_analog_db") == 40.3 && !(bool)r["gain_readback"], "增益读不回：照常能采，记设的值、gain_readback = false");
+        }
+        finally { Rq(Scene()); Clean(dir); }
+    }
+
+    // 关发射没确认（审查 #1，原来 PwCapture.Stop 先清 armed，关失败一次后第二次 stop 不碰硬件就回成功）：stop 每次都真去关，
+    // 读回确认了才回 ok；没确认时 emission_off_pending = true、preview / grab 拒采（不开发射）、不写文件；空闲定时器每秒自己重试
+    static void Pulser()
+    {
+        string dir = TempDir("pulser");
+        try
+        {
+            Func<bool> pending = () => { Dictionary<string, object> s = Rq(D("cmd", "status")); return O(s, "emission_off_pending") is bool b && b; };
+            Check(Ok(Rq(Shot("preview", 40))) && Ok(Rq(D("cmd", "stop"))) && O(Rq(D("cmd", "status")), "emission_off_pending") is bool b0 && !b0, "stop：关得掉时回 ok，status 的 emission_off_pending = false");
+            Check(Ok(Rq(Scene(device: D("fail_off", 2)))) && Ok(Rq(Shot("preview", 40))), "scene：接下来两次关发射失败；preview 开着发射");
+            Dictionary<string, object> r1 = Rq(D("cmd", "stop")), r2 = Rq(D("cmd", "stop"));
+            Check(!Ok(r1) && Err(r1).Contains("关发射没确认") && pending(), "stop：关不掉回 ok:false（" + Err(r1) + "），emission_off_pending = true");
+            Check(!Ok(r2) && Err(r2).Contains("关发射没确认"), "第二次 stop 也真去关（又失败）：仍回 ok:false，不是不碰硬件就回成功");
+            Check(Ok(Rq(D("cmd", "stop"))) && !pending(), "第三次 stop 关掉了：回 ok，emission_off_pending 清掉");
+            Check(Ok(Rq(Shot("preview", 40))), "确认关了以后照常能开发射");
+            // 一直关不掉：preview / grab 先重试关，还不行就拒采、不开发射，不写文件
+            Check(Ok(Rq(Scene(device: D("fail_off", 1000)))) && !Ok(Rq(D("cmd", "stop"))) && pending(), "scene：关发射一直失败；stop 回 ok:false");
+            Dictionary<string, object> pv = Rq(Shot("preview", 40)), q = Shot("grab", 40);
+            q["frames"] = 2; q["dir"] = dir; q["name"] = "p";
+            Dictionary<string, object> gr = Rq(q);
+            Check(!Ok(pv) && Err(pv).Contains("不开发射") && !Ok(gr) && Err(gr).Contains("不开发射") && NoData(dir) && pending(),
+                "关发射没确认：preview / grab 拒采、点明不开发射（" + Err(pv) + "），不写文件");
+            // 设备好了（fail_off 0）、不发 stop：空闲定时器每秒重试，几秒内确认关了
+            Rq(Scene());
+            bool cleared = false;
+            for (var sw = Stopwatch.StartNew(); sw.ElapsedMilliseconds < 5000 && !(cleared = !pending()); ) Thread.Sleep(100);
+            Check(cleared && Ok(Rq(Shot("preview", 40))) && Ok(Rq(D("cmd", "stop"))), "空闲定时器自己重试关发射：确认关了以后 emission_off_pending 清掉、能接着采");
+            Check(!Ok(Rq(Scene(device: D("fail_off", -1)))) && !Ok(Rq(Scene(device: D("fail_off", 1.5)))) && !Ok(Rq(Scene(device: D("nope", 1)))), "scene：device 的键 / 值不对拒收");
+        }
+        finally { Rq(Scene()); Clean(dir); }
     }
 
     // 不覆盖：同一批号再采报错、已有文件逐字节不变；半路撞上已有文件时只删这一批自己写的；不给批号时每次生成新的
@@ -697,6 +909,38 @@ static class GrabTests
             bool exited = p.WaitForExit(3000);
             Check(Cancelled(r1) && r2.ContainsKey("bye") && (bool)r2["bye"] && exited && p.ExitCode == 0 && NoData(dir),
                 "quit：正在采的 grab 回「已取消」，再回 {bye:true}，" + sw.ElapsedMilliseconds + " ms 内退出（退出码 0），这一批删了");
+        }
+        finally { if (!p.HasExited) p.Kill(); Clean(dir); }
+    }
+
+    // 大 grab 的峰值内存（审查 #11）：新进程，32 阵元 × 4095 点 × 32 帧，一个整窗的门在 gates_s 里再给一次（向导现在就这样发）。
+    // 原来每个门留每帧门内那一段：2 × 32 帧 × 32 × 32 × 4095 × 2 字节 ≈ 537 MB；流式只留一份 double 和（≈ 34 MB）+ 逐帧的垃圾。
+    // mock 的内核算一次确定性 FMC 本身就要 ~500 MB（之后读缓存），所以先 1 帧热身，只量 32 帧那次比热身多涨的峰值：
+    // 实测（本机）原来 +586 MB、流式 +146 MB（不重复给门时原来 +302、流式 +147）
+    static void Memory()
+    {
+        string dir = TempDir("mem");
+        Process p = Start("--mock serve");
+        try
+        {
+            Dictionary<string, object> probe = Probe(1);
+            ((Dictionary<string, object>)probe["probe"])["n_el"] = 32;
+            Check(Ok(Rq(Scene(), p)) && Ok(Rq(probe, p)), "内存：新进程配置 32 阵元");
+            double range = 4094 / Fs;
+            Dictionary<string, object> q = Shot("grab", 40, 0, range);
+            q["gate_s"] = new object[] { 0, range }; q["gates_s"] = new object[] { new object[] { 0, range } };
+            q["frames"] = 1; q["dir"] = dir; q["name"] = "m"; q["batch"] = "w";
+            Dictionary<string, object> w = Rq(q, p);
+            p.Refresh();
+            long warm = p.PeakPagedMemorySize64 >> 20;
+            q["frames"] = 32; q["batch"] = "b";
+            Dictionary<string, object> r = Rq(q, p);
+            p.Refresh();
+            long peak = p.PeakPagedMemorySize64 >> 20;
+            Console.WriteLine("  Memory：32 阵元 × 4095 点 × 32 帧、整窗门给两遍，TpacGrab 峰值私有内存 " + warm + " → " + peak + " MB（+" + (peak - warm) + "）");
+            Check(Ok(w) && Ok(r) && peak - warm < 300, "大 grab 比热身多涨的峰值私有内存 " + (peak - warm) + " MB < 300 MB（原来要多留 ≈ 537 MB 的门内段）：" + Err(w) + Err(r));
+            Rq(D("cmd", "quit"), p);
+            p.WaitForExit(3000);
         }
         finally { if (!p.HasExited) p.Kill(); Clean(dir); }
     }

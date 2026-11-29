@@ -2,6 +2,7 @@
 // 强制接触式单阵元全矩阵：设置文件由 PwSetup.Text() 生成（TxCount = 1、Rectification=Signed、GateCount=0，不写 DAC / TGC）。
 // 每次写设置：写 → 读回帧形状（不开发射）→ 整份读回检查（ReadChecks，逐 cycle 查全部 cycle）→ 有 mismatch 就关掉、报错，不开发射 → 开发射。
 // 同一组设置连着取帧时发射一直开着（预览）；设置变了先停再写；5 s 没人取帧自己关发射。等帧时每 0.1 s 看一次取消，取消了先关发射。
+// 关发射没读回确认（offPending）时不再开发射：每次 preview / grab 先重试关、还不行就拒采；stop 每次都碰硬件；空闲定时器每秒重试，确认了才清。
 // 没实测（本机没有真机；EmuMon 模拟的 PA1 不支持 FMC）：这个文件里除了照搬 PaStudio 调用顺序的部分，ReadChecks 的各项读回
 // （GetEmissionEnable / GetReceptionEnable 报的是不是探头上的绝对阵元号、GetAscanRange 读回的 PointFactor 是不是设置文件写的 2n、IsAveragingEnabled）、
 // SetHighVoltage、GetGainAnalog、大的 Start（延迟开窗）在 mini FMC 下的行为都要上真机核对：读回和这里的预期对不上会报 mismatch、拒采（报错里有读回值）。
@@ -29,6 +30,10 @@ namespace TpacGrab.Sdk
         Dictionary<string, object> runningChecks;   // 开发射前那次读回检查：帧上带着，进记录的 config
         double gainAnalog, gainDigital;
         bool gainReadback;
+        // 关发射还没读回确认。原来只看 capture.Running：PwCapture.Stop 先清 armed 再关，关失败一次以后 Running 就是 false，
+        // 第二次 stop 不碰硬件就回成功、空闲定时器也停了，发射可能一直开着到断开。现在关失败就记着：不再开发射，stop / 空闲定时器每次都重试硬件
+        volatile bool offPending;
+        const int RetryMs = 1000;
 
         public SdkSource(string sdkDir)
         {
@@ -104,30 +109,26 @@ namespace TpacGrab.Sdk
             }
         }
 
-        // 写设置（PwCapture.Start：写 → FMC 没开再写一次 → 读回帧形状，不开发射）→ 读回增益 → 整份读回检查；
+        // 写设置（PwCapture.Start：写 → FMC 没开再写一次 → 读回帧形状，不开发射）→ 整份读回检查（含逐 cycle 的增益）；
         // pulse 时没有 mismatch 才开发射（窗的起点 / 范围 / 点数 / 抽点倍数逐 cycle 都核对过），不然关掉、报错；不 pulse 时写完就收尾
-        unsafe void Write(PwSetup setup, bool pulse)
+        void Write(PwSetup setup, bool pulse)
         {
-            string text = setup.Text(), file = Path.Combine(SdkLoader.DataDir, "tpacgrab_setup.txt");
-            File.WriteAllText(file, text, Encoding.ASCII);
+            string text = setup.Text();
             runningText = null; written = null; runningChecks = null;
-            capture.Start(session, file, setup, true, false).GetAwaiter().GetResult();
             try
             {
+                // 每次下载一个新文件名、SDK 读完就删（两个 TpacGrab 进程不再共用一个设置文件）
+                PwSetup.Download(SdkLoader.DataDir, text, file => capture.Start(session, file, setup, true, false).GetAwaiter().GetResult());
                 written = setup;
-                gainReadback = session.Run(d =>
-                {
-                    float ga = 0;
-                    double gd = 0;
-                    bool ok;
-                    using (session.Lock()) ok = d.GetGainAnalog(0, &ga) & d.GetGainDigital(0, &gd);   // 值在解锁后才有效（指南 5.2）
-                    if (ok) { gainAnalog = ga; gainDigital = gd; }
-                    return ok;
-                }).GetAwaiter().GetResult();
-                if (!gainReadback) { gainAnalog = setup.GainAnalog; gainDigital = setup.GainDigital; }
-                else if (Math.Abs(gainAnalog - setup.GainAnalog) > 0.5 || Math.Abs(gainDigital - setup.GainDigital) > 0.5)
-                    Trace.WriteLine("TpacGrab：设备读回的增益 " + gainAnalog + " + " + gainDigital + " dB 和设置的 " + setup.GainAnalog + " + " + setup.GainDigital + " dB 不同，文件头记读回值");
+                // 增益逐 cycle 读回（ReadChecks 的 gain 项）：各 cycle 不同 = mismatch 拒采；一致时记读回值（量化后的），读不回记设的
                 runningChecks = ReadChecks(setup);
+                var g = (Dictionary<string, object>)runningChecks["gain"];
+                var gv = g["value"] as Dictionary<string, object>;
+                gainReadback = (string)g["state"] == "confirmed";
+                gainAnalog = gainReadback ? (double)gv["analog_db"] : setup.GainAnalog;
+                gainDigital = gainReadback ? (double)gv["digital_db"] : setup.GainDigital;
+                if (gainReadback && (Math.Abs(gainAnalog - setup.GainAnalog) > 0.5 || Math.Abs(gainDigital - setup.GainDigital) > 0.5))
+                    Trace.WriteLine("TpacGrab：设备读回的增益 " + gainAnalog + " + " + gainDigital + " dB 和设置的 " + setup.GainAnalog + " + " + setup.GainDigital + " dB 不同，文件头记读回值");
                 if (!pulse) { capture.Stop(session).GetAwaiter().GetResult(); return; }
                 string bad = Readback.Mismatch(runningChecks);
                 if (bad != null) throw new InvalidOperationException("设备读回和设置不符，不开发射：" + bad);
@@ -136,7 +137,8 @@ namespace TpacGrab.Sdk
             }
             catch
             {
-                try { if (capture.Running) capture.Stop(session).GetAwaiter().GetResult(); }
+                // 不管 capture 还跑不跑都关一次、读回确认：Pulse 开不了时它自己 Stop，那次关也失败的话 capture 已经不跑了
+                try { offPending = true; StopLocked(); }
                 catch (Exception e) { Trace.WriteLine("TpacGrab：写设置出错后关发射 " + e.Message); }
                 throw;
             }
@@ -196,16 +198,18 @@ namespace TpacGrab.Sdk
                 var dac = new bool[m];
                 var rect = new csEnumRectification[m];
                 var comp = new csEnumCompressionType[m];
-                double[] range = new double[m], start = new double[m];
+                double[] range = new double[m], start = new double[m], gd = new double[m];
+                float[] ga = new float[m];
                 int[] points = new int[m], factor = new int[m];
-                bool[] okD = new bool[m], okR = new bool[m], okA = new bool[m], okT = new bool[m], okX = new bool[m];
+                bool[] okD = new bool[m], okR = new bool[m], okA = new bool[m], okT = new bool[m], okX = new bool[m], okG = new bool[m];
                 acsInt[] tx = new acsInt[m], rx = new acsInt[m];
                 try
                 {
                     fixed (bool* pd = dac)
                     fixed (csEnumRectification* pr = rect)
                     fixed (csEnumCompressionType* pc = comp)
-                    fixed (double* pg = range, ps = start)
+                    fixed (double* pg = range, ps = start, pgd = gd)
+                    fixed (float* pga = ga)
                     fixed (int* pn = points, pf = factor)
                     {
                         using (session.Lock())
@@ -216,6 +220,7 @@ namespace TpacGrab.Sdk
                                 okA[c] = d.GetAscanRange(c, pg + c, pc + c, pn + c, pf + c) & d.GetAscanStart(c, ps + c);
                                 okT[c] = d.GetEmissionEnable(c, out tx[c]);   // acsInt 的 list 由回调在解锁时填（EmuMon 上返回 false）
                                 okX[c] = d.GetReceptionEnable(c, out rx[c]);
+                                okG[c] = d.GetGainAnalog(c, pga + c) & d.GetGainDigital(c, pgd + c);   // 设置文件每个 cycle 都写了增益：每个都读
                             }
                     }
                     int[][] txl = tx.Select((a, c) => okT[c] && a != null && a.list != null ? (int[])a.list.Clone() : null).ToArray();
@@ -259,6 +264,9 @@ namespace TpacGrab.Sdk
 
                     st = !okV ? "unsupported" : volt == null || Math.Abs(volts - volt.Value) <= 1 ? "confirmed" : "mismatch";
                     r["high_voltage_v"] = Item(st, okV ? (object)volts : null, volt, volt == null ? "没设电压：只记读回值" : "设的 " + volt + " V，读回差不过 1 V");
+
+                    r["gain"] = Readback.Gain(Enumerable.Range(0, n).Select(c => c < m && okG[c] ? (double?)ga[c] : null).ToArray(),
+                        Enumerable.Range(0, n).Select(c => c < m && okG[c] ? (double?)gd[c] : null).ToArray(), p.GainAnalog, p.GainDigital, "readback");
                     return r;
                 }
                 finally { foreach (acsInt a in tx.Concat(rx)) if (a != null) a.Dispose(); }
@@ -321,14 +329,25 @@ namespace TpacGrab.Sdk
 
         string Device() { DeviceStatus d = session.Status; return "；设备丢 A 扫 " + d.LostAscan + "，通信错误 " + d.StreamErrors; }
 
-        /// <summary>关发射（设置留在设备里）。</summary>
-        public void Stop() { lock (gate) StopLocked(); }
+        public bool OffPending { get { return offPending; } }
 
+        /// <summary>关发射（设置留在设备里）：stop 命令、空闲定时器。连着时不管 capture 跑不跑都真的关一次、读回 IsPulserEnabled 确认。</summary>
+        public void Stop() { lock (gate) { if (Connected) offPending = true; StopLocked(); } }
+
+        // 要关的（capture 在跑，或上次没确认）才碰硬件；关失败：记着没确认、空闲定时器每秒重试，抛出去（调用方别再开发射）
         void StopLocked()
         {
             idle.Change(Timeout.Infinite, Timeout.Infinite);
             runningText = null;
-            if (capture != null && capture.Running) capture.Stop(session).GetAwaiter().GetResult();
+            if (capture == null || !capture.Running && !offPending) return;
+            offPending = true;
+            try { capture.Stop(session).GetAwaiter().GetResult(); }
+            catch (Exception e)
+            {
+                idle.Change(RetryMs, Timeout.Infinite);
+                throw Readback.OffUnconfirmed(e);
+            }
+            offPending = false;
         }
 
         // 断开前不管 capture 在不在跑都再关一次发射，读回 IsPulserEnabled 确认（驱动的状态；读不到硬件寄存器）；关不掉照样断开（Hangup 还会再关一次）

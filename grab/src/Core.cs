@@ -71,12 +71,42 @@ namespace TpacGrab
     /// </summary>
     public static class Readback
     {
-        public static readonly string[] Keys = { "tgc_off", "averaging_off", "raw_rf", "ctfm_tx1", "rx_aperture", "window", "high_voltage_v" };
+        public static readonly string[] Keys = { "tgc_off", "averaging_off", "raw_rf", "ctfm_tx1", "rx_aperture", "window", "high_voltage_v", "gain" };
         public static readonly string[] States = { "confirmed", "mismatch", "unsupported" };
 
         public static Dictionary<string, object> Item(string state, object value, object expected, string source, string note)
         {
             return new Dictionary<string, object> { { "state", state }, { "value", value }, { "expected", expected }, { "source", source }, { "note", note } };
+        }
+
+        /// <summary>
+        /// gain 项：设置文件给每个 cycle 都写了模拟 / 数字增益（PwSetup.Text），所以逐 cycle 读（原来只读 cycle 0、整帧记它）。a[c] / d[c] 为 null = 第 c 个 cycle 读不回。
+        /// 各 cycle 读回彼此不同 = mismatch（拒采）；全部读回、彼此相同 = confirmed，value 是读回值——和设的差一点（设备按步进量化）时记录、文件头记读回值；
+        /// 有 cycle 读不回 = unsupported（只能记设的值，source = setup_file）。
+        /// </summary>
+        public static Dictionary<string, object> Gain(double?[] a, double?[] d, double wantA, double wantD, string source)
+        {
+            int first = -1, bad = -1, unread = 0;
+            for (int c = 0; c < a.Length; c++)
+            {
+                if (a[c] == null || d[c] == null) { unread++; continue; }
+                if (first < 0) first = c;
+                else if (bad < 0 && (a[c] != a[first] || d[c] != d[first])) bad = c;
+            }
+            Func<double?, double?, string> db = (x, y) => string.Format(CultureInfo.InvariantCulture, "{0} + {1} dB", x, y);
+            Func<int, object> val = c => new Dictionary<string, object> { { "analog_db", a[c] }, { "digital_db", d[c] } };
+            var want = new Dictionary<string, object> { { "analog_db", wantA }, { "digital_db", wantD } };
+            if (bad >= 0)
+                return Item("mismatch", val(bad), want, source, "cycle " + first + " 读回 " + db(a[first], d[first]) + "，cycle " + bad + " 读回 " + db(a[bad], d[bad]) + "：各 cycle 的增益不一样（value 是 cycle " + bad + " 的）");
+            if (first < 0 || unread > 0) return Item("unsupported", null, want, "setup_file", unread + " / " + a.Length + " 个 cycle 读不回增益：记设的值");
+            return Item("confirmed", val(first), want, source, "全部 " + a.Length + " 个 cycle 读回 " + db(a[first], d[first])
+                + (a[first] != wantA || d[first] != wantD ? "，和设的 " + db(wantA, wantD) + " 不同（设备量化）：记录读回值" : ""));
+        }
+
+        /// <summary>关发射没读回确认（真机、mock 同一句话）：确认关掉之前不再开发射，stop 每次都重试硬件，空闲定时器也每秒重试。</summary>
+        public static IOException OffUnconfirmed(Exception e)
+        {
+            return new IOException("关发射没确认（" + e.GetBaseException().Message + "）：发射可能还开着，确认关掉之前不开发射；发 stop 重试（空闲时每秒也自动重试），一直不行就断开设备、断高压", e);
         }
 
         /// <summary>window 项的值：A 扫起点、范围、点数（含两头）、设备的 PointFactor（= 2 × point_factor）。</summary>
@@ -203,7 +233,12 @@ namespace TpacGrab
     }
 
     /// <summary>
-    /// 门内指标（削波只按门内判）：逐帧喂进来，每个门只留门内那一段（64 阵元 × 32 帧整帧留着要 1 GB）。
+    /// 门内指标（削波只按门内判），流式：逐帧只累加门内各点的和、削波数（原来每个门留每帧门内那一段：64 × 64 阵元 × 4095 点 × 32 帧、一个整窗的门
+    /// 就是 1 GiB，门重复给两遍再翻倍）。要用平均帧的项（帧间相关、抖动、噪声）等全部帧到齐后再从已落盘的帧读第二遍；
+    /// 两遍的运算顺序和原来逐帧留段的写法一样（double 累加整数是精确的），结果逐位相同（GrabTests 拿原来的写法对拍）。
+    /// 采样范围相同的门（gates_s 里重复给的、和 gate_s 一样的）只算一份。
+    /// 实测（mock，64 阵元 × 4095 点 × 32 帧、一个整窗的门，比 1 帧热身多涨的峰值私有内存）：原来 +1424 MB，现在 +734 MB，64 帧还是 +735 MB——
+    /// 剩下的是逐帧的大对象垃圾等 GC（mock 每帧新分配一份，真机 PwAssembler.Take 也是），不随帧数涨；常驻的只有一份 double 和（134 MB）。
     /// 门是闭区间：第 k 个采样在门里当且仅当 起 ≤ t0 + k·dt ≤ 止（只留 1e-6 个采样的浮点余量）；超出采集窗的部分截掉。
     /// 原来按 floor / ceil 取，门边不在采样格上时两头各多算一个门外采样，门外紧挨着的削波会被算成门内。
     /// </summary>
@@ -213,8 +248,12 @@ namespace TpacGrab
         readonly double[][] gates;           // null：整个窗当一个门
         readonly int element;
         int[] k0, k1;                        // 每个门的采样范围，闭区间 [k0, k1]
-        List<short[]>[] segs;
-        int n, samples;
+        int[] of;                            // 第 g 个门用第 of[g] 份统计（采样范围和前面的门相同时指向那一个）
+        double[][] sum;                      // 每份：门内各点（[发收对][门内采样]）逐帧累加；算指标时就地除成平均帧
+        long[] clip;
+        Dictionary<string, object>[] res;
+        readonly List<string> files = new List<string>();   // 每帧落盘的 .npy：第二遍从这里读
+        int n, samples, frames;
         double fullScale;
         long clipAny, total;
         double[] self;                       // element 自发自收那一道，逐帧累加（整个窗）
@@ -222,102 +261,136 @@ namespace TpacGrab
 
         public GateStats(double[][] gates, int element) { this.gates = gates; this.element = element; }
 
-        public void Add(GrabFrame f)
+        /// <summary>file：这一帧落盘的 .npy（可以还没写，第二遍才读）；只有单帧的 preview 给 null。</summary>
+        public void Add(GrabFrame f, string file)
         {
             if (First == null)
             {
                 First = f;
                 n = f.N; samples = f.Samples; fullScale = f.FullScale;
                 int g = gates == null ? 1 : gates.Length;
-                k0 = new int[g]; k1 = new int[g]; segs = new List<short[]>[g];
+                k0 = new int[g]; k1 = new int[g]; of = new int[g]; sum = new double[g][]; clip = new long[g];
                 for (int i = 0; i < g; i++)
                 {
-                    segs[i] = new List<short[]>();
                     k0[i] = 0; k1[i] = samples - 1;
-                    if (gates == null) continue;
-                    // 先在 double 里夹到窗内再转 int（门离窗很远时不溢出）
-                    k0[i] = (int)Math.Min(samples, Math.Max(0, Math.Ceiling((gates[i][0] - f.T0) / f.Dt - Eps)));
-                    k1[i] = (int)Math.Max(-1, Math.Min(samples - 1, Math.Floor((gates[i][1] - f.T0) / f.Dt + Eps)));
-                    if (k1[i] < k0[i]) throw new ArgumentException("时间门" + (g > 1 ? " " + i : "") + " [" + Us(gates[i][0]) + ", " + Us(gates[i][1]) + "] µs 不在采集窗 [" + Us(f.T0) + ", " + Us(f.T0 + (samples - 1) * f.Dt) + "] µs 里");
+                    if (gates != null)
+                    {
+                        // 先在 double 里夹到窗内再转 int（门离窗很远时不溢出）
+                        k0[i] = (int)Math.Min(samples, Math.Max(0, Math.Ceiling((gates[i][0] - f.T0) / f.Dt - Eps)));
+                        k1[i] = (int)Math.Max(-1, Math.Min(samples - 1, Math.Floor((gates[i][1] - f.T0) / f.Dt + Eps)));
+                        if (k1[i] < k0[i]) throw new ArgumentException("时间门" + (g > 1 ? " " + i : "") + " [" + Us(gates[i][0]) + ", " + Us(gates[i][1]) + "] µs 不在采集窗 [" + Us(f.T0) + ", " + Us(f.T0 + (samples - 1) * f.Dt) + "] µs 里");
+                    }
+                    of[i] = i;
+                    for (int j = 0; j < i; j++) if (k0[j] == k0[i] && k1[j] == k1[i]) { of[i] = j; break; }
+                    if (of[i] == i) sum[i] = new double[n * n * (k1[i] - k0[i] + 1)];
                 }
                 self = new double[samples];
             }
             else if (f.N != n || f.Samples != samples || f.T0 != First.T0 || f.Dt != First.Dt || f.GainAnalog != First.GainAnalog || f.GainDigital != First.GainDigital)
                 throw new InvalidOperationException("帧的形状、采集窗或增益中途变了（一次 grab / import 的帧要同一组设置）");
             int pairs = n * n;
-            for (int g = 0; g < k0.Length; g++)
-            {
-                int nw = k1[g] - k0[g] + 1;
-                var seg = new short[pairs * nw];
-                for (int p = 0; p < pairs; p++) Array.Copy(f.Data, p * samples + k0[g], seg, p * nw, nw);
-                segs[g].Add(seg);
-            }
             double lim = 0.98 * fullScale;
             short[] d = f.Data;
+            for (int g = 0; g < k0.Length; g++)
+            {
+                if (of[g] != g) continue;
+                int nw = k1[g] - k0[g] + 1;
+                double[] s = sum[g];
+                long c = 0;
+                for (int p = 0; p < pairs; p++)
+                    for (int i = 0, o = p * samples + k0[g], q = p * nw; i < nw; i++) { short v = d[o + i]; s[q + i] += v; if (Math.Abs((int)v) >= lim) c++; }
+                clip[g] += c;
+            }
             for (int i = 0; i < d.Length; i++) if (Math.Abs((int)d[i]) >= lim) clipAny++;
             total += d.Length;
-            int o = f.Index(element, element, 0);
-            for (int i = 0; i < samples; i++) self[i] += d[o + i];
+            int e0 = f.Index(element, element, 0);
+            for (int i = 0; i < samples; i++) self[i] += d[e0 + i];
+            files.Add(file);
+            frames++;
         }
 
         static string Us(double t) { return (t * 1e6).ToString("0.##", CultureInfo.InvariantCulture); }
 
-        public int[] Ascan() { return self.Select(v => (int)Math.Round(v / segs[0].Count)).ToArray(); }
+        public int[] Ascan() { return self.Select(v => (int)Math.Round(v / frames)).ToArray(); }
 
         /// <summary>grab / import 的 metrics：第一个门（没给门时整个窗）的指标 + clip_any（整帧）。</summary>
         public Dictionary<string, object> Metrics()
         {
-            Dictionary<string, object> r = Result(0);
+            var r = new Dictionary<string, object>(Results()[of[0]]);
             r["clip_any"] = clipAny / (double)total;
             return r;
         }
 
         /// <summary>metrics_by_gate：给了的每个门一份，顺序同 gate_s、gates_s；没给门时空。</summary>
-        public object[] ByGate() { return Enumerable.Range(0, gates == null ? 0 : gates.Length).Select(g => (object)Result(g)).ToArray(); }
+        public object[] ByGate() { return Enumerable.Range(0, gates == null ? 0 : gates.Length).Select(g => (object)new Dictionary<string, object>(Results()[of[g]])).ToArray(); }
 
-        /// <summary>第 g 个门：clip_gate、peak_gate（平均帧门内 |x| 最大）、rms_gate（平均帧门内全部发收对的 RMS，散斑 RMS 读它）；
-        /// ≥ 2 帧时再加 snr_gate_db、frame_corr_min、jitter_samples、noise_rms（帧间差分估的单帧噪声）。</summary>
-        Dictionary<string, object> Result(int g)
+        /// <summary>每份门：clip_gate、peak_gate（平均帧门内 |x| 最大）、rms_gate（平均帧门内全部发收对的 RMS，散斑 RMS 读它）；
+        /// ≥ 2 帧时再加 snr_gate_db、frame_corr_min、jitter_samples、noise_rms（帧间差分估的单帧噪声）。只算一次（sum 就地变成平均帧）。</summary>
+        Dictionary<string, object>[] Results()
         {
-            List<short[]> ss = segs[g];
-            int M = ss.Count, len = ss[0].Length, nw = k1[g] - k0[g] + 1;
-            double lim = 0.98 * fullScale;
-            long clip = 0;
-            var mean = new double[len];
-            foreach (short[] s in ss)
-                for (int i = 0; i < len; i++) { mean[i] += s[i]; if (Math.Abs((int)s[i]) >= lim) clip++; }
-            double peak = 0, mm = 0;
-            for (int i = 0; i < len; i++) { mean[i] /= M; peak = Math.Max(peak, Math.Abs(mean[i])); mm += mean[i] * mean[i]; }
-            var r = new Dictionary<string, object>
+            if (res != null) return res;
+            int G = k0.Length, M = frames;
+            var r = new Dictionary<string, object>[G];
+            var mm = new double[G];
+            var peaks = new double[G];
+            for (int g = 0; g < G; g++)
             {
-                { "clip_gate", clip / ((double)len * M) }, { "peak_gate", peak }, { "rms_gate", Math.Sqrt(mm / len) },
-                { "snr_gate_db", null }, { "frame_corr_min", null }, { "jitter_samples", null }, { "noise_rms", null },
-            };
-            if (M < 2) return r;
-            double dd = 0, corr = 1, jit = 0;
-            foreach (short[] s in ss)
-            {
-                double sm = 0, sq = 0;
-                for (int i = 0; i < len; i++) { double e = s[i] - mean[i]; dd += e * e; sm += s[i] * mean[i]; sq += (double)s[i] * s[i]; }
-                corr = Math.Min(corr, sm / Math.Sqrt(Math.Max(sq * mm, 1e-300)));
-                // 抖动：自发自收各道与平均帧的互相关，滞后 −3 … 3 采样里的峰，抛物线细化
-                var c = new double[7];
-                for (int L = -3; L <= 3; L++)
-                    for (int e = 0; e < n; e++)
-                    {
-                        int o = (e * n + e) * nw;
-                        for (int i = Math.Max(0, -L); i < Math.Min(nw, nw - L); i++) c[L + 3] += s[o + i + L] * mean[o + i];
-                    }
-                int b = Array.IndexOf(c, c.Max());
-                double den = b > 0 && b < 6 ? c[b - 1] - 2 * c[b] + c[b + 1] : 0;
-                jit = Math.Max(jit, Math.Abs(b - 3 + (den < 0 ? 0.5 * (c[b - 1] - c[b + 1]) / den : 0)));
+                if (of[g] != g) continue;
+                double[] mean = sum[g];
+                int len = mean.Length;
+                double peak = 0, m2 = 0;
+                for (int i = 0; i < len; i++) { mean[i] /= M; peak = Math.Max(peak, Math.Abs(mean[i])); m2 += mean[i] * mean[i]; }
+                mm[g] = m2; peaks[g] = peak;
+                r[g] = new Dictionary<string, object>
+                {
+                    { "clip_gate", clip[g] / ((double)len * M) }, { "peak_gate", peak }, { "rms_gate", Math.Sqrt(m2 / len) },
+                    { "snr_gate_db", null }, { "frame_corr_min", null }, { "jitter_samples", null }, { "noise_rms", null },
+                };
             }
-            double noise = Math.Sqrt(dd / ((double)len * (M - 1)));
-            r["noise_rms"] = noise;
-            r["snr_gate_db"] = noise > 0 ? (object)(20 * Math.Log10(Math.Max(peak, 1e-300) / noise)) : null;
-            r["frame_corr_min"] = corr;
-            r["jitter_samples"] = jit;
-            return r;
+            if (M >= 2)
+            {
+                // 第二遍：按帧的先后从盘上读回来（每次只有一帧在内存里），每份门的运算顺序同原来逐帧留段的写法
+                var dd = new double[G];
+                var corr = Enumerable.Repeat(1.0, G).ToArray();
+                var jit = new double[G];
+                foreach (string file in files)
+                {
+                    if (file == null) throw new InvalidOperationException("多帧的统计要从落盘的帧读第二遍，这一帧没有落盘");
+                    short[] d = GrabFile.ReadNpy(file, n, n, samples);
+                    for (int g = 0; g < G; g++)
+                    {
+                        if (of[g] != g) continue;
+                        double[] mean = sum[g];
+                        int nw = k1[g] - k0[g] + 1, a = k0[g];
+                        double sm = 0, sq = 0, e2 = dd[g];
+                        for (int p = 0, i = 0; p < n * n; p++)
+                            for (int k = 0, o = p * samples + a; k < nw; k++, i++) { short v = d[o + k]; double e = v - mean[i]; e2 += e * e; sm += v * mean[i]; sq += (double)v * v; }
+                        dd[g] = e2;
+                        corr[g] = Math.Min(corr[g], sm / Math.Sqrt(Math.Max(sq * mm[g], 1e-300)));
+                        // 抖动：自发自收各道与平均帧的互相关，滞后 −3 … 3 采样里的峰，抛物线细化
+                        var c = new double[7];
+                        for (int L = -3; L <= 3; L++)
+                            for (int e = 0; e < n; e++)
+                            {
+                                int o = (e * n + e) * nw, so = (e * n + e) * samples + a;
+                                for (int i = Math.Max(0, -L); i < Math.Min(nw, nw - L); i++) c[L + 3] += d[so + i + L] * mean[o + i];
+                            }
+                        int b = Array.IndexOf(c, c.Max());
+                        double den = b > 0 && b < 6 ? c[b - 1] - 2 * c[b] + c[b + 1] : 0;
+                        jit[g] = Math.Max(jit[g], Math.Abs(b - 3 + (den < 0 ? 0.5 * (c[b - 1] - c[b + 1]) / den : 0)));
+                    }
+                }
+                for (int g = 0; g < G; g++)
+                {
+                    if (of[g] != g) continue;
+                    double noise = Math.Sqrt(dd[g] / ((double)sum[g].Length * (M - 1)));
+                    r[g]["noise_rms"] = noise;
+                    r[g]["snr_gate_db"] = noise > 0 ? (object)(20 * Math.Log10(Math.Max(peaks[g], 1e-300) / noise)) : null;
+                    r[g]["frame_corr_min"] = corr[g];
+                    r[g]["jitter_samples"] = jit[g];
+                }
+            }
+            return res = r;
         }
     }
 
@@ -349,8 +422,11 @@ namespace TpacGrab
             // 子孔径：文件里只有这 n × n，阵元从 0 编号（tx_first=0，pastudio.py 现有读法直接能读）；探头上的起始阵元另记在 element_offset
             s.Append("pitch_m=" + Inv(cfg.Pitch) + "\r\ntx_first=0\r\ntx_count=1\r\ntime_zero_s=0\r\nmode=ctfm\r\ntfm_step=1\r\n");
             s.Append("gain_analog_db=" + Inv(d.GainAnalog) + "\r\ngain_digital_db=" + Inv(d.GainDigital) + "\r\nelement_offset=" + cfg.FirstElement + "\r\n");
-            // 以下是后加的键（pastudio.py 不用、不冲突）：有效位数、批次、读回来源——再 import 时原样带回记录
-            s.Append("effective_bits=" + d.EffectiveBits + "\r\nbatch=" + Json.Str(config, "batch") + "\r\ntcg_on_rf=" + (tcgOn ? 1 : 0) + "\r\naveraging_count=1\r\n");
+            // 以下是后加的键（pastudio.py 不用、不冲突）：有效位数、批次、读回来源——再 import 时原样带回记录。
+            // tcg_on_rf、averaging_count 只在知道时写（import 的源文件没记时 value 是 null）：不把「不知道」写成「关 / 1」
+            s.Append("effective_bits=" + d.EffectiveBits + "\r\nbatch=" + Json.Str(config, "batch") + "\r\n");
+            if (tcg is bool) s.Append("tcg_on_rf=" + (tcgOn ? 1 : 0) + "\r\n");
+            if (Json.Get(Json.Get(rb, "averaging"), "value") != null) s.Append("averaging_count=1\r\n");
             foreach (string k in new[] { "tcg_on_rf", "averaging" })
                 foreach (string f in new[] { "state", "source" })
                 {
@@ -389,8 +465,9 @@ namespace TpacGrab
                 { "tx_rx_map", new Dictionary<string, object> { { "kind", "ctfm_single_element" }, { "tx_first", 0 } } },
                 { "fs_hz", fs }, { "t_first_sample_s", d.T0 },
                 { "gain_analog_db", gain(d.GainAnalog) }, { "gain_digital_db", gain(d.GainDigital) },
+                // 契约要布尔：不知道时（import 的源文件没记）也写 false，config.readback.tcg_on_rf 写明 value = null、source = file_header_missing
                 { "filter", d.Filter }, { "tcg_on_rf", tcgOn },
-                // 平均 > 1 的数据进不来（真机读回开着平均就拒采，import 文件头记了平均就拒收），这里总是 1；来源在 config.readback.averaging
+                // 平均 > 1 的数据进不来（真机读回开着平均就拒采，import 文件头记了平均就拒收），这里总是 1；来源在 config.readback.averaging（不知道时同上）
                 { "averaging", new Dictionary<string, object> { { "count", 1 }, { "mode", "none" } } },
                 { "config", config },
             };

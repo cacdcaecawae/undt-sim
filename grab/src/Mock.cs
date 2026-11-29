@@ -2,10 +2,13 @@
 // 真谱 S(f) 当整链复谱句柄传进去，所以数据和 Python 黄金模型是同一套物理（标定拟合能在 mock 数据上闭环）；
 // 逐帧只加噪声、量化、削波。场景（真谱、材料、试块）可编程：scene 请求或 --scene 文件，不给时用 DefaultScene；
 // 场景的 checks（{键: "mismatch"|"unsupported"}）强制读回检查的状态，向导和测试拿它演拒采；shot.mock.frame_time_s 模拟设备出帧的节拍（测取消用）。
+// 场景的 device 模拟设备故障：fail_off（接下来几次关发射失败）、gain_step_db / gain_cycle_delta_db（增益读回量化 / 某个 cycle 不一样）。
+// 关发射的状态机同真机（SdkSource）：关不掉记 offPending，不再开发射，stop / 空闲定时器重试。
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
+using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -14,7 +17,7 @@ using System.Threading.Tasks;
 
 namespace TpacGrab
 {
-    sealed class MockSource : IGrabSource
+    sealed class MockSource : IGrabSource, IStoppable
     {
         /// <summary>内置默认场景：三块独立圆柱平底孔参考块（Φ3 孔 + 孔后 15 mm 的 Φ15 台阶面 + 再 5 mm 的底面，声轴离侧壁 25 mm）和一块
         /// 另一批材料的目标件（Φ2 孔）。counts_per_unit 实测定的：16 阵元 5 MHz 接触式探头下 ref-50 的 Φ3 孔在 40 dB 增益时约占满刻度的 40 %。</summary>
@@ -43,6 +46,13 @@ namespace TpacGrab
         readonly Dictionary<string, float[]> cache = new Dictionary<string, float[]>();
         long frameNo;
         double lastStart, lastRange = 20e-6;   // 「设备里」现在的窗：同真机，configure 写 0 / 20 µs，之后是最近一次采集的
+        double lastGainA = 20, lastGainD;      // 「设备里」现在的增益：同真机，configure 写 20 + 0 dB
+        // 发射：同真机，预览之间一直开着，5 s 没人取帧自己关；关不掉（device.fail_off）记 offPending，空闲定时器每秒重试
+        readonly object gate = new object();
+        readonly Timer idle;
+        bool pulsing;
+        volatile bool offPending;
+        int failOff;
 
         public MockSource(string sceneJson)
         {
@@ -50,6 +60,27 @@ namespace TpacGrab
                 throw new InvalidOperationException("undt.dll 的结构体布局和 grab\\src\\Native.cs 不一致（照 engine\\undt_api.h 更新）");
             SetScene(Json.Read(sceneJson ?? DefaultScene));
             Marshal.Prelink(typeof(UndtNative).GetMethod("undt_compute_v4"));   // 缺 dll、缺 ABI 4 入口在这里就报，不等到第一次采集
+            idle = new Timer(_ => { try { Stop(); } catch (Exception e) { Console.Error.WriteLine("TpacGrab（mock）：空闲关发射 " + e.Message); } });
+        }
+
+        public bool OffPending { get { return offPending; } }
+
+        /// <summary>stop：同真机，每次都关一次（mock 一直「连着」）。</summary>
+        public void Stop() { lock (gate) { offPending = true; StopLocked(); } }
+
+        void StopLocked()
+        {
+            idle.Change(Timeout.Infinite, Timeout.Infinite);
+            if (!pulsing && !offPending) return;
+            pulsing = false;           // 同 PwCapture.Stop：先停拼帧再关
+            offPending = true;
+            if (failOff > 0)
+            {
+                failOff--;
+                idle.Change(1000, Timeout.Infinite);
+                throw Readback.OffUnconfirmed(new IOException("mock：场景让关发射失败（device.fail_off）"));
+            }
+            offPending = false;
         }
 
         public bool Connected { get { return true; } }
@@ -76,16 +107,24 @@ namespace TpacGrab
             object ck = Json.Get(s, "checks");
             if (ck != null && !(ck is Dictionary<string, object> cd && cd.All(kv => Readback.Keys.Contains(kv.Key) && Readback.States.Contains(kv.Value as string))))
                 throw new ArgumentException("场景的 checks：键只认 " + string.Join("、", Readback.Keys) + "，值只认 " + string.Join(" / ", Readback.States));
+            object dev = Json.Get(s, "device");
+            if (dev != null && !(dev is Dictionary<string, object> dd && dd.Keys.All(k => k == "fail_off" || k == "gain_step_db" || k == "gain_cycle_delta_db")))
+                throw new ArgumentException("场景的 device：键只认 fail_off、gain_step_db、gain_cycle_delta_db");
+            double fo = Json.Num(dev, "fail_off", 0), step = Json.Num(dev, "gain_step_db", 0);
+            Json.Num(dev, "gain_cycle_delta_db", 0);   // 不是有限数就抛
+            if (!(fo >= 0 && fo <= 1000 && fo == Math.Floor(fo)) || step < 0) throw new ArgumentException("场景的 device：fail_off 要是 0–1000 的整数，gain_step_db ≥ 0");
             scene = s;
+            lock (gate) failOff = (int)fo;
             cache.Clear();
             if (cfg != null) BuildSpectrum(cfg);
         }
 
         public void Configure(GrabConfig c)
         {
+            lock (gate) StopLocked();   // 同真机：已经配置过时先关发射再换
             cfg = null;
             cache.Clear();
-            lastStart = 0; lastRange = 20e-6;
+            lastStart = 0; lastRange = 20e-6; lastGainA = 20; lastGainD = 0;
             BuildSpectrum(c);
             cfg = c;
         }
@@ -105,13 +144,25 @@ namespace TpacGrab
                 { "rx_aperture", new Dictionary<string, object> { { "count", last - first + 1 }, { "first", cfg.FirstElement + first }, { "last", cfg.FirstElement + last }, { "aperture_max", PwSetup.MaxRx } } },
                 { "window", Readback.Window(p.Start, p.Range, p.Points + 1, 2 * p.PointFactor) },
                 { "high_voltage_v", cfg.VoltageV },
+                { "gain", new Dictionary<string, object> { { "analog_db", lastGainA }, { "digital_db", lastGainD } } },
             };
             object forced = Json.Get(scene, "checks");
-            return want.ToDictionary(kv => kv.Key, kv =>
+            Dictionary<string, object> r = want.ToDictionary(kv => kv.Key, kv =>
             {
                 string st = Json.Str(forced, kv.Key) ?? "confirmed";
                 return (object)Readback.Item(st, st == "confirmed" ? kv.Value : null, kv.Value, "mock", st == "confirmed" ? "mock：读回就是设置" : "mock：场景强制 " + st);
             });
+            // 增益没强制时同真机逐 cycle 读：每个 cycle 按 device.gain_step_db 量化，最后一个 cycle 的模拟增益再多 gain_cycle_delta_db
+            if (Json.Str(forced, "gain") == null)
+            {
+                object dev = Json.Get(scene, "device");
+                double step = Json.Num(dev, "gain_step_db", 0), delta = Json.Num(dev, "gain_cycle_delta_db", 0);
+                Func<double, double> q = v => step > 0 ? Math.Round(v / step) * step : v;
+                int n = p.CycleCount;
+                r["gain"] = Readback.Gain(Enumerable.Range(0, n).Select(c => (double?)(q(lastGainA) + (c == n - 1 ? delta : 0))).ToArray(),
+                    Enumerable.Repeat((double?)q(lastGainD), n).ToArray(), lastGainA, lastGainD, "mock");
+            }
+            return r;
         }
 
         double Truth(string k, double dflt) { return Json.Num(Json.Get(scene, "truth"), k, dflt); }
@@ -245,19 +296,43 @@ namespace TpacGrab
             var sps = (Dictionary<string, object>)Json.Get(scene, "specimens");
             string id = Json.Str(shot.Mock, "specimen") ?? sps.Keys.First();
             if (!sps.ContainsKey(id)) throw new ArgumentException("场景里没有试块 " + id + "（有：" + string.Join("、", sps.Keys) + "）");
-            double fs = cfg.Fs, G = shot.GainAnalog + shot.GainDigital;
-            int points = (int)Math.Round(shot.Range * fs) + 1, k0 = (int)Math.Round(shot.Start * fs), n = cfg.NEl;
-            int seed = (int)Truth("seed", 1);
             double frameTime = Json.Num(shot.Mock, "frame_time_s", 0);
             if (!(frameTime >= 0 && frameTime <= 10)) throw new ArgumentException("mock.frame_time_s 要在 0–10 s");
-            // 同真机：设置「写进设备」、读回，有 mismatch 不开发射
-            lastStart = shot.Start; lastRange = shot.Range;
+            lock (gate)
+            {
+                idle.Change(Timeout.Infinite, Timeout.Infinite);
+                try
+                {
+                    if (offPending) StopLocked();   // 同真机：上次关发射没确认时先重试，还关不掉就抛出去、不开发射
+                    Frames(shot, frames, sink, id, sps[id], frameTime);
+                }
+                catch
+                {
+                    offPending = true;   // 同真机：出错 / 取消后不管开没开都关一次、读回确认
+                    try { StopLocked(); } catch (Exception e) { Console.Error.WriteLine("TpacGrab（mock）：出错 / 取消后关发射 " + e.Message); }
+                    throw;
+                }
+                idle.Change(5000, Timeout.Infinite);
+            }
+        }
+
+        void Frames(GrabShot shot, int frames, Action<GrabFrame> sink, string id, object sp, double frameTime)
+        {
+            double fs = cfg.Fs;
+            int points = (int)Math.Round(shot.Range * fs) + 1, k0 = (int)Math.Round(shot.Start * fs), n = cfg.NEl;
+            int seed = (int)Truth("seed", 1);
+            // 同真机：设置「写进设备」、读回，有 mismatch 不开发射；增益按读回的记、按读回的合成（设备量化后实际用的是它）
+            lastStart = shot.Start; lastRange = shot.Range; lastGainA = shot.GainAnalog; lastGainD = shot.GainDigital;
             Dictionary<string, object> checks = Checks();
             string bad = Readback.Mismatch(checks);
             if (bad != null) throw new InvalidOperationException("设备读回和设置不符，不开发射：" + bad);
+            object gain = checks["gain"];
+            bool gainRead = Json.Str(gain, "state") == "confirmed";
+            double ga = gainRead ? Json.Num(Json.Get(gain, "value"), "analog_db") : shot.GainAnalog, gd = gainRead ? Json.Num(Json.Get(gain, "value"), "digital_db") : shot.GainDigital, G = ga + gd;
+            pulsing = true;
             // 可编程的故障：延迟窗对时偏差（只在 start > 0 时）、增益步进误差（每 6 dB 多出这么多）
             int i0 = k0 + (k0 > 0 ? (int)Truth("timing_error_samples", 0) : 0);
-            float[] det = Deterministic(id, sps[id], Json.Num(shot.Mock, "x_m", 0), Json.Num(shot.Mock, "y_m", 0), i0, points, shot.PrfScale);
+            float[] det = Deterministic(id, sp, Json.Num(shot.Mock, "x_m", 0), Json.Num(shot.Mock, "y_m", 0), i0, points, shot.PrfScale);
             object mount = Json.Get(shot.Mock, "mount");
             int mh = seed * 7919;
             foreach (char ch in Convert.ToString(mount ?? 0, CultureInfo.InvariantCulture)) mh = mh * 31 + ch;
@@ -289,7 +364,7 @@ namespace TpacGrab
                 });
                 sink(new GrabFrame
                 {
-                    N = n, Samples = points, T0 = k0 / fs, Dt = 1 / fs, GainAnalog = shot.GainAnalog, GainDigital = shot.GainDigital, GainReadback = true,
+                    N = n, Samples = points, T0 = k0 / fs, Dt = 1 / fs, GainAnalog = ga, GainDigital = gd, GainReadback = gainRead,
                     Data = data, Seq = no, Hardware = "OEMPAmini", Serial = "MOCK", Simulated = true, EffectiveBits = 14, Checks = checks,
                 });
             }
@@ -302,6 +377,7 @@ namespace TpacGrab
 
         public void Dispose()
         {
+            idle.Dispose();
             if (spec != IntPtr.Zero) UndtNative.undt_spectrum_release_v4(spec);
             if (ctx != IntPtr.Zero) UndtNative.undt_destroy(ctx);
             spec = ctx = IntPtr.Zero;
