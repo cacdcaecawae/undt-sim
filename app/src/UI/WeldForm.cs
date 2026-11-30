@@ -548,11 +548,12 @@ namespace UndtSim
             catch (UnauthorizedAccessException) { }
         }
 
-        // 标定 ▾：新建实验标定向导（M3，CalibWizard）、导入 .undtcal.json、当前标定详情、解除标定；灰字一行是当前标定
+        // 标定 ▾：新建实验标定向导（M3，CalibWizard）、试块库（加改删）、导入 .undtcal.json、当前标定详情、解除标定；灰字一行是当前标定
         ContextMenuStrip CalMenu()
         {
             var m = Ios.Menu();
             m.Items.Add(new ToolStripMenuItem("新建实验标定向导…", null, (s, e) => OpenCalibWizard()));
+            m.Items.Add(new ToolStripMenuItem("试块库…", null, (s, e) => { using (var d = new BlockSheet()) d.ShowDialog(this); }));   // 加、改、删试块；向导里只选
             m.Items.Add(new ToolStripMenuItem("导入标定配置 (.undtcal)…", null, (s, e) => ImportCalibrationDialog()));
             m.Items.Add(new ToolStripMenuItem("当前标定详情…", null, (s, e) => ShowCalibration()));
             m.Items.Add(new ToolStripMenuItem("解除标定", null, (s, e) => UnbindCalibration()));
@@ -579,9 +580,9 @@ namespace UndtSim
         internal void SyncCalMenu(ToolStrip m)
         {
             CalibrationProfile p = setup.Cal;
-            m.Items[2].Enabled = p != null;
-            m.Items[3].Enabled = p != null || setup.CalError != null;
-            m.Items[5].Text = "当前标定：" + (p != null ? p.Id + " · " + p.ReleaseName : setup.CalError != null ? "档案坏了（不能用）" : "名义参数（未标定）");
+            m.Items[3].Enabled = p != null;                                  // 次序见 CalMenu：向导、试块库、导入、详情、解除、分隔、灰字
+            m.Items[4].Enabled = p != null || setup.CalError != null;
+            m.Items[6].Text ="当前标定：" + (p != null ? p.Id + " · " + p.ReleaseName : setup.CalError != null ? "档案坏了（不能用）" : "名义参数（未标定）");
         }
 
         void ImportCalibrationDialog()

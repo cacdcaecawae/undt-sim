@@ -1,5 +1,7 @@
-// 试块库（向导第 ② 步「试块库…」）：左边试块表 + 选中那块的尺寸，右边按尺寸实时画的截面（探头、平底孔、沉孔，三个回波的深度）。
-// 库存在 %LocalAppData%\UndtSim\blocks.json（BlockLibrary），关窗就存；「放进试块清单」用选用的几块换掉向导的清单。
+// 试块库：左边试块表 + 选中那块的尺寸，右边按尺寸实时画的截面（探头、平底孔、沉孔，三个回波的深度）。两种开法：
+//   「标定 ▾ → 试块库…」（主窗口）：加、改、删试块；向导第 ② 步「选试块…」：只选（尺寸只读），「放进试块清单」用选用的几块换掉向导的清单。
+//   以前只能在向导里打开、在那里加改删（2026-11-30 用户：标定窗口里再套一层试块库编辑很乱，标定时只要选）。
+// 库存在 %LocalAppData%\UndtSim\blocks.json（BlockLibrary），关窗就存。
 // 现在只有一种形式：圆柱 + 从底面钻的平底孔（沉孔可选），见 LibBlock。
 using System;
 using System.Collections.Generic;
@@ -25,13 +27,16 @@ namespace UndtSim
         readonly int tableW;
         int cur = -1;
         bool loading, warned;
+        internal readonly bool PickOnly;   // 向导里开的：只选、不改
 
-        public BlockSheet() : base("试块库", Theme.Px(850))
+        public BlockSheet(bool pick = false) : base(pick ? "选试块" : "试块库", Theme.Px(850))
         {
-            HeadLeft.Controls.Add(new Label { Text = "圆柱 + 底面钻的平底孔（沉孔可选）· mm", AutoSize = true, Font = Theme.Small, ForeColor = Theme.Muted, Margin = new Padding(Theme.Px(8), Theme.Px(3), 0, 0) });
+            PickOnly = pick;
+            HeadLeft.Controls.Add(new Label { Text = pick ? "只选（尺寸在主窗口「标定 ▾ → 试块库…」里改）· mm" : "圆柱 + 底面钻的平底孔（沉孔可选）· mm", AutoSize = true, Font = Theme.Small, ForeColor = Theme.Muted, Margin = new Padding(Theme.Px(8), Theme.Px(3), 0, 0) });
             int secW = Theme.Px(280), gap = Theme.Px(20);   // 截面下面「回波：孔底 380 · 沉孔底 395 · 底面 400 mm」要 ~260 px
             tableW = W - secW - gap;
-            Table = new BlockTable(view) { LastHead = "选用", Progress = b => Lib[view.IndexOf(b)].Use ? "✓ 选用" : "" };
+            Table = pick ? new BlockTable(view) { LastHead = "选用", Progress = b => Lib[view.IndexOf(b)].Use ? "✓ 选用" : "" }
+                         : new BlockTable(view) { LastHead = "材料", Progress = b => Lib[view.IndexOf(b)].Material };
             Table.Margin = Padding.Empty;
             scroll.Controls.Add(Table);
             var left = new FlowLayoutPanel { FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Margin = Padding.Empty };
@@ -40,8 +45,13 @@ namespace UndtSim
             first.Margin = new Padding(0, Theme.Px(10), 0, Theme.Px(3));
             left.Controls.Add(first);
             left.Controls.Add(CalibWizard.Row("直径 D", CalibWizard.Box(Dd, 52), "高 C", CalibWizard.Box(Cc, 52), "孔径 ø", CalibWizard.Box(Dia, 44), "孔深 B", CalibWizard.Box(Bb, 52), "mm"));
-            left.Controls.Add(CalibWizard.Row("沉孔 Φ", CalibWizard.Box(CbDia, 44), "深", CalibWizard.Box(CbDepth, 44), "mm", new Tip(() => "孔口的沉孔：它的底面那一圈就是台阶面（到时用，不当幅值基准）。\n没有沉孔两个都填 0"), "选用", Use));
-            left.Controls.Add(CalibWizard.Row(NewOne, Delete));
+            left.Controls.Add(CalibWizard.Row("沉孔 Φ", CalibWizard.Box(CbDia, 44), "深", CalibWizard.Box(CbDepth, 44), "mm", new Tip(() => "孔口的沉孔：它的底面那一圈就是台阶面（到时用，不当幅值基准）。\n没有沉孔两个都填 0")));
+            if (pick)
+            {
+                left.Controls.Add(CalibWizard.Row("选用", Use));
+                foreach (Control c in new Control[] { NameBox, MatBox, Dd, Cc, Dia, Bb, CbDia, CbDepth }) c.Enabled = false;
+            }
+            else left.Controls.Add(CalibWizard.Row(NewOne, Delete));
             left.Controls.Add(Note);
             Note.MaximumSize = new Size(tableW, 0);
             Section.Size = new Size(secW, Theme.Px(430));
@@ -74,7 +84,7 @@ namespace UndtSim
             CalibWizard.Style(Put, 1);
             foreach (RButton b in new[] { NewOne, Delete, close }) CalibWizard.Style(b, 0);   // 和向导一样：一个蓝色主按钮，其余描边
             Put.Click += (s, e) => { if (Problem() == null) { DialogResult = DialogResult.OK; Close(); } };
-            AddButtons(Put, close);
+            if (pick) AddButtons(Put, close); else { close.Text = "完成"; CalibWizard.Style(close, 1); AddButtons(close); }
             CancelButton = close;
             Sync();
             Table.Selected = Math.Max(0, Lib.FindIndex(b => b.Use));
@@ -129,7 +139,7 @@ namespace UndtSim
             scroll.Size = new Size(tableW, Math.Min(Table.Height, cap));
             Section.Block = cur >= 0 ? Lib[cur] : null;
             Section.Invalidate();
-            string own = cur >= 0 ? Lib[cur].Check() : null, all = Problem();
+            string own = cur >= 0 ? Lib[cur].Check() : null, all = PickOnly ? Problem() : null;   // 改库时不管选没选用（选在向导里）
             Note.Text = own ?? all ?? "";
             Put.Enabled = all == null;
             Delete.Enabled = Lib.Count > 1;

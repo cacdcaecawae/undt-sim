@@ -1116,8 +1116,8 @@ class UiSmokeTest
 
         ContextMenuStrip cm = f.calMenu;
         f.SyncCalMenu(cm);
-        Check(cm.Items.Cast<ToolStripItem>().Where(i => !(i is ToolStripSeparator)).Select(i => i.Text).SequenceEqual(new[] { "新建实验标定向导…", "导入标定配置 (.undtcal)…", "当前标定详情…", "解除标定", "当前标定：名义参数（未标定）" })
-            && cm.Items[0].Enabled && cm.Items[1].Enabled && !cm.Items[2].Enabled && !cm.Items[3].Enabled && !cm.Items[5].Enabled, "标定 ▾：向导、导入 .undtcal、详情 / 解除（没绑时灰），灰字一行当前标定");
+        Check(cm.Items.Cast<ToolStripItem>().Where(i => !(i is ToolStripSeparator)).Select(i => i.Text).SequenceEqual(new[] { "新建实验标定向导…", "试块库…", "导入标定配置 (.undtcal)…", "当前标定详情…", "解除标定", "当前标定：名义参数（未标定）" })
+            && cm.Items[0].Enabled && cm.Items[1].Enabled && cm.Items[2].Enabled && !cm.Items[3].Enabled && !cm.Items[4].Enabled && !cm.Items[6].Enabled, "标定 ▾：向导、试块库、导入 .undtcal 能点，详情 / 解除没绑时灰，灰字一行当前标定");
         string seen = Modal<CalibWizard>(() => cm.Items[0].PerformClick());
         Check(seen != null && seen.Contains("实验标定向导") && seen.Contains("上一步") && seen.Contains("下一步") && f.Wizard == null, "标定 ▾ → 新建实验标定向导…：开出四步向导（模态），关掉后主窗口不留引用：" + seen);
 
@@ -2323,9 +2323,9 @@ class UiSmokeTest
 
             // 解除标定 → 名义：胶囊收起、摘要回去、f0 / 带宽解锁、虚拟参考孔又算、工件声速回材料预设
             f.SyncCalMenu(f.calMenu);
-            Check(f.calMenu.Items[2].Enabled && f.calMenu.Items[3].Enabled && f.calMenu.Items[5].Text == "当前标定：" + cp.Id + " · 已验证", "标定 ▾：绑了档案时详情、解除能点，灰字写档案");
+            Check(f.calMenu.Items[3].Enabled && f.calMenu.Items[4].Enabled && f.calMenu.Items[6].Text == "当前标定：" + cp.Id + " · 已验证", "标定 ▾：绑了档案时详情、解除能点，灰字写档案");
             fr = f.frames;
-            f.calMenu.Items[3].PerformClick();
+            f.calMenu.Items[4].PerformClick();
             Check(f.setup.Cal == null && f.setup.Calibration == "" && f.setup.MinReader == 0 && !f.calChip.Visible && t.Rows[0].Summary == "平板 · 碳钢" && t.Rows[1].Summary == "16 阵元 · 接触"
                 && t.Rows.First(x => x.Stage == Env).Summary == "散斑 无" && f.modified && f.setup.CL != cp.Cl, "解除标定：回名义，胶囊收起、摘要回去、声速回材料预设：" + string.Join(" | ", t.Rows.Select(x => x.Summary)));
             if (live)
@@ -2352,8 +2352,16 @@ class UiSmokeTest
         // 工程是接触式探头：向导的探头参数和摘要用工程的（用户在工作台改成 128 阵元，向导还写 16）；楔块探头的工程不动记住的。不显示、不关窗（不写 wizard.txt）
         var contact = new WeldSetup { HasWedge = false, Elements = 128, Pitch = 0.8, ElemWidth = 0.7, Length = 12, Freq = 5, Band = 70 };
         using (var cw = new CalibWizard(f, null, contact))
+        {
             Check(cw.nEl.Value == 128 && Math.Abs(cw.pitch.Value - 0.8) < 1e-9 && Math.Abs(cw.width.Value - 0.7) < 1e-9 && cw.elev.Value == 12 && cw.f0.Value == 5 && cw.summary.Text.Contains("128 阵元 · 5 MHz"),
                 "接触式工程打开向导：探头用工程的 128 阵元 / 0.8 / 0.7 / 12 mm / 5 MHz，摘要「" + cw.summary.Text + "」");
+            // 探头孔径对试块太宽（td-test-2：128 阵元 0.8 mm = 102 mm 放在 Φ50 / Φ125 的 F13 上，侧壁波进门）：第 ① 步连接前就红字说，建议的「中间几个阵元」按同一规则再算一遍放得下
+            string adv = cw.ApertureAdvice();
+            var mm = adv == null ? null : System.Text.RegularExpressions.Regex.Match(adv, "用中间 (\\d+) 个阵元");
+            int sug = mm != null && mm.Success ? int.Parse(mm.Groups[1].Value) : 0;
+            cw.S.Elements = sug > 0 ? sug : 128;
+            Check(sug >= 8 && sug < 128 && cw.ApertureAdvice() == null && cw.apertureNote.Text == adv, "128 阵元 0.8 mm 对 Φ50 的 F13 太宽：第 ① 步就提示，建议中间 " + sug + " 个（按它算放得下）：" + adv);
+        }
         using (var ww = new CalibWizard(f, null, new WeldSetup { Elements = 64 }))
             Check(ww.nEl.Value != 64, "楔块探头的工程不改向导的探头（向导只标接触式）：阵元数 " + ww.nEl.Value);
         f.OpenCalibWizard(false);
@@ -2362,27 +2370,48 @@ class UiSmokeTest
         {
             Func<string> ids = () => string.Join(",", w.S.Blocks.Select(b => b.Id));
             Check(ids() == "F13-5-25-3,F13-5-50-3,F13-5-75-3", "没有试块库文件：向导的试块清单是库里默认选用的 F13 ø3 25 / 50 / 75：" + ids());
+            // 试块的加、改、删在主窗口「标定 ▾ → 试块库…」；向导第 ② 步「选试块…」只选（2026-11-30 用户：标定窗口里再套一层试块库编辑很乱）
+            Func<Func<BlockSheet, string>, Func<Task>, Task<string>> drive = async (how, open) =>
+            {
+                string trouble = "试块库窗口没弹出来";
+                var timer = new System.Windows.Forms.Timer { Interval = 150 };
+                timer.Tick += (s, e) =>
+                {
+                    BlockSheet d = Application.OpenForms.OfType<BlockSheet>().FirstOrDefault();
+                    if (d == null) return;
+                    timer.Stop();
+                    try { trouble = how(d); }
+                    catch (Exception ex) { trouble = "异常：" + ex.Message; }
+                    if (!d.IsDisposed && d.Visible) d.Close();   // 选试块正常时已经点了「放进试块清单」
+                };
+                timer.Start();
+                await open();
+                timer.Dispose();
+                return trouble;
+            };
+            w.Visible = false;   // 主窗口的菜单只在向导关着时点得到（向导是模态的）；测试里向导不模态，先藏起来
+            var libItem = f.calMenu.Items.OfType<ToolStripMenuItem>().FirstOrDefault(i => i.Text == "试块库…");
+            Check(libItem != null, "主窗口「标定 ▾」里有「试块库…」");
+            string libTrouble = libItem == null ? "没有菜单项" : await drive(d => DriveBlocks(d, bin), () => { libItem.PerformClick(); return Task.CompletedTask; });
+            Check(libTrouble == null, "试块库（主窗口，加改删）：" + libTrouble);
+            w.Visible = true;
             w.Go(1);
             await Task.Delay(100);
-            string trouble = "试块库窗口没弹出来";
-            var timer = new System.Windows.Forms.Timer { Interval = 150 };
-            timer.Tick += (s, e) =>
-            {
-                BlockSheet d = Application.OpenForms.OfType<BlockSheet>().FirstOrDefault();
-                if (d == null) return;
-                timer.Stop();
-                try { trouble = DriveBlocks(d, bin); }
-                catch (Exception ex) { trouble = "异常：" + ex.Message; }
-                if (!d.IsDisposed && d.Visible) d.Close();   // 正常时已经点了「放进试块清单」
-            };
-            timer.Start();
-            await w.OpenLibrary();
-            timer.Dispose();
-            Check(trouble == null, "试块库窗口：" + trouble);
+            string pickTrouble = await drive(DrivePick, w.OpenLibrary);
+            Check(pickTrouble == null, "向导「选试块…」：" + pickTrouble);
             Check(ids() == "F13-5-25-3,F13-5-50-3,F13-5-75-3,台阶样件测试,F13-5-380-2" && w.Table.Rows.Count == 5 && w.LayoutCheck() == null,
                 "「放进试块清单」：选用的 5 块按孔深排换掉向导的清单（最浅的 F13-5/25/3 是参考孔），排版：" + ids() + " " + w.LayoutCheck());
             var back = BlockLibrary.Load();
             Check(back.Count == 15 && back[14].Name == "台阶样件测试" && back[14].Use && back[5].Use && back[5].B == 380, "关窗存进库：新加的块、选用都在，改坏又改回的孔深是 380");
+            // 向导里的尺寸只读，直径单列（D = 2e）
+            w.Table.Selected = 4;
+            Check(!w.bDepth.Enabled && !w.bSide.Enabled && w.bSide.Value == 125 && w.S.Blocks[4].Side == 62.5, "向导里试块尺寸只读、显示直径 D：" + w.bSide.Value);
+            // 反射体都挤在一个深度（td-test-2 只放了 F13-5-380-2：孔 380、台阶面 395、底面 400）：声速、零点分不开，第 ② 步就说
+            var all = w.S.Blocks.ToList();
+            w.S.Blocks.RemoveAll(b => b.Id != "F13-5-380-2");
+            string dep = w.DepthAdvice();
+            w.S.Blocks.Clear(); w.S.Blocks.AddRange(all);
+            Check(dep != null && dep.Contains("一个深度") && w.DepthAdvice() == null, "只有 380 mm 一块：提示声速、零点分不开；25–380 mm 几块：不提示：" + dep);
         }
         finally
         {
@@ -2392,11 +2421,11 @@ class UiSmokeTest
         }
     }
 
-    // 在试块库的模态窗口里一步步点（计时器里调）；都对返回 null，不然返回哪一步不对
+    // 在试块库（主窗口「标定 ▾ → 试块库…」，加改删）的模态窗口里一步步点（计时器里调）；都对返回 null，不然返回哪一步不对
     static string DriveBlocks(BlockSheet d, string bin)
     {
-        if (!(d.Lib.Count == 14 && d.Table.Rows.Count == 14 && d.Table.Selected == 6 && d.NameBox.Text == "F13-5/25/3" && d.Section.Block == d.Lib[6] && d.Put.Enabled))
-            return "打开时应是 14 块、选中第一块选用的 F13-5/25/3、能放进清单：选中 " + d.Table.Selected + "「" + d.NameBox.Text + "」";
+        if (!(!d.PickOnly && d.Lib.Count == 14 && d.Table.Rows.Count == 14 && d.Table.Selected == 6 && d.NameBox.Text == "F13-5/25/3" && d.Section.Block == d.Lib[6] && d.NameBox.Enabled && d.NewOne.Parent != null))
+            return "打开时应是 14 块、选中第一块选用的 F13-5/25/3、尺寸能改、有「＋ 新试块」：选中 " + d.Table.Selected + "「" + d.NameBox.Text + "」";
         const TextFormatFlags one = TextFormatFlags.NoPadding | TextFormatFlags.SingleLine;
         string wide = d.Lib.SelectMany(b => BlockSection.Foot(b)).FirstOrDefault(t => TextRenderer.MeasureText(t, Theme.Small, Size.Empty, one).Width > d.Section.Width);
         if (wide != null) return "截面下面一行放不下：" + wide;
@@ -2409,11 +2438,10 @@ class UiSmokeTest
             return "选中 Φ160 × 420：尺寸框、截面跟着换：" + d.Dd.Value + " × " + d.Cc.Value;
         Shot(d, Path.Combine(bin, "ui_calib_blocks_tall.png"));
         d.Table.Selected = 5;   // F13-5/380/2：高 400、沉孔深 5 → 孔深要 < 395
-        d.Use.Flip();
         d.Bb.Text = "396"; d.Bb.Commit();
-        if (!(d.Note.Text.Contains("沉孔底面上方") && !d.Put.Enabled && d.Lib[5].B == 396)) return "孔底挖穿沉孔底面：红字说清、不让放进清单：" + d.Note.Text;
+        if (!(d.Note.Text.Contains("沉孔底面上方") && d.Lib[5].B == 396)) return "孔底挖穿沉孔底面：红字说清：" + d.Note.Text;
         d.Bb.Text = "380"; d.Bb.Commit();
-        if (!(d.Note.Text == "" && d.Put.Enabled)) return "改回 380：红字没了、能放进清单：" + d.Note.Text;
+        if (d.Note.Text != "") return "改回 380：红字没了：" + d.Note.Text;
         d.NewOne.PerformClick();
         if (!(d.Lib.Count == 15 && d.Table.Selected == 14 && d.NameBox.Text == "新试块1" && d.Bb.Value == 380 && d.Dd.Value == 125 && !d.Use.On))
             return "＋ 新试块：照选中的复制一份、名字另起、先不选用：选中 " + d.Table.Selected + "「" + d.NameBox.Text + "」";
@@ -2421,8 +2449,18 @@ class UiSmokeTest
         if (!(d.Lib.Count == 14 && d.Table.Selected == 13 && d.NameBox.Text == "Φ125×300-Φ1")) return "删掉新加的：剩 14 块，选中前一块：「" + d.NameBox.Text + "」";
         d.NewOne.PerformClick();   // 照 Φ125 × 300 复制：孔深 280
         d.NameBox.Text = "台阶样件测试";
-        d.Use.Flip();
-        if (!(d.Lib[14].Name == "台阶样件测试" && d.Lib[14].Use && d.Lib[14].B == 280 && d.Table.Rows[14].Id == "台阶样件测试")) return "改名、选用马上进表：" + d.Table.Rows[14].Id;
+        if (!(d.Lib[14].Name == "台阶样件测试" && !d.Lib[14].Use && d.Lib[14].B == 280 && d.Table.Rows[14].Id == "台阶样件测试")) return "改名马上进表（选用在向导里）：" + d.Table.Rows[14].Id;
+        return null;   // 关窗就存库
+    }
+
+    // 向导第 ② 步「选试块…」：只选、不改（尺寸框灰着、没有「＋ 新试块」「删除」）；选用 F13-5/380/2 和新加的台阶样件，放进清单
+    static string DrivePick(BlockSheet d)
+    {
+        if (!(d.PickOnly && !d.NameBox.Enabled && !d.Bb.Enabled && d.NewOne.Parent == null && d.Delete.Parent == null && d.Lib.Count == 15 && d.Table.Selected == 6))
+            return "选试块：只选不改（尺寸框灰着、没有加删），打开时选中第一块选用的：选中 " + d.Table.Selected + "，" + d.Lib.Count + " 块";
+        d.Table.Selected = 5; d.Use.Flip();
+        d.Table.Selected = 14; d.Use.Flip();
+        if (!(d.Lib[5].Use && d.Lib[14].Use && d.Lib[5].B == 380 && d.Put.Enabled)) return "选用两块、尺寸没被只读框改掉、能放进清单：" + d.Note.Text;
         d.Put.PerformClick();
         return null;
     }
@@ -2472,6 +2510,26 @@ class UiSmokeTest
         Check(Math.Abs(CalibWizard.NoiseOf(nz) / 100 - 1) < 0.1 && Math.Abs(CalibWizard.NoiseOf(tail) / 100 - 1) < 0.1 && CalibWizard.NoiseOf(new int[0]) == 0,
             "噪声按分段 RMS 的下四分位估（夹三个回波 / 后 40 % 全是回波）：" + CalibWizard.NoiseOf(nz).ToString("0.0") + " / " + CalibWizard.NoiseOf(tail).ToString("0.0") + "，应约 100");
         Check(kd >= 0 && Math.Abs(kd * 40e-9 / 135.59e-6 - 1.02) < 0.002, "认底面 F13-5/380/3（沉孔底离底面 1.7 µs、孔底也在范围里，都削波）：比例 " + (kd * 40e-9 / 135.59e-6).ToString("F4") + "，应为 1.0200");
+        // 侧壁护栏线按孔径最外的阵元算（GPT 审查 #6）：64 阵元 0.6 mm、孔深 25、侧壁距 25 mm → 合成 A 扫上 1.45 µs（只按中心声轴是 5.24 µs）；
+        // td-test-2 的 128 阵元 0.8 mm 放在 F13-5-380-2（Φ125）上、380 mm 深 → 0.64 µs；阵列够到墙 → 0
+        var cs = new CalibSession { Elements = 64, Pitch = 0.6e-3, Cl = 5900 };
+        double sd64 = cs.SideDelay(25, 25) * 1e6, sd1 = cs.SideDelay(25, 25, 1) * 1e6;
+        cs.Elements = 128; cs.Pitch = 0.8e-3;
+        double sd380 = cs.SideDelay(380, 62.5) * 1e6, sdWall = cs.SideDelay(25, 25);
+        Check(Math.Abs(sd64 - 1.45) < 0.02 && Math.Abs(sd1 - 5.24) < 0.02 && Math.Abs(sd380 - 0.64) < 0.02 && sdWall == 0,
+            "侧壁护栏线按最外的阵元：64 × 0.6 mm " + sd64.ToString("F2") + " µs（中心 " + sd1.ToString("F2") + "）、128 × 0.8 mm 在 Φ125 上 380 mm 深 " + sd380.ToString("F2") + " µs、够到墙 " + sdWall);
+        // 门盖住多少收发对（GPT 审查 #1）：128 阵元 0.8 mm、25 mm 深的孔、门到峰后 2.5 µs：一大半在门外；16 阵元 0.6 mm、50 mm 深：全在门里
+        double te25 = 2 * 25e-3 / 5900, cov128 = cs.Coverage(25, false, te25, new[] { te25 - 1.5e-6, te25 + 2.5e-6 });
+        cs.Elements = 16; cs.Pitch = 0.6e-3;
+        double te50 = 2 * 50e-3 / 5900, cov16 = cs.Coverage(50, false, te50, new[] { te50 - 1.5e-6, te50 + 2.5e-6 });
+        Check(cov128 < 0.6 && cov16 == 1, "门盖住的收发对：128 阵元 25 mm 深 " + cov128.ToString("P0") + "、16 阵元 50 mm 深 " + cov16.ToString("P0"));
+        // 合成 A 扫纵轴按这次对准见过的最大峰、只涨不缩（挪探头找最大回波时看得出变小，GPT 审查 #8）；换对准（Clear）重来
+        var sc = new WizardScope();
+        sc.Set(new[] { 0, 1000, 0 }, 0, 1e-8, 8192, true); sc.Set(new[] { 0, 500, 0 }, 0, 1e-8, 8192, true);
+        double held = sc.Full;
+        sc.Clear(); sc.Set(new[] { 0, 500, 0 }, 0, 1e-8, 8192, true);
+        Check(Math.Abs(held - 1250) < 1e-9 && Math.Abs(sc.Full - 625) < 1e-9, "合成 A 扫纵轴：峰 1000 之后来 500 还按 1000 画（" + held + "）；重新对准按新的（" + sc.Full + "）");
+        sc.Dispose();
         string skip =!live ? "没有真内核" : !File.Exists(GrabClient.Exe) ? "没有 bin\\TpacGrab.exe" : CalibPython.Find() == null ? "没有 Python 标定环境（.venv / UNDT_PYTHON）" : null;
         if (skip != null) { Console.WriteLine("SKIP 标定向导端到端：" + skip); return; }
         string tmp = Path.Combine(Path.GetTempPath(), "undt_wizard_" + System.Diagnostics.Process.GetCurrentProcess().Id);
@@ -2527,6 +2585,30 @@ class UiSmokeTest
                 double tw = w.S.Time(300) / 0.997;   // 模拟的「真机」声速是手册的 0.997
                 Check(w.LLin.State == 1 && w.CurrentGate[0] < tw && tw < w.CurrentGate[1], "300 mm 体检工件：门框在底波（" + (tw * 1e6).ToString("F1") + " µs）上，增益线性合格：" + w.LLin.Text);
                 Check(w.Scope.Synth && w.Scope.Trace != null, "对准回波时 A 扫画合成的那条（全部发收对按底面对齐相加），不是 64 号自发自收");
+                // 体检三档整组提交（GPT 审查 #3）：重采时第二档失败，第一档已采成的那批删掉，上一轮三组（文件、引用）和绿灯原样留着
+                Func<string> linSig = () => string.Join("|", w.S.Acqs.Where(q => q.Purpose == "lin").Select(q => q.Group + ":" + string.Join(",", q.Files)));
+                string lin0 = linSig(), linText = w.LLin.Text;
+                int npyLin = Directory.GetFiles(w.S.Dir, "*.npy").Length;
+                w.FailGroupForTest = "lin-1";
+                bool linKept = !await w.Do(w.CheckLinearity) && w.LastError.Contains("这一组采集失败");
+                Check(linKept && w.LLin.State == 1 && w.LLin.Text == linText && linSig() == lin0 && Directory.GetFiles(w.S.Dir, "*.npy").Length == npyLin,
+                    "重采三档时第二档失败：上一轮三档原样留着（" + w.LLin.Text + "），第一档新采的那批删了：" + w.LastError.Split('\n')[0]);
+                // 拖门换回波（GPT 审查 #5）：到时差灯跟着门里的峰；门挪到回波前的噪声上写「到时待确认」，拖回来又是到时差
+                string kq = w.EchoKey(w.QcPicked, 300);
+                double[] gq = (double[])w.CurrentGate.Clone();
+                w.Scope.MoveGate(gq[0] - 6e-6, gq[0] - 3e-6);
+                string onNoise = w.LArrive.Text;
+                w.Scope.MoveGate(gq[0], gq[1]);
+                string onEcho = w.LArrive.Text;
+                w.manualGates.Remove(kq);
+                Check(onNoise.StartsWith("到时待确认") && onEcho.StartsWith("到时差"), "拖门：门里只有噪声写「" + onNoise + "」，拖回回波上「" + onEcho + "」");
+                // 现场条件（td-test-2）：各道相位一致的低频干扰 + 每个通道的 ADC 零点（单道里看着不起眼，全部收发对相加后和回波一样涨）：合成 A 扫带通后照样认底面、线性合格
+                var field = new System.Collections.Generic.Dictionary<string, object> { { "f0_scale", 0.93 }, { "bw", 0.6 }, { "delay_s", 3e-7 }, { "ripple", 0.2 }, { "counts_per_unit", 3e6 },
+                    { "noise_input_rms", 0.03 }, { "adc_noise_rms", 0.4 }, { "coupling_sd_db", 0.3 }, { "seed", 1 }, { "common_mode_rms", 0.5 }, { "dc_offset", 300.0 } };
+                w.SetMockTruth(field);
+                await Step(w.CheckLinearity, "增益线性（现场：低频干扰 + ADC 零点）");
+                Check(w.LLin.State == 1 && w.CurrentGate[0] < tw && tw < w.CurrentGate[1], "低频干扰 + ADC 零点：门照样框在 300 mm 底面上、线性合格：" + w.LLin.Text);
+                w.SetMockTruth(null);
                 // 窗里没有回波（把这个回波的采集窗挪到 20–40 µs）：不调增益去追噪声、不采，说没找到回波；A 扫照画、门能拖
                 string k300 = w.EchoKey(w.QcPicked, 300);
                 int npy = Directory.GetFiles(w.S.Dir, "*.npy", SearchOption.AllDirectories).Length;
@@ -2555,6 +2637,12 @@ class UiSmokeTest
                 w.qcPick.Selected = 0;
             }
             await Step(w.CheckLinearity, "增益线性");
+            if (files != null)
+            {
+                double[] lg = w.S.Acqs.Last(q => q.Purpose == "lin").Gate;
+                Check(lg != null && Math.Abs(w.Scope.GateFrom - lg[0]) < 1e-12 && Math.Abs(w.Scope.GateTo - lg[1]) < 1e-12 && w.Scope.Caption.Contains("增益线性"),
+                    "导入：屏上画这次实际用的门、标题写是哪一组（以前算了门不画，GPT 审查 #7）：" + w.Scope.Caption);
+            }
             if (files == null)
             {
                 double tq = w.S.Time(w.QcPicked.Height) / 0.997;
@@ -2562,6 +2650,12 @@ class UiSmokeTest
             }
             await Step(w.CheckTiming, "延迟窗对时");
             await Step(w.CheckNoise, "噪底");
+            if (files != null)
+            {
+                double[] ngi = w.S.Acqs.Single(q => q.Purpose == "noise").Gate;
+                Check(ngi[0] >= 2.5e-6 - 1e-12 && Math.Abs(ngi[1] - ngi[0] - 2e-6) < 1e-9 && w.LNoise.State == 2 && w.LNoise.Text.Contains("求解时") && w.Scope.Caption.StartsWith("噪底") && w.Scope.GateFrom == ngi[0],
+                    "导入噪底：门从主声脉冲之后取（" + (ngi[0] * 1e6).ToString("F2") + " µs 起，不是文件窗的开头），屏上画这个门、标题写噪底，σ 不拿整窗的数冒充：" + w.LNoise.Text);
+            }
             if (files == null)
             {
                 Check(w.Scope.Trace != null && w.Scope.Trace.Length < 1000, "噪底连采按需开窗（不满窗）：" + (w.Scope.Trace == null ? 0 : w.Scope.Trace.Length) + " 点");
@@ -2589,12 +2683,38 @@ class UiSmokeTest
             if (shots) Shot(w, Path.Combine(bin, "ui_calib_step1.png"));
             w.Go(1);
             Check(w.Steps.Current == 1 && w.Table.Rows.Count == 3 && w.S.Blocks.Count == 3 && w.LayoutCheck() == null, "第 ② 步：默认预设填了 3 行试块（可增删），排版：" + w.LayoutCheck());
+            Check(!w.apertureNote.Visible && !w.depthNote.Visible, "16 阵元 0.6 mm、F13 25 / 50 / 75：不提示孔径太宽、深度太挤：" + w.apertureNote.Text + w.depthNote.Text);
             for (int k = 0; k < w.S.Blocks.Count; k++)
             {
-                w.Table.Selected = k;
+                if (files == null && k == 1)
+                {
+                    // 「下一块」本身是一个动作：做完才对准新的那块，标题、波形、门、实时预览一起换过去（以前直接跳过对准，标题写块50、预览和门还停在块25，GPT 审查 #4）
+                    await Step(w.NextBlock, "下一块");
+                    await Task.Delay(150);
+                    for (int t = 0; t < 400 && w.Busy; t++) await Task.Delay(30);
+                    double sk1 = w.ScaleOf(w.S.Blocks[1]), t1 = w.S.Time(w.S.Blocks[1].Depth) * (double.IsNaN(sk1) ? 1 : sk1);
+                    Check(w.Table.Selected == 1 && w.Scope.Caption.StartsWith(w.S.Blocks[1].Id) && !w.Scope.Caption.Contains("对准中") && w.CurrentGate != null && Math.Abs(w.CurrentGate[0] + 1.5e-6 - t1) < 0.6e-6,
+                        "点「下一块」：对准了块50 才一起换标题和门（" + w.Scope.Caption + "，门 " + (w.CurrentGate == null ? "无" : (w.CurrentGate[0] * 1e6).ToString("F2")) + " µs 起，孔约 " + (t1 * 1e6).ToString("F2") + " µs）");
+                }
+                else w.Table.Selected = k;
                 for (int m = 0; m < (k == 0 ? 3 : 1); m++)        // 参考孔重耦合 3 次
                 {
                     if (m > 0) await Step(w.NextMount, "下一次耦合");
+                    if (files == null && k == 0 && m == 0)
+                    {
+                        // 找峰范围里只有噪声、窗里后面的台阶面（Φ15）照常削波：照样说没找到回波、不采（以前看整窗的削波就放行，把噪声当成孔，GPT 审查 #2）
+                        double dia0 = w.S.Blocks[0].Dia;
+                        int npy0 = Directory.GetFiles(w.S.Dir, "*.npy").Length;
+                        w.bDia.Text = "0.01"; w.bDia.Commit();   // 孔小到看不见（向导里尺寸框只读，测试直接改）
+                        await Task.Delay(100);
+                        for (int t = 0; t < 400 && w.Busy; t++) await Task.Delay(30);
+                        bool refused = !await w.Do(w.GrabHole) && w.LastError.Contains("没找到回波") && Directory.GetFiles(w.S.Dir, "*.npy").Length == npy0;
+                        string why = w.LastError.Split('\n')[0];
+                        w.bDia.Text = dia0.ToString(System.Globalization.CultureInfo.InvariantCulture); w.bDia.Commit();
+                        await Task.Delay(100);
+                        for (int t = 0; t < 400 && w.Busy; t++) await Task.Delay(30);
+                        Check(refused, "找峰范围里只有噪声、后面的台阶面削波：不把噪声当孔，说没找到回波、不采：" + why);
+                    }
                     if (m == 0) await Step(w.AutoGain, "自动增益");
                     double[] dragged = null;
                     if (files == null && k == 1 && m == 0)
@@ -2620,8 +2740,10 @@ class UiSmokeTest
                         Check(len() > 0 && len() < 1200 && sk > 1.0 && sk < 1.05 && w.winInfo.Text.Contains("按试块建议"), "块25 孔：采集窗按试块建议 " + len() + " 点（" + w.winInfo.Text + "）；对准孔之前按底面定的到时比例 " + sk.ToString("F4"));
                         double[] shown = w.Scope.Shown;
                         Check(shown[0] <= w.Scope.GateFrom && shown[1] >= w.Scope.Guard, "块25 孔：A 扫画整个采集窗，门和护栏线都在里面：" + (shown[0] * 1e6).ToString("F1") + "–" + (shown[1] * 1e6).ToString("F1") + " µs");
-                        // 护栏线：块25 的侧壁距 25 mm → 最早侧壁波比孔的回波晚 (√(25² + 4·25²) − 25)/c ≈ 5.2 µs；门收在它之前
-                        Check(!double.IsNaN(w.Scope.Guard) && w.Scope.GateTo < w.Scope.Guard && Math.Abs((w.Scope.Guard - w.Scope.GateFrom) * 1e6 - (1.5 - 0.3 + 5.24)) < 0.3 && w.LClip.State == 1,
+                        // 护栏线：块25 的侧壁距 25 mm，按孔径最外的阵元（16 × 0.6 mm，离墙 20.5 mm）算最早侧壁波比孔晚 (√((2e − a)² + z²) − √(a² + z²))/c ≈ 4.5 µs
+                        // （只按中心声轴是 5.24 µs，宽孔径时太乐观，GPT 审查 #6）；门收在它之前
+                        double sd25 = w.S.SideDelay(25, 25) * 1e6;
+                        Check(!double.IsNaN(w.Scope.Guard) && w.Scope.GateTo < w.Scope.Guard && sd25 < 5.0 && Math.Abs((w.Scope.Guard - w.Scope.GateFrom) * 1e6 - (1.5 - 0.3 + sd25)) < 0.3 && w.LClip.State == 1,
                             "第 ② 步：时间门在橙色护栏线（最早侧壁波）之前，门内不削波：门 " + (w.Scope.GateFrom * 1e6).ToString("F2") + "–" + (w.Scope.GateTo * 1e6).ToString("F2") + " µs，护栏线 " + (w.Scope.Guard * 1e6).ToString("F2") + " µs");
                         Check(w.Primary != null && w.Primary.Text.StartsWith("采台阶面") && w.THole.State == 2, "采完孔：主按钮移到「采台阶面 / 底波」：" + (w.Primary == null ? "没有" : w.Primary.Text));
                         if (shots) Shot(w, Path.Combine(bin, "ui_calib_step2.png"));   // 在故意削波之前截：正常采完孔的样子
@@ -2660,6 +2782,8 @@ class UiSmokeTest
                         Check(len() < 1200 && w.winInfo.Text.Contains("按试块建议"), "「按试块建议」恢复：" + len() + " 点");
                     }
                     await Step(w.GrabPlane, w.S.Blocks[k].Id + " 台阶面 / 底波");
+                    if (files == null && k == 0 && m == 0)
+                        Check(w.Scope.Caption.Contains("台阶面") && !w.Scope.Caption.Contains("平底孔"), "采完台阶面 / 底波：标题还说屏上这一帧（台阶面），不改回平底孔（GPT 审查 #4）：" + w.Scope.Caption);
                 }
             }
             if (files == null)
@@ -2670,6 +2794,8 @@ class UiSmokeTest
                 int others = w.S.Acqs.Count(q => q.Block != w.S.Blocks[2]);
                 w.bDepth.Text = "76"; w.bDepth.Commit();
                 Check(!w.S.Acqs.Any(q => q.Block == w.S.Blocks[2]) && w.S.Acqs.Count == others && w.Status.Text.Contains("作废"), "#5 改了块75 的孔深：这块的采集作废、别的不动：" + w.Status.Text);
+                for (int t = 0; t < 400 && w.Busy; t++) await Task.Delay(30);
+                Check(w.Status.Text.Contains("作废、要重采"), "#5 按新尺寸自动重新对准做完，状态条还说有采集作废（以前被「处理中」和对准结果盖掉）：" + w.Status.Text);
                 w.bDepth.Text = "75"; w.bDepth.Commit();
                 Check(!w.S.Acqs.Any(q => q.Block == w.S.Blocks[2]), "#5 改回原值也不复活：要重采");
                 await Step(w.GrabHole, "块75 孔（重采）");
@@ -2687,7 +2813,8 @@ class UiSmokeTest
             // 目标件的实物尺寸不给编的默认值：空着、描红，不填不让采，数据量也不估
             Check(double.IsNaN(w.tgtT.Value) && w.tgtT.Text == "" && double.IsNaN(w.roi0.Value) && !await w.Do(w.GrabTargetBackwall) && w.LastError.Contains("先填") && w.LastError.Contains("厚度")
                 && w.S.Count("tgt-bw") == 0 && w.Est.Text.StartsWith("填好"), "第 ③ 步：目标件厚度、侧壁距、背景框空着，点采集说「先填…」、不采：" + w.LastError.Split('\n')[0] + " / " + w.Est.Text);
-            foreach (var kv in new[] { Tuple.Create(w.tgtT, "120"), Tuple.Create(w.tgtSide, "40"), Tuple.Create(w.roi0, "40"), Tuple.Create(w.roi1, "80") }) { kv.Item1.Text = kv.Item2; kv.Item1.Commit(); }
+            foreach (var kv in new[] { Tuple.Create(w.tgtT, "120"), Tuple.Create(w.tgtSide, "80"), Tuple.Create(w.roi0, "40"), Tuple.Create(w.roi1, "80") }) { kv.Item1.Text = kv.Item2; kv.Item1.Commit(); }   // 直径 80 → 侧壁距 40
+            Check(w.S.TargetSide == 40, "第 ③ 步填的是直径 D（80），侧壁距按 D / 2：" + w.S.TargetSide);
             Check(w.S.TargetT == 120 && w.S.RoiZ1 == 80 && w.Est.Text.StartsWith("本步约") && w.Est.Text.Contains("数据盘剩"), "填好后：读进数据集，底栏估出这一步的数据量和数据盘余量：" + w.Est.Text);
             for (int m = 0; m < 3; m++)
             {
@@ -2702,7 +2829,7 @@ class UiSmokeTest
             if (files == null)
             {
                 // 改了侧壁距：3 次底波都作废，要从第 1 次补起（以前计数停在第 3 次：只补 1 次、却显示「✓ 已耦合 3 次」，td-test-2 实测）
-                w.tgtSide.Text = "41"; w.tgtSide.Commit(); w.tgtSide.Text = "40"; w.tgtSide.Commit();
+                w.tgtSide.Text = "82"; w.tgtSide.Commit(); w.tgtSide.Text = "80"; w.tgtSide.Commit();
                 Check(w.S.Count("tgt-bw") == 0, "改侧壁距：目标件底波作废：" + w.S.Count("tgt-bw"));
                 for (int m = 0; m < 3; m++)
                 {
@@ -2716,7 +2843,13 @@ class UiSmokeTest
             {
                 await Step(w.GrabBackground, "母材位置");
                 // 采完自动换到下一处：A 扫留着刚采的那条（以前清空，真机一帧 99 MB 要几秒才刷出来，像是坏了），标题写第几处
-                if (k == 0 && files == null) Check(w.Scope.Trace != null && w.Scope.Caption.StartsWith("母材第 2 处"), "采完第 1 处换到第 2 处：A 扫留着、标题写第 2 处：" + w.Scope.Caption);
+                if (k == 0 && files == null)
+                {
+                    // 标题说的是屏上这一帧（GPT 审查 #4）：留着的是第 1 处刚采的那条，标题照写第 1 处；第 2 处的第一帧来了才换
+                    Check(w.Scope.Trace != null && w.Scope.Caption.StartsWith("母材第 1 处") && w.Scope.Caption.Contains("刚采"), "采完第 1 处换到第 2 处：A 扫留着刚采的那条、标题还写它（第 1 处 · 刚采）：" + w.Scope.Caption);
+                    await w.Preview();
+                    Check(w.Scope.Caption.StartsWith("母材第 2 处"), "第 2 处的第一帧来了，标题才换成第 2 处：" + w.Scope.Caption);
+                }
             }
             if (files == null)
             {
@@ -2933,9 +3066,9 @@ class UiSmokeTest
             for (int t = 0; t < 100 && w.Busy; t++) await Task.Delay(30);
             // #13 侧壁太近：最早侧壁波离底波不到一个脉冲 → 这个位置不能定量，不登记，也不硬留一段门放行
             w.Batch.Selected = 1;
-            w.tgtSide.Text = "2"; w.tgtSide.Commit();
+            w.tgtSide.Text = "4"; w.tgtSide.Commit();   // 直径 4 mm：侧壁距 2 mm
             Check(!await w.Do(w.GrabTargetBackwall) && w.LastError.Contains("不能用于定量") && w.S.Count("tgt-bw") == 0, "#13 侧壁距 2 mm：门里装不下一个脉冲，报「不能用于定量」、不登记：" + w.LastError.Split('\n')[0]);
-            w.tgtSide.Text = "40"; w.tgtSide.Commit();
+            w.tgtSide.Text = "80"; w.tgtSide.Commit();
             w.bgFrames.Value = 400;                                 // 一组 400 帧：够关窗时还在采
             Task<bool> longGrab = w.Do(w.GrabBackground);
             for (int t = 0; t < 100 && !w.Busy; t++) await Task.Delay(20);

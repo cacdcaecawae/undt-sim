@@ -328,8 +328,36 @@ namespace UndtSim
             double a = (Elements - 1) * Pitch, z1 = z1Mm / 1e3, m = 3 / (Bw * F0);
             return new[] { Math.Max(0, 2 * z0Mm / 1e3 / Cl - m), 2 * Math.Sqrt(a * a + z1 * z1) / Cl + m };
         }
-        /// <summary>最早侧壁波比直达晚多少（s）：经侧壁到反射体再直接返回，Δt = (√(z² + 4e²) − z)/c。只算到时，不建模。</summary>
-        public double SideDelay(double depthMm, double sideMm) { return sideMm > 0 ? (Math.Sqrt(depthMm * depthMm + 4 * sideMm * sideMm) - depthMm) / 1e3 / Cl : double.PositiveInfinity; }
+        /// <summary>最早侧壁波比直达晚多少（s）：反射体在声轴上、深 z，墙离声轴 e，一条腿经墙（镜像）。按孔径最外的阵元（离墙最近，a = (N − 1)·间距 / 2）算、
+        /// 在合成 A 扫的时间轴上（各道已按直达对齐）：Δt = (√((2e − a)² + z²) − √(a² + z²))/c；a = 0 就是以前只按中心声轴的 (√(z² + 4e²) − z)/c。
+        /// 以前只按中心算太乐观：td-test-2 上 128 阵元 0.8 mm 放在 F13-5-380-2（Φ125）上，380 mm 深的孔中心 3.39 µs、最外的阵元 0.64 µs（原始时间轴上 1.22 µs，
+        /// 求解端 undtcal 按它报护栏线，总不早于这里），门收在中心护栏线前、侧壁波照样进门（参考孔回放偏 −5 ~ −13 dB，推测和它有关）。
+        /// 阵列够到墙（a ≥ e）= 0。只算到时，不建模。elements：按几个阵元的孔径算（缺省 = 现在的阵元段；向导拿它试「用中间几个」）。</summary>
+        public double SideDelay(double depthMm, double sideMm, int elements = 0)
+        {
+            if (!(sideMm > 0)) return double.PositiveInfinity;
+            double z = depthMm / 1e3, e = sideMm / 1e3, a = ((elements > 0 ? elements : Elements) - 1) * Pitch / 2;
+            return a >= e ? 0 : (Math.Sqrt((2 * e - a) * (2 * e - a) + z * z) - Math.Sqrt(a * a + z * z)) / Cl;
+        }
+
+        /// <summary>门盖住多少收发对（0–1）：回波在合成 A 扫上峰在 te，第 (i, j) 对原始迹线上晚 d_ij 到（同 TpacGrab 合成 A 扫的对齐：平面 2·√(z² + ((x_i − x_j)/2)²)、
+        /// 点 √(z² + x_i²) + √(z² + x_j²)，减 2z，除名义声速）。门是按原始时间套在每一道上的：晚到门外的那几对，验收（削波、门内峰）、求解（门外置 0）都不用它们——
+        /// 浅孔配宽孔径时大半个孔径都在门外（128 阵元 0.8 mm、25 mm 深：最外的一对晚 10.7 µs），屏上的合成 A 扫却像全孔径都框住了。</summary>
+        public double Coverage(double depthMm, bool plane, double te, double[] gate)
+        {
+            if (gate == null || Elements < 1) return double.NaN;
+            double z = depthMm / 1e3;
+            int n = Elements, inside = 0;
+            for (int i = 0; i < n; i++)
+                for (int j = 0; j < n; j++)
+                {
+                    double xi = (i - (n - 1) / 2.0) * Pitch, xj = (j - (n - 1) / 2.0) * Pitch;
+                    double path = plane ? 2 * Math.Sqrt(z * z + (xi - xj) * (xi - xj) / 4) : Math.Sqrt(z * z + xi * xi) + Math.Sqrt(z * z + xj * xj);
+                    double t = te + (path - 2 * z) / Cl;
+                    if (t >= gate[0] && t <= gate[1]) inside++;
+                }
+            return inside / (double)(n * n);
+        }
 
         /// <summary>登记一次已验收的采集（grab / import 的响应）：一个采集组 + 它这一批的记录。同名的组是重采：引用换成新的这一批
         /// （采集程序按批次号写新文件、从不覆盖，上一批的文件留在盘上；没验收的批次由调用方删掉，见 DeleteFiles）。</summary>
