@@ -4,8 +4,10 @@
         format_version；字符串 bit_size（Bits8/Bits12/Bits16/Log8）、hardware、scan_kind；结构体 sim_params{metal, wedge, probe, ctfm|pwi, sim}。
         sim.t0 = A 扫起点 + 时间零点（PwFile 存时已加在一起）。
   .npy / .bin + 同名 .txt：C 序 (接收, 发射, 采样)、小端；.txt 每行 key=value（# 开头是注释），t0 = t0_s + time_zero_s。
-发射维度：CTFM 第 a 次发射从 tx_first + a·step 号阵元起、连发 tx_count 个；单阵元全矩阵要求 tx_count = 1、step = 1。
-起始阵元 e0 > 0（发射次数少于接收道）时只留接收道 e0 … e0 + 发射次数 − 1，矩阵是方的、收发同一组阵元（互易），meta["elements"] 记下这一段。
+发射维度：CTFM 第 a 次发射从 tx_first + a·step 号阵元起、同时发 tx_count 个（延时 0）。单阵元全矩阵（tx_count = 1、step = 1）：
+起始阵元 e0 > 0（发射次数少于接收道）时只留接收道 e0 … e0 + 发射次数 − 1，矩阵是方的、收发同一组阵元（互易），meta["elements"] 记下这一段，
+meta["tx"] = None。分组发射（tx_count > 1 或 step > 1）：不裁接收道，数据 (发射次数, 接收道, 采样)，meta["tx"] = (tx_first, tx_count, step)
+（阵元号相对接收道 0），只能当留出盲测用（undtcal.check_undtset）。
 单帧文件不记硬件增益：gain_db 由调用方给，存进 meta["gain_db"]（expcal 按它把各次采集换到同一参考增益）。
   python -m undt.pastudio to-npy 文件… -o 目录 [--name 前缀]：转成 TpacGrab 的单帧 .npy + .txt（桌面端向导不解析 .mat，见 to_npy）。
 shortcut: 不读 .tpacrec 录播（文件头里有 GainAnalog + GainDigital）；要读时按 newsw Recording.cs 的 v2 头加一个 _read_rec。
@@ -75,32 +77,40 @@ def load_pastudio(path, gain_db=None, strict=True):
         raise ValueError(f"{name}：采样类型 {raw.dtype}，PaStudio 只存 int16 / uint16")
 
     n_shot, n_rx = rf.shape[:2]
-    ctfm = info.get("ctfm")
+    ctfm, tx = info.get("ctfm"), None
     if ctfm is None:
         if n_shot != n_rx:
             raise ValueError(f"{name}：没有 CTFM 发射参数，{n_shot} 次发射 × {n_rx} 接收推不出发射阵元")
         e0 = 0
         warns.append("没有 CTFM 发射参数，按第 a 次发射 = 第 a 号阵元的全矩阵读")
     else:
-        if int(ctfm["tx_count"]) != 1 or int(ctfm["step"]) != 1:
-            raise ValueError(f"{name}：每次发射 {int(ctfm['tx_count'])} 个阵元、步进 {int(ctfm['step'])}，不是单阵元全矩阵"
-                             "（需要 tx_count = 1、step = 1）")
+        count, step = int(ctfm["tx_count"]), int(ctfm["step"])
         first = np.atleast_1d(np.asarray(ctfm["tx_first"], float)).astype(int)
         if len(first) == 1 and n_shot > 1:                                   # .txt 只记第一次
-            first = first[0] + np.arange(n_shot)
+            first = first[0] + step * np.arange(n_shot)
         e0 = int(first[0])
-        if len(first) != n_shot or np.any(first != e0 + np.arange(n_shot)) or e0 < 0 or e0 + n_shot > n_rx:
-            raise ValueError(f"{name}：发射起始阵元 {first.tolist()} 与 {n_shot} 次发射、{n_rx} 个接收道对不上")
-    if n_shot < n_rx:
+        if count == 1 and step == 1:
+            if len(first) != n_shot or np.any(first != e0 + np.arange(n_shot)) or e0 < 0 or e0 + n_shot > n_rx:
+                raise ValueError(f"{name}：发射起始阵元 {first.tolist()} 与 {n_shot} 次发射、{n_rx} 个接收道对不上")
+        else:
+            # CTFM 分组发射（engine/SPEC.md §13）：第 a 次从 e0 + a·step 号起同时发 count 个、每次收全部 n_rx 个，孔径出探头就停
+            # （TPAC PwSetup.Shots）。不裁接收道：发射计划的阵元号相对这 n_rx 个接收道，计划放进 meta["tx"]
+            ok = count >= 1 and step >= 1 and 0 <= e0 and e0 + count <= n_rx and (n_rx - e0 - count) // step + 1 == n_shot
+            if not ok or len(first) != n_shot or np.any(first != e0 + step * np.arange(n_shot)):
+                raise ValueError(f"{name}：CTFM 每次发 {count} 个、步进 {step}、起始阵元 {first.tolist()}，与 {n_shot} 次发射、{n_rx} 个接收道对不上"
+                                 f"（要 (接收道 − 起始 − count) // 步进 + 1 = 发射次数）")
+            tx, e0 = (e0, count, step), 0
+    if n_shot < n_rx and tx is None:
         rf = rf[:, e0:e0 + n_shot]
         warns.append(f"子孔径：只用阵元 {e0}–{e0 + n_shot - 1}（发射 {n_shot} 次，接收道裁到同一段）")
+    n_el = n_rx if tx is not None else n_shot
 
-    probe, wedge, part = _objects(info, e0, n_shot, warns)
+    probe, wedge, part = _objects(info, e0, n_el, warns)
     fs_ = 2.0 ** (bits - 1)
     meta = dict(gain_db=None if gain_db is None else float(gain_db), source=name, scan_kind=kind,
                 hardware=info.get("hardware"), bit_size=bit_size, bits=bits, signed=raw.dtype == np.int16,
                 full_scale=fs_, saturated_fraction=float(np.mean((rf >= 0.98 * fs_) | (rf <= -0.98 * fs_))),   # 不用 abs：int16 的 −32768 会溢出
-                elements=(e0, e0 + n_shot), T=info.get("T"), seq=info.get("seq"), simulated=info.get("simulated"),
+                elements=(e0, e0 + n_el), tx=tx, T=info.get("T"), seq=info.get("seq"), simulated=info.get("simulated"),
                 ctfm_with_wedge=(ctfm or {}).get("with_wedge"), header=info.get("header", {}), warnings=warns)
     return FMCData(rf, info["fs"], info["t0"], probe, wedge, part, meta)
 
@@ -208,7 +218,8 @@ def _fmt(v):
 def to_npy(files, out_dir, name=None):
     """PaStudio .mat / .npy / .bin 单帧 FMC → TpacGrab 的单帧格式，返回各 .npy 的绝对路径：<out_dir>/<name>_NNN.npy（int16 '<i2'、
     C 序 (接收, 发射, 采样)、NumPy 1.0 头）+ 同名 .txt，键同 grab/src/Core.cs 的 GrabFile.Save（另加 effective_bits、source_file、source_sha256）。
-    读法同 load_pastudio：子孔径裁成方阵，文件里阵元从 0 编号（tx_first = 0），探头上的起始阵元记在 element_offset。
+    读法同 load_pastudio：单阵元的子孔径裁成方阵，文件里阵元从 0 编号（tx_first = 0），探头上的起始阵元记在 element_offset；
+    CTFM 分组发射不裁，tx_first / tx_count / tfm_step 原样照抄（rx = 接收道数，angles = 发射次数）。
     规矩：mode 不改写（.txt 里的原样；.mat 没有 mode，按 scan_kind / ctfm.with_wedge 定 ctfm_wedge / ctfm）；模拟、数字增益、tcg_on_rf、
     averaging_count 源文件明写了才原样照抄，没写就不写、不编（PaStudio .mat 不记 TCG 和平均）——导入方按未知处理，不默认 0 dB / 关；
     TCG 开着、硬件平均的帧照样转，标志抄过去由导入方拒收；effective_bits 写源文件明写的值，没写按 bit_size / 硬件推（同 load_pastudio）；
@@ -236,11 +247,12 @@ def to_npy(files, out_dir, name=None):
         with open(npy, "wb") as f:
             np.lib.format.write_array(f, np.ascontiguousarray(np.transpose(d.rf, (1, 0, 2)), "<i2"), version=(1, 0))
         pitch = h.get("pitch_m") or (repr(d.probe.pitch) if d.probe is not None else "0")
+        first, count, step = d.meta["tx"] or (0, 1, 1)                  # CTFM 分组发射原样照抄；单阵元的子孔径已裁成从 0 起
         kv = [("data", npy.name), ("dtype", "int16"), ("rx", n_rx), ("angles", n_tx), ("samples", ns), ("fs_hz", repr(float(d.fs))),
               ("t0_s", repr(float(d.t0))), ("dt_s", repr(1 / float(d.fs))), ("bit_size", d.meta["bit_size"]), ("fmc", 1),
               ("seq", h.get("seq") or "0"), ("hardware", d.meta["hardware"] or ""), ("serial", h.get("serial", "")),
-              ("simulated", _fmt(d.meta["simulated"]) or "0"), ("pitch_m", pitch), ("tx_first", 0), ("tx_count", 1), ("time_zero_s", 0),
-              ("mode", mode), ("tfm_step", 1)]
+              ("simulated", _fmt(d.meta["simulated"]) or "0"), ("pitch_m", pitch), ("tx_first", first), ("tx_count", count), ("time_zero_s", 0),
+              ("mode", mode), ("tfm_step", step)]
         # 旧版丢了 TCG、平均（tcg_on_rf=1、averaging_count=8 的帧转出来像是干净数据），有效位一律写推出来的 14
         kv += [(k, h[k]) for k in ("gain_analog_db", "gain_digital_db", "tcg_on_rf", "averaging_count") if k in h]
         kv += [("element_offset", int(float(h.get("element_offset", 0))) + d.meta["elements"][0]), ("effective_bits", d.meta["bits"]),

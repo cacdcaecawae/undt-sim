@@ -97,8 +97,8 @@ def write_pastudio_mat(path, counts, fs, t0, probe, wedge, part, T, scan_kind="w
                 + _mat_text("hardware", hardware) + _mat_num("format_version", 1) + _mat_text("scan_kind", scan_kind) + sp)
 
 
-def write_pastudio_npy(path, counts, fs, t0, time_zero=0.0, probe=None, mode="ctfm", binary=False):
-    """counts (发射, 接收, 采样) int16 → PaStudio .npy（或 .bin）+ 同名 .txt 文本头（PwFile.Header 的字段）。"""
+def write_pastudio_npy(path, counts, fs, t0, time_zero=0.0, probe=None, mode="ctfm", binary=False, tx=(0, 1, 1)):
+    """counts (发射, 接收, 采样) int16 → PaStudio .npy（或 .bin，[接收][发射][采样]）+ 同名 .txt 文本头（PwFile.Header 的字段）；tx = CTFM 发射计划。"""
     shots, rx, ns = counts.shape
     data = np.ascontiguousarray(counts.transpose(1, 0, 2))
     data.tofile(path) if binary else np.save(path, data)
@@ -107,7 +107,7 @@ def write_pastudio_npy(path, counts, fs, t0, time_zero=0.0, probe=None, mode="ct
              f"rx={rx}", f"angles={shots}", f"samples={ns}", f"fs_hz={fs!r}", f"t0_s={t0!r}", f"dt_s={1 / fs!r}", "bit_size=Bits16",
              "fmc=1", "seq=3", "time=2026-11-27T08:00:00", "hardware=OEMPAmax", "serial=X", "simulated=1",
              f"wedge_angle_deg={probe.wedge_deg if probe else 0.0!r}", "wedge_c=2330.0", f"pitch_m={probe.pitch if probe else 1e-3!r}",
-             "tx_first=0", "tx_count=1", f"time_zero_s={time_zero!r}", f"mode={mode}", "tfm_step=1", "c_l=5920.0"]
+             f"tx_first={tx[0]}", f"tx_count={tx[1]}", f"time_zero_s={time_zero!r}", f"mode={mode}", f"tfm_step={tx[2]}", "c_l=5920.0"]
     path.with_suffix(".txt").write_text("\r\n".join(lines) + "\r\n", encoding="utf-8")
 
 
@@ -139,11 +139,26 @@ def test_pastudio_mat_npy_bin_roundtrip_and_rejects_non_fmc(tmp_path):
         e = load_pastudio(str(tmp_path / name), gain_db=-6)
         assert np.array_equal(e.rf, sig.astype(float)) and (e.fs, e.t0, e.meta["gain_db"]) == (FS, 2.5e-6, -6.0)
         assert e.probe is None and e.meta["header"]["pitch_m"] == 0.6e-3 and e.meta["header"]["wedge_angle_deg"] == 36.0
-    # 不是单阵元全矩阵的都报错
+    # 不是 FMC 的、CTFM 发射次数对不上的都报错（8 个接收道、每次发 2 个、步进 1 只能发 7 次）
     for kw in (dict(is_fmc=0), dict(scan_kind="pwi"), dict(tx_count=2)):
         write_pastudio_mat(tmp_path / "x.mat", sig, FS, 0.0, probe, REXOLITE, part, 0.04, **kw)
         with pytest.raises(ValueError):
             load_pastudio(str(tmp_path / "x.mat"))
+    # CTFM 分组发射（engine/SPEC.md §13）：不裁接收道，计划放进 meta["tx"]（阵元号相对接收道 0），探头是全部接收阵元
+    write_pastudio_mat(tmp_path / "g.mat", sig[:7], FS, 0.0, probe, REXOLITE, part, 0.04, tx_count=2)
+    dg = load_pastudio(str(tmp_path / "g.mat"))
+    assert np.array_equal(dg.rf, sig[:7]) and dg.meta["tx"] == (0, 2, 1) and dg.meta["elements"] == (0, 8) and dg.probe.n_el == 8
+    assert ds.meta["tx"] is None and d.meta["tx"] is None
+    # TpacGrab 的 CTFM .npy：磁盘上 [接收 16][发射 7][采样]（同单阵元的 PaStudio 排布），头里 angles = 发射次数、tx_first / tx_count / tfm_step
+    g16 = np.random.default_rng(5).integers(-3000, 3000, (7, 16, 40)).astype(np.int16)
+    write_pastudio_npy(tmp_path / "g.npy", g16, FS, 3e-6, tx=(0, 4, 2))
+    assert np.load(tmp_path / "g.npy").shape == (16, 7, 40)
+    dn = load_pastudio(str(tmp_path / "g.npy"))
+    assert np.array_equal(dn.rf, g16) and dn.meta["tx"] == (0, 4, 2) and dn.meta["elements"] == (0, 16)
+    for bad in ((1, 4, 2), (0, 4, 3), (0, 6, 2)):                  # 起始、步进、count 推不出 7 次发射（6、5、6 次）
+        write_pastudio_npy(tmp_path / f"b{bad[0]}{bad[1]}{bad[2]}.npy", g16, FS, 3e-6, tx=bad)
+        with pytest.raises(ValueError, match="CTFM"):
+            load_pastudio(str(tmp_path / f"b{bad[0]}{bad[1]}{bad[2]}.npy"))
 
 
 GRAB_KEYS = {"data", "dtype", "rx", "angles", "samples", "fs_hz", "t0_s", "dt_s", "bit_size", "fmc", "seq", "hardware", "serial",
@@ -178,10 +193,25 @@ def test_pastudio_to_npy_writes_the_tpacgrab_frame_and_keeps_mode_gain_and_eleme
     p = Path(files[0])
     rec = dict(record_id="r", path=p.name, format="pastudio_npy", sha256=hashlib.sha256(p.read_bytes()).hexdigest(), tcg_on_rf=False,
                gain_analog_db=dict(value_db=20.0, source="operator_log"), gain_digital_db=dict(value_db=0.0, source="operator_log"),
-               fs_hz=FS, t_first_sample_s=4.2e-6, encoding=dict(dtype="int16", effective_bits=14), frames=[0, 0], averaging=dict(count=1, mode="none"))
+               fs_hz=FS, t_first_sample_s=4.2e-6, encoding=dict(dtype="int16", effective_bits=14), frames=[0, 0], averaging=dict(count=1, mode="none"),
+               tx_rx_map=dict(kind="ctfm_single_element", tx_first=0))
     assert undtcal._load_record(rec, out, {}, first_element=2).meta["elements"] == (0, 6)
     with pytest.raises(ValueError, match="起始阵元"):
         undtcal._load_record(rec, out, {}, first_element=0)
+    # CTFM 分组发射：tx_first / tx_count / tfm_step 原样照抄，不裁接收道（rx = 16、angles = 7）；清单的 tx_rx_map 要和文件头一致
+    g = tmp_path / "g.npy"
+    write_pastudio_npy(g, np.random.default_rng(3).integers(-3000, 3000, (7, 16, 64)).astype(np.int16), FS, 3e-6, tx=(0, 4, 2))
+    f = pastudio.to_npy([str(g)], out, "ctfm")[0]
+    h = dict(ln.split("=", 1) for ln in Path(f).with_suffix(".txt").read_text(encoding="utf-8").splitlines() if "=" in ln and not ln.startswith("#"))
+    assert (h["rx"], h["angles"], h["tx_first"], h["tx_count"], h["tfm_step"], h["mode"]) == ("16", "7", "0", "4", "2", "ctfm")
+    x, y = load_pastudio(f), load_pastudio(str(g))
+    assert np.array_equal(x.rf, y.rf) and x.meta["tx"] == y.meta["tx"] == (0, 4, 2)
+    rg = dict(rec, record_id="g", path=Path(f).name, sha256=hashlib.sha256(Path(f).read_bytes()).hexdigest(), t_first_sample_s=3e-6,
+              tx_rx_map=dict(kind="ctfm_group", tx_first=0, tx_count=4, step=2))
+    assert undtcal._load_record(rg, out, {}).meta["tx"] == (0, 4, 2)
+    for m in (dict(kind="ctfm_single_element", tx_first=0), dict(kind="ctfm_group", tx_first=0, tx_count=4, step=3)):
+        with pytest.raises(ValueError, match="发射方式"):
+            undtcal._load_record(dict(rg, tx_rx_map=m), out, {})
     assert not {"tcg_on_rf", "averaging_count"} & set(hdr[0])                   # .mat 不记 TCG、平均：不写，不编
 
 

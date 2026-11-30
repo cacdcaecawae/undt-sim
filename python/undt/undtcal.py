@@ -37,7 +37,7 @@ from .forward import simulate_fmc
 from .materials import DB_PER_NP, Material
 from .pastudio import load_pastudio
 from .physics import fermat
-from .probe import CalibratedProbe, WedgeArray
+from .probe import CalibratedProbe, WedgeArray, tx_shots, tx_sources
 from .scatter import SDH, DiscFBH
 
 CONTRACTS = Path(__file__).resolve().parents[2] / "contracts" / "calibration"
@@ -191,6 +191,16 @@ def _overlap(a, b, ta=None, tb=None):
     return not ((ga and gb) or (ba and bb))
 
 
+def _tx_of(rec):
+    """记录的发射方式：单阵元全矩阵 None；CTFM 分组发射 (tx_first, tx_count, step)（缺的项为 None，check_undtset 报错）。"""
+    m = rec["tx_rx_map"]
+    return None if m["kind"] == "ctfm_single_element" else tuple(m.get(k) for k in ("tx_first", "tx_count", "step"))
+
+
+def _tx_text(p):
+    return "单阵元全矩阵" if p is None else f"CTFM 从 {p[0]} 号起每次 {p[1]} 个、步进 {p[2]}"
+
+
 def check_undtset(doc):
     """.undtset.json 的语义校验（结构由 Schema 管）：编号唯一、引用能解析（材料、采集组、记录）、观测的 role 与特征类型相符、
     拟合集至多一个参考孔特征且在参考材料上（多条 = 重耦合）、remount 观测确有另一次安装、线性度 / 对时观测成组、平底孔要阵元长度 > 0、
@@ -220,6 +230,15 @@ def check_undtset(doc):
         if r["frames"][0] > r["frames"][1]:
             errs.append(f"记录 {r['record_id']}：有效帧范围 {r['frames']} 倒了")
     obs = doc["observations"]
+    for r in doc["records"]:
+        p = _tx_of(r)
+        if p is None:
+            continue
+        try:
+            tx_shots(st["probe"]["n_el"], p)
+        except ValueError:
+            errs.append(f"记录 {r['record_id']}：ctfm_group 要给整数 tx_first ≥ 0、1 ≤ tx_count ≤ min(64, probe.n_el = {st['probe']['n_el']})、"
+                        f"step ≥ 1，且 tx_first + tx_count ≤ probe.n_el，现在 (tx_first, tx_count, step) = {p}")
 
     def first(o):                                      # 观测的第一条记录（增益、窗起点看它）
         ids = o.get("records") or [r["record_id"] for r in doc["records"] if r["group_id"] == o["group_id"]]
@@ -246,6 +265,14 @@ def check_undtset(doc):
             errs.append(f"观测 {oid}：平底孔是三维圆盘，要求 setup.probe.elevation > 0")
         if o["split"] == "holdout" and o["role"] not in ("hole", "background"):
             errs.append(f"观测 {oid}：留出集只能是 hole / background")
+        used = [recs[i] for i in (o.get("records") or [r["record_id"] for r in doc["records"] if r["group_id"] == o["group_id"]]) if i in recs]
+        plans = {_tx_of(r) for r in used}
+        if plans - {None} and (o["split"] != "holdout" or o["role"] != "hole"):
+            # 拟合、质控的算法（S(f)、衰减、声速、噪底、晶粒）和盲背景的晶粒模型都按单阵元全矩阵建的；CTFM 只用来盲测孔的预测
+            errs.append(f"观测 {oid}：记录 {[r['record_id'] for r in used if _tx_of(r)]} 是 CTFM 分组发射（tx_rx_map.kind = ctfm_group），"
+                        f"只能用于留出盲孔（split = holdout、role = hole），现在 split = {o['split']}、role = {o['role']}")
+        if len(plans) > 1:
+            errs.append(f"观测 {oid}：各记录的发射方式不一样（{sorted(map(str, plans))}），一条观测的重复帧要同一种发法")
         if o["role"] == "reference" and g is not None and g["material_id"] != st["reference_material_id"]:
             errs.append(f"观测 {oid}：参考孔要在参考材料 {st['reference_material_id']} 上")
         if o["role"] not in ("air", "noise", "linearity", "timing") and g is not None and g["material_id"] is None:
@@ -353,6 +380,8 @@ def _load_record(rec, base, cache, first_element=0):
     e0 = int(d.meta["header"].get("element_offset", 0)) + d.meta["elements"][0]
     if e0 != first_element:
         errs.append(f"起始阵元 文件 {e0} / 清单 setup.first_element {first_element}（探头上的另一段阵元，几何对不上）")
+    if d.meta["tx"] != _tx_of(rec):
+        errs.append(f"发射方式 文件 {_tx_text(d.meta['tx'])} / 清单 tx_rx_map {_tx_text(_tx_of(rec))}")
     if errs:
         raise ValueError(f"{rec['path']}：文件头与清单冲突：" + "；".join(errs))
     d.meta.update(record_id=rec["record_id"], averaging=rec["averaging"])
@@ -461,18 +490,19 @@ def _prep(o, fr, probe, wedge, part, mode, rd, vel, warns, reject=True, step=Non
     return p
 
 
-def _read(fmc, probe, wedge, part, mode, flaw, box, step):
-    """同一读法：缺陷中心 ±box 框内 TFM 包络最大值，峰附近细读（expcal._peak）。"""
+def _read(fmc, probe, wedge, part, mode, flaw, box, step, tx=None):
+    """同一读法：缺陷中心 ±box 框内 TFM 包络最大值，峰附近细读（expcal._peak）。tx：CTFM 发射计划（fmc 是每次发射的数据）。"""
     c = np.asarray(flaw.center, float)
     bx = _grid(c[0] - box, c[0] + box, c[1] - box, c[1] + box, step)
-    return _peak(np.asarray(fmc.rf, float), fmc.fs, fmc.t0, probe, wedge, part, mode, bx, im.tof(probe, wedge, part, bx, mode))[0]
+    return _peak(np.asarray(fmc.rf, float), fmc.fs, fmc.t0, probe, wedge, part, mode, bx, im.tof(probe, wedge, part, bx, mode), tx)[0]
 
 
-def _model(probe, wedge, part, mode, flaw, box, fs, gate=None):
+def _model(probe, wedge, part, mode, flaw, box, fs, gate=None, tx=None):
     """probe / part 正演同一缺陷（参考增益下的线性单位），加同一个门 → FMCData。窗：框的几何走时 ± 4 个脉宽，窗尾按引擎的规矩再加
     cal_late（标定谱自带的整链延时 + 冲激响应拖尾，SPEC §12.6），并盖住门。旧窗只按几何定：13.96 µs 整链延时、深 25 mm 的横通孔，
     窗从 6.46 µs 起、回波却在 22.1 µs，按 20–25 µs 的门裁完模型全是 0（本机复现；审查实测窗 6.46–11.54 µs、长窗峰 22.16 µs）。
-    名义探头、门在窗里时窗不变。"""
+    名义探头、门在窗里时窗不变。tx：CTFM 发射计划——模型 = 单阵元模型行的分组和（simulate_fmc(tx=…)，不加噪声），窗不变
+    （单阵元全部收发对的走时已经盖住分组后的到时）。"""
     c = np.asarray(flaw.center, float)
     bx = _grid(c[0] - box, c[0] + box, c[1] - box, c[1] + box, 1e-3)
     t0, n_t = _span(im.tof(probe, wedge, part, bx, mode), fs, 4 / (probe.bw * probe.f0))
@@ -480,11 +510,11 @@ def _model(probe, wedge, part, mode, flaw, box, fs, gate=None):
     lo, hi = (t0, t1 + cal_late(probe)) if gate is None else (min(t0, gate[0]), max(t1 + cal_late(probe), gate[1]))
     if (lo, hi) != (t0, t1):                           # 名义探头、门在窗里时窗逐位不变
         t0, n_t = lo, int(np.ceil((hi - lo) * fs / 64)) * 64
-    return FMCData(_gated(simulate_fmc(probe, wedge, part, None, [flaw], mode, fs, n_t, t0=t0), fs, t0, gate), fs, t0)
+    return FMCData(_gated(simulate_fmc(probe, wedge, part, None, [flaw], mode, fs, n_t, t0=t0, tx=tx), fs, t0, gate), fs, t0)
 
 
-def _predict(probe, wedge, part, mode, flaw, box, step, fs, gate=None):
-    return _read(_model(probe, wedge, part, mode, flaw, box, fs, gate), probe, wedge, part, mode, flaw, box, step)
+def _predict(probe, wedge, part, mode, flaw, box, step, fs, gate=None, tx=None):
+    return _read(_model(probe, wedge, part, mode, flaw, box, fs, gate, tx), probe, wedge, part, mode, flaw, box, step, tx)
 
 
 def _focus(rf, fs, t0, t_ij, half):
@@ -946,7 +976,10 @@ def validate(snapshot, manifest, out=None):
       同一材料的孔、背景都有时另给合成 SNR 误差 = 孔误差 − 背景误差。passed：孔、背景每项都在解盲前定下的门限里。
       每行带 material_id（观测所在采集组的材料）：publish 只认目标材料自己的盲测。
       scope：通过了的那些盲测的声程、折射角、类型、孔径（各材料并在一起，只供查看；一条都没通过为 None）；scope_by_material：
-      同样的东西按材料分开。fit 冻结的验证域只由训练集定，publish 只把 scope_by_material 里目标材料那一项并进去。
+      同样的东西按材料分开，另带 tx_plans（通过了的发射方式 [{count, step}]）。fit 冻结的验证域只由训练集定，publish 只把
+      scope_by_material 里目标材料那一项并进去。
+      CTFM 分组发射的盲孔（记录的 tx_rx_map = ctfm_group，engine/SPEC.md §13）：预测 = 冻结参数下单阵元模型行的分组和（不加噪声），
+      门、读数框照单阵元的规则（单阵元全部收发对的到时盖住分组后的到时），读法的发射腿按孔径中心的点源，与引擎的 CTFM 成像同一算子。
     shortcut: 盲背景的 ROI 要与拟合背景同几何（相对探头），新几何需补算晶粒模型，这里直接报错。"""
     snap = _load(snapshot)
     _check_seal(snap)
@@ -962,7 +995,7 @@ def validate(snapshot, manifest, out=None):
     hold = [o for o in man["observations"] if o["split"] == "holdout"]
     if not hold:
         raise ValueError("清单里没有 holdout 观测：没有盲测")
-    cache, rows, warns, ext = {}, [], [], {}
+    cache, rows, warns, ext, plans = {}, [], [], {}, {}
     for o in hold:
         mid = groups[o["group_id"]]["material_id"]
         M = snap["materials"].get(mid)
@@ -971,17 +1004,23 @@ def validate(snapshot, manifest, out=None):
         part = Material(**M["material"])
         p = _prep(o, _frames_of(man, base, o, cache), nominal_probe, wedge, part, mode, rd, M["velocity"], warns, step=S["grain"]["step_m"])
         fe, fr = o["feature"], p["frames"]
+        tx = fr[0].meta["tx"]                          # CTFM 分组发射（只会是盲孔，check_undtset 管）；None = 单阵元全矩阵
+        if tx is not None and fr[0].rf.shape[1] != nominal_probe.n_el:
+            raise ValueError(f"盲测 {o['observation_id']}：CTFM 记录收 {fr[0].rf.shape[1]} 道，清单探头 {nominal_probe.n_el} 个阵元")
         if p["flaw"] is not None:
+            # CTFM：实测、预测、基线同一读法（发射腿按孔径中心的点源，同引擎）；预测 = 单阵元模型行的分组和，不加噪声
             fl, mean = p["flaw"], _mean_frame(fr, [], G)
-            model = _model(cal, wedge, part, mode, fl, p["box"], mean.fs, p["gate"])
-            row = _row(o, mid, "hole_amplitude", _read(mean, nominal_probe, wedge, part, mode, fl, p["box"], rd["step_m"]),
-                       _read(model, cal, wedge, part, mode, fl, p["box"], rd["step_m"]),
+            model = _model(cal, wedge, part, mode, fl, p["box"], mean.fs, p["gate"], tx)
+            row = _row(o, mid, "hole_amplitude", _read(mean, nominal_probe, wedge, part, mode, fl, p["box"], rd["step_m"], tx),
+                       _read(model, cal, wedge, part, mode, fl, p["box"], rd["step_m"], tx),
                        None if Bl["gain"] is None else Bl["gain"] * _predict(nominal_probe, wedge, Material(**M["nominal"]), mode, fl,
-                                                                            p["box"], rd["step_m"], mean.fs), 20, acc["hole_amplitude_db"])
-            half = p["half"] + 4 / (cal.bw * cal.f0)
-            row["waveform"] = dict(t_first_s=float(p["t_ij"].min() - half), dt_s=1 / mean.fs,
-                                   measured=_focus(np.asarray(mean.rf, float), mean.fs, mean.t0, p["t_ij"], half),
-                                   predicted=_focus(model.rf, model.fs, model.t0, p["t_ij"], half))
+                                                                            p["box"], rd["step_m"], mean.fs, tx=tx), 20, acc["hole_amplitude_db"])
+            half, t_ij = p["half"] + 4 / (cal.bw * cal.f0), p["t_ij"]
+            if tx is not None:                         # 叠画按每次发射的点源到时（τ_src,a + τ_el,j）对齐：_arrival 的对角线是 2τ
+                t_ij = (np.diag(_arrival(fe, tx_sources(nominal_probe, tx), wedge, part, mode)[0])[:, None] + np.diag(t_ij)[None, :]) / 2
+            row["waveform"] = dict(t_first_s=float(t_ij.min() - half), dt_s=1 / mean.fs,
+                                   measured=_focus(np.asarray(mean.rf, float), mean.fs, mean.t0, t_ij, half),
+                                   predicted=_focus(model.rf, model.fs, model.t0, t_ij, half))
             rows.append(row)
         elif fe["kind"] == "roi":
             gm = M["grain"]
@@ -1009,6 +1048,7 @@ def validate(snapshot, manifest, out=None):
                              M["background_power"], 10, acc["background_power_db"]))
         if rows and rows[-1]["observation_id"] == o["observation_id"] and rows[-1]["passed"]:
             ext.setdefault(mid, []).append(_extent(fe, nominal_probe, wedge, part, mode))   # 通过的盲测才把这种材料的验证域往外扩（publish 合并）
+            plans.setdefault(mid, set()).add((1, 1) if tx is None else tx[1:])            # 和发射方式（count, step）
     for h in [r for r in rows if r["quantity"] == "hole_amplitude"]:
         for b in [r for r in rows if r["quantity"] == "background_power" and r["material_id"] == h["material_id"]]:
             rows.append(dict(observation_id=f"{h['observation_id']}|{b['observation_id']}", feature_id=None, material_id=h["material_id"], quantity="snr",
@@ -1020,7 +1060,9 @@ def validate(snapshot, manifest, out=None):
     report = _jsonable(dict(kind="undt_validation", tool_version=TOOL, snapshot_sha256=snap["sha256"], manifest_sha256=man_sha,
                             holdout_observations=[o["observation_id"] for o in hold], rows=rows, warnings=warns,
                             scope=_scope([x for e in ext.values() for x in e]) if ext else None,
-                            scope_by_material={m: _scope(e) for m, e in ext.items()}, passed=bool(main) and all(r["passed"] for r in main),
+                            scope_by_material={m: dict(_scope(e), tx_plans=[dict(count=c, step=s) for c, s in sorted(plans[m])])
+                                               for m, e in ext.items()},
+                            passed=bool(main) and all(r["passed"] for r in main),
                             beats_baseline=bool(base_ok) and all(abs(r["error_db"]) <= abs(r["baseline_error_db"]) for r in base_ok)))
     _write(report, out)
     return report
@@ -1068,6 +1110,8 @@ def publish(snapshot, validation=None, out=None):
     沿用已发布档案的系统时原样写回（哈希不变）。material 节：目标材料的声速、衰减、η_eff 和与参考材料的批次对比。
     盲测全部通过、其中有目标材料自己的盲测（行的 material_id）且体检没有不合格项才是 validated，否则照样能存，但标 research_only；
     验证域只并目标材料那一项盲测的扩展。（旧版只看报告总的 passed：目标材料 B、唯一的盲孔在参考材料 A 上时 B 的档案也成了 validated。）
+    scope_evidence.tx_plans：目标材料通过了盲测的发射方式 [{count, step}]（单阵元全矩阵 {1, 1}，CTFM 分组发射见 engine/SPEC.md §13），
+    没有盲测报告为空。
     衰减只有 identified 的才 reusable（能入材料库）；
     n 辨识不了时 estimate = null、value_used = 先验值、source = fixed_prior；η_eff 绑定材料批次、波型、参考频率、频带、算子、模型版本。"""
     snap = _load(snapshot)
@@ -1160,7 +1204,8 @@ def publish(snapshot, validation=None, out=None):
                       created_utc=datetime.now(timezone.utc).isoformat(), status=status),
         system=system, material=material,
         scope_evidence=dict(probe_id=S["probe_id"], mode=mode, band_hz=band, path_m=sc["path_m"], angles_deg=sc["angles_deg"],
-                            flaw_types=sc["flaw_types"], flaw_size_m=sc["flaw_size_m"], imaging=op,
+                            flaw_types=sc["flaw_types"], flaw_size_m=sc["flaw_size_m"],
+                            tx_plans=vs[tgt].get("tx_plans", []) if tgt in vs else [], imaging=op,
                             fit_ids=snap["fit_observations"], holdout_ids=[] if v is None else v["holdout_observations"],
                             results=rows, fit_results=snap["fit_results"], baseline=snap["baseline"], acceptance=snap["acceptance"],
                             n_samples=dict(holdout=len(hold), positions=None if gm is None else gm["positions"],

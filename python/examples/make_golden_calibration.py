@@ -25,7 +25,7 @@ import numpy as np
 
 from undt import undtcal
 from undt.expcal import backwall_fmc
-from undt.forward import simulate_fmc
+from undt.forward import simulate_fmc, tx_sum
 from undt.materials import Material
 from undt.probe import CalibratedProbe, WedgeArray
 from undt.scatter import DiscFBH
@@ -46,19 +46,20 @@ def true_probe():
     return CalibratedProbe(**{k.name: getattr(PROBE, k.name) for k in fields(WedgeArray)}, f_cal=f, s_cal=s)
 
 
-def write_npy(path, counts, t_first):
-    """counts (发射, 接收, 采样) int16 → PaStudio / TpacGrab 的 .npy + 同名 .txt 文本头。"""
+def write_npy(path, counts, t_first, tx=(0, 1, 1)):
+    """counts (发射, 接收, 采样) int16 → PaStudio / TpacGrab 的 .npy（[接收][发射][采样]）+ 同名 .txt 文本头；tx = CTFM 发射计划。"""
     shots, rx, ns = counts.shape
     np.save(path, np.ascontiguousarray(counts.transpose(1, 0, 2)))
     lines = ["# 合成数据（examples/make_golden_calibration.py）", "format_version=1", "scan_kind=contact_ctfm", f"data={path.name}",
              "dtype=int16", f"rx={rx}", f"angles={shots}", f"samples={ns}", f"fs_hz={FS!r}", f"t0_s={t_first!r}", f"dt_s={1 / FS!r}",
              "bit_size=Bits16", "fmc=1", "seq=0", "hardware=OEMPAmax", "serial=SYNTH", "simulated=1", f"pitch_m={PROBE.pitch!r}",
-             "tx_first=0", "tx_count=1", "time_zero_s=0.0", "mode=ctfm", "tfm_step=1"]
+             f"tx_first={tx[0]}", f"tx_count={tx[1]}", "time_zero_s=0.0", "mode=ctfm", f"tfm_step={tx[2]}"]
     path.with_suffix(".txt").write_text("\r\n".join(lines) + "\r\n", encoding="utf-8")
 
 
-def build(d, target="A", seed=7):
-    """在目录 d 里写数据文件和清单，返回清单路径。"""
+def build(d, target="A", seed=7, holdout_tx=None):
+    """在目录 d 里写数据文件和清单，返回清单路径。holdout_tx = (first, count, step)：留出孔改用 CTFM 分组发射采（engine/SPEC.md §13：
+    每次发射 = 组内单阵元行之和，电子噪声每次发射一份），记录的 tx_rx_map = ctfm_group；它是最后一组采集，前面的数据逐位不变。"""
     d = Path(d)
     rng, st = np.random.default_rng(seed), true_probe()
     records, groups, obs = [], [], []
@@ -77,16 +78,20 @@ def build(d, target="A", seed=7):
     ref = block("A", DEPTHS[0], 3e-3, *window(2 * DEPTHS[0] / 5900 - 3e-6, 2 * (DEPTHS[0] + STEP) / 5900 + 3e-6))
     k_count = 4000 / (np.abs(ref[..., :110]).max() * 10 ** (G_HI / 20))   # 最浅的孔在 +30 dB 下约 4000 计数，孔后的台阶面削波
 
-    def acq(name, x, t0, gain, mat, specimen, mount="m0", frames=1, couple=0.0):
+    def acq(name, x, t0, gain, mat, specimen, mount="m0", frames=1, couple=0.0, tx=None):
         groups.append(dict(group_id=name, specimen_id=specimen, material_id=mat, mount_id=mount, position_id="center"))
         g = 10 ** ((gain + couple) / 20)
+        if tx is not None:
+            x = tx_sum(x, tx)                          # 线性模型：同时发 = 组内单发之和；噪声在下面按每次发射加一份
         for i in range(frames):
             c = np.clip(np.round((x * k_count + SIGMA_IN * rng.standard_normal(x.shape)) * g), -FULL, FULL).astype(np.int16)
             p = d / f"{name}_{i}.npy"
-            write_npy(p, c, t0 + T_ZERO)
+            write_npy(p, c, t0 + T_ZERO, tx or (0, 1, 1))
             records.append(dict(record_id=p.stem, group_id=name, path=p.name, sha256=hashlib.sha256(p.read_bytes()).hexdigest(),
                                 format="pastudio_npy", format_version=1, frames=[0, 0], encoding=dict(dtype="int16", effective_bits=14),
-                                axis_order="pastudio", tx_rx_map=dict(kind="ctfm_single_element", tx_first=0), fs_hz=FS,
+                                axis_order="pastudio",
+                                tx_rx_map=dict(kind="ctfm_single_element", tx_first=0) if tx is None else
+                                dict(kind="ctfm_group", tx_first=tx[0], tx_count=tx[1], step=tx[2]), fs_hz=FS,
                                 t_first_sample_s=t0 + T_ZERO, gain_analog_db=dict(value_db=gain, source="file_header"),
                                 gain_digital_db=dict(value_db=0.0, source="file_header"), filter="none", tcg_on_rf=False,
                                 averaging=dict(count=1, mode="none")))
@@ -129,7 +134,7 @@ def build(d, target="A", seed=7):
     if target == "A":                                   # 同批：留出孔在又一块 A 上
         z = 42e-3
         t0, n_t = window(2 * z / 5900 - 3e-6, 2 * z / 5900 + 3e-6)
-        acq("A3-fbh", block("A", z, 2e-3, t0, n_t, step=False), t0, G_HI + 6, "A", "A3", frames=2)
+        acq("A3-fbh", block("A", z, 2e-3, t0, n_t, step=False), t0, G_HI + 6, "A", "A3", frames=2, tx=holdout_tx)
         ob("o-hold", "A3-fbh", "hole", "holdout", "A3-fbh", fbh(z, 2e-3))
     else:                                               # 另一批材料：底波重耦合 3 次（声速 + 单次底波绝对法），留出孔
         mats.append(dict(material_id="B", batch="heat-B", nominal=asdict(HANDBOOK)))
@@ -143,7 +148,7 @@ def build(d, target="A", seed=7):
             ob(f"o-B-v-m{m}", "B-bw-t", "velocity", "fit", f"B-bw-m{m}", dict(kind="backwall", thickness_m=T_B), **kw)
         z = 45e-3
         t0, n_t = window(2 * z / 5900 - 3e-6, 2 * z / 5900 + 3e-6)
-        acq("B-hold", block("B", z, 2e-3, t0, n_t, step=False), t0, G_HI + 6, "B", "B", "m9", frames=2)
+        acq("B-hold", block("B", z, 2e-3, t0, n_t, step=False), t0, G_HI + 6, "B", "B", "m9", frames=2, tx=holdout_tx)
         ob("o-hold", "B-fbh", "hole", "holdout", "B-hold", fbh(z, 2e-3))
     man = d / "blocks.undtset.json"
     man.write_text(json.dumps(dict(schema_version="undtset/2", dataset_id=f"golden-blocks-{target}",

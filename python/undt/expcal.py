@@ -22,7 +22,7 @@ from .data import FMCData
 from .forward import _backwall, _band, cache_key, simulate_fmc
 from .materials import DB_PER_NP, speckle_grains
 from .physics import fermat, fermat_bounce, r_free
-from .probe import CalibratedProbe, WedgeArray
+from .probe import CalibratedProbe, WedgeArray, tx_sources
 from .scatter import SDH
 
 NP_M_TO_DB_MM = DB_PER_NP / 1e3
@@ -626,11 +626,14 @@ class FlawShot:
     gate: tuple = None       # 时间门 (t_a, t_b)：调用方已把实测帧门外置 0，这里把同一个门加在模型上
 
 
-def _peak(rf, fs, t0, probe, wedge, part, mode, pts, tau):
-    """框 pts 内 TFM 包络最大值，峰附近 ±0.6 mm、0.1 mm 网格上细读（block1340 的读法）→ (峰值, 细读网格的走时表)。"""
-    p = pts[im.tfm(rf, fs, tau, t0=t0).argmax()]
-    tn = im.tof(probe, wedge, part, _grid(p[0] - 0.6e-3, p[0] + 0.6e-3, p[1] - 0.6e-3, p[1] + 0.6e-3, 0.1e-3), mode)
-    return float(im.tfm(rf, fs, tn, t0=t0).max()), tn
+def _peak(rf, fs, t0, probe, wedge, part, mode, pts, tau, tx=None):
+    """框 pts 内 TFM 包络最大值，峰附近 ±0.6 mm、0.1 mm 网格上细读（block1340 的读法）→ (峰值, 细读网格的走时表)。
+    tx：CTFM 发射计划（rf 是 (发射次数, n_el, n_t)）：发射腿按孔径中心的点源（probe.tx_sources，同引擎，engine/SPEC.md §13），接收腿照旧。"""
+    src = (lambda q, t: t) if tx is None else (lambda q, t: im.tof(tx_sources(probe, tx), wedge, part, q, mode))
+    p = pts[im.tfm(rf, fs, src(pts, tau), t0=t0, tau_rx=tau).argmax()]
+    g = _grid(p[0] - 0.6e-3, p[0] + 0.6e-3, p[1] - 0.6e-3, p[1] + 0.6e-3, 0.1e-3)
+    tn = im.tof(probe, wedge, part, g, mode)
+    return float(im.tfm(rf, fs, src(g, tn), t0=t0, tau_rx=tn).max()), tn
 
 
 def _gate(rf, fs, t0, t_ij, n_w):

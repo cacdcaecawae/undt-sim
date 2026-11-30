@@ -157,8 +157,10 @@
           "required": ["kind"],
           "additionalProperties": false,
           "properties": {
-            "kind": {"enum": ["ctfm_single_element"], "description": "第 a 次发射 = 第 tx_first + a 号阵元单独发射，接收按阵元号。"},
-            "tx_first": {"type": "integer", "minimum": 0}
+            "kind": {"enum": ["ctfm_single_element", "ctfm_group"], "description": "ctfm_single_element：第 a 次发射 = 第 tx_first + a 号阵元单独发射，接收按阵元号。ctfm_group（CTFM 分组发射，engine/SPEC.md §13）：第 a 次从 tx_first + a·step 号阵元起同时发 tx_count 个（延时 0），每次收全部 probe.n_el 个；数据 (发射次数, n_el, 采样)，发射次数 = (n_el − tx_first − tx_count) // step + 1；阵元号相对探头段（setup.first_element）。要给 tx_first、tx_count、step，只能用于留出盲孔（split = holdout、role = hole）。"},
+            "tx_first": {"type": "integer", "minimum": 0},
+            "tx_count": {"type": "integer", "minimum": 1},
+            "step": {"type": "integer", "minimum": 1}
           }
         },
         "fs_hz": {"type": "number", "exclusiveMinimum": 0},

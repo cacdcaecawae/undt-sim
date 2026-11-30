@@ -62,6 +62,8 @@ def test_two_material_calibration_closes_the_loop(blocks):
     # 验证域：fit 只看训练集（Φ3 孔），通过的 Φ2 盲孔由 validate 报、publish 并进去；不给盲测报告就不扩
     assert snap["scope"]["flaw_size_m"] == [3e-3, 3e-3] and v["scope"]["flaw_size_m"] == [2e-3, 2e-3]
     assert undtcal.publish(snap)["scope_evidence"]["flaw_size_m"] == [3e-3, 3e-3]
+    # 通过盲测的发射方式：单阵元全矩阵的盲孔 → {1, 1}；没有盲测报告就没有
+    assert se["tx_plans"] == [dict(count=1, step=1)] and undtcal.publish(snap)["scope_evidence"]["tx_plans"] == []
     # S_cal 用的参考材料衰减有独立观测（三个深度的平底孔谱比法），B 的单次底波绝对法照样 identified
     ra = doc["system"]["amplitude_reference"]["attenuation"]
     assert (ra["method"], ra["status"], ra["independent"]) == ("spectral_ratio", "identified", True) and ra["path_m"] == pytest.approx(0.04, rel=0.01)
@@ -77,6 +79,41 @@ def test_two_material_calibration_closes_the_loop(blocks):
     # ② 门外（台阶面）削波不拒收：高增益文件里确实有满刻度样点；全部记录都是延迟开窗（首样本时刻 > 0）
     man = json.loads(blocks["man"].read_text(encoding="utf-8"))
     assert np.abs(np.load(blocks["dir"] / "A0-fbh_0.npy")).max() == 8191 and min(r["t_first_sample_s"] for r in man["records"]) > 3e-6
+
+
+def test_ctfm_holdout_is_predicted_from_grouped_single_element_model(blocks, tmp_path):
+    """留出盲孔用 CTFM 分组发射采（16 阵元、每次 4 个、步进 2 → 7 次发射，engine/SPEC.md §13；桌面端向导的端到端用例）：
+    文件是 TpacGrab 的排布 [接收 16][发射 7][采样]，记录 tx_rx_map = ctfm_group。拟合只用单阵元全矩阵，validate 用冻结参数正演单阵元模型、
+    按组相加（不加噪声）再用 CTFM 的读法（发射腿按孔径中心的点源）读；误差和同一盲孔用单阵元采的差不到 0.1 dB，档案记下通过的发射方式。
+    CTFM 记录不能进拟合 / 质控、不能当盲背景；清单写的发射方式和文件头对不上就拒收。"""
+    man, snap, v, doc = run(tmp_path, "B", holdout_tx=(0, 4, 2))
+    m = json.loads(man.read_text(encoding="utf-8"))
+    rec = next(r for r in m["records"] if r["group_id"] == "B-hold")
+    assert rec["tx_rx_map"] == dict(kind="ctfm_group", tx_first=0, tx_count=4, step=2) and np.load(tmp_path / rec["path"]).shape[:2] == (16, 7)
+    hold, ref = v["rows"][0], blocks["v"]["rows"][0]
+    assert doc["identity"]["status"] == "validated" and v["passed"] and v["beats_baseline"]
+    assert abs(hold["error_db"]) < 0.4 and abs(hold["error_db"] - ref["error_db"]) < 0.1 and abs(hold["baseline_error_db"]) > 1.5
+    env = [np.abs(hilbert(hold["waveform"][k])) for k in ("measured", "predicted")]
+    assert np.corrcoef(*env)[0, 1] > 0.97
+    assert doc["scope_evidence"]["tx_plans"] == [dict(count=4, step=2)] and v["scope_by_material"]["B"]["tx_plans"] == doc["scope_evidence"]["tx_plans"]
+    assert not undtcal.schema_errors(doc, undtcal.load_schema("undtcal")) and not undtcal.check_undtcal(doc)
+
+    def errs(fn):
+        d = copy.deepcopy(m)
+        fn(d)
+        return undtcal.schema_errors(d, undtcal.load_schema("undtset")) + undtcal.check_undtset(d)
+
+    assert not errs(lambda d: None)
+    o = next(x for x in m["observations"] if x["group_id"] == "B-hold")
+    assert any("只能用于留出盲孔" in e for e in errs(lambda d: d["observations"].append(dict(o, observation_id="o-fit", feature_id="f2", split="fit",
+                                                                                          role="attenuation"))))
+    assert any("只能用于留出盲孔" in e for e in errs(lambda d: d["observations"].append(
+        dict(o, observation_id="o-bg", feature_id="f3", role="background", feature=dict(kind="roi", rois_m=[[-5e-3, 5e-3, 30e-3, 40e-3]])))))
+    bad = lambda **kw: lambda d: next(r for r in d["records"] if r["group_id"] == "B-hold")["tx_rx_map"].update(kw)   # noqa: E731
+    assert any("ctfm_group" in e for e in errs(bad(tx_count=17))) and any("ctfm_group" in e for e in errs(bad(tx_first=13)))
+    assert any("发射方式不一样" in e for e in errs(bad(kind="ctfm_single_element")))      # 同一观测两帧一个单阵元、一个 CTFM
+    with pytest.raises(ValueError, match="发射方式"):                                     # 清单说步进 3、文件是步进 2
+        undtcal._load_record(dict(rec, tx_rx_map=dict(rec["tx_rx_map"], step=3)), tmp_path, {})
 
 
 def test_frozen_system_is_reused_verbatim_for_another_material_and_other_n_priors(blocks):
