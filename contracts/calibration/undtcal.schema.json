@@ -228,6 +228,7 @@
     },
     "eta": {
       "type": "object",
+      "description": "η_eff 没有 reusable 字段：只有 identified 的能写入可复用材料库。系统冻结、母材上没有参考孔（换批次）时 η 按 S_cal 的绝对幅值和这批材料的衰减解，system.amplitude_reference.attenuation.independent 不是 true、或这批材料的衰减不是 identified 时是 apparent_only：有点估计（estimate = value_used），只回放这批材料。",
       "required": ["estimate", "value_used", "source", "status", "sigma", "ci", "upper", "binding"],
       "additionalProperties": false,
       "properties": {

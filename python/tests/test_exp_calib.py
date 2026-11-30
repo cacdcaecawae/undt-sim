@@ -5,6 +5,7 @@ fit（冻结快照）→ validate（留出盲测）→ publish（.undtcal.json�
 （v3 第 8.1 节：软件回归自检；真机留出盲测见第 8.2 节）。
 污染：未知增益（+18 / −6 / 0 / +6 dB）、幅度 ±30 % 起伏 + 相位失真的未知系统函数、ADC 零漂、坏道、强混响、int16 量化。
 """
+import copy
 import hashlib
 import json
 import struct
@@ -894,3 +895,44 @@ def test_fit_validate_publish_roundtrip_schema_tamper_and_golden(lab, tmp_path):
     assert undtcal.publish(snap)["identity"]["status"] == "research_only"
     doc["material"]["modes"]["L"]["reusable"] = True                             # apparent_only 的衰减想入材料库（节哈希也跟着不符）
     assert len(undtcal.check_undtcal(doc)) == 2
+
+
+def test_grain_eta_of_another_batch_is_apparent_only_unless_s_cal_and_its_attenuation_are_independent(lab):
+    # 另一批材料 B：p1、p2 两个母材位置改记成 B，同一块平板的底波另记成 B 的重耦合（单次底波绝对法）；系统在 lab-steel 的参考孔上标。
+    # B 上没有参考孔，η = η0·P_stable / P̄_sim（A_exp ≡ A_sim），P̄_sim 按 S_cal 的绝对幅值和 B 自己的衰减正演：
+    # lab-steel 的衰减只有单板多次回波（表观值）时 S_cal 吃进了它的误差，η 只能是表观值（旧版照样 identified）；
+    # 给 lab-steel 的底波一个独立表征的界面，S_cal 和 B 的衰减都独立，η 照旧 identified；B 只耦合一次（衰减是表观值）时 η 也是表观值
+    m = json.loads(lab["manifest"].read_text(encoding="utf-8"))
+    m["setup"]["target_material_id"] = "B"
+    m["materials"].append(dict(m["materials"][0], material_id="B", batch="heat-B"))
+    for g in m["acquisition_groups"]:
+        g["material_id"] = "B" if g["group_id"] in ("p1", "p2") else g["material_id"]
+    m["observations"] = [o for o in m["observations"] if o["observation_id"] != "o-bg0"]       # 参考材料不标 η：省一次晶粒正演
+    bw = next(r for r in m["records"] if r["group_id"] == "bw")
+    for k in range(2):
+        m["acquisition_groups"].append(dict(group_id=f"bwB{k}", specimen_id="plate-B", material_id="B", mount_id=f"m-bwB{k}", position_id="bw"))
+        m["records"].append(dict(bw, record_id=f"bwB{k}_0", group_id=f"bwB{k}"))
+        m["observations"].append(dict(observation_id=f"o-bwB{k}", feature_id="plate-B-bw", role="attenuation", split="fit", group_id=f"bwB{k}",
+                                      feature=dict(kind="backwall", thickness_m=T_LAB, orders=[1]), **(dict(repeat="remount") if k else {})))
+
+    def run(name, interface=False, couplings=2):
+        d = copy.deepcopy(m)
+        if interface:
+            next(o for o in d["observations"] if o["observation_id"] == "o-bw")["feature"]["interface"] = dict(f_hz=[0.0, FS / 2], r_abs=[1.0, 1.0])
+        d["observations"] = [o for o in d["observations"] if o["observation_id"] not in [f"o-bwB{k}" for k in range(couplings, 2)]]
+        man = lab["manifest"].with_name(name)
+        man.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+        snap = undtcal.fit(man)[0]
+        doc = undtcal.publish(snap)
+        assert not undtcal.schema_errors(doc, undtcal.load_schema("undtcal")) and not undtcal.check_undtcal(doc)
+        B = snap["materials"]["B"]
+        return snap["system"]["reference"]["attenuation"]["independent"], B["attenuation"][0]["status"], B["grain"], doc["material"]
+
+    ind, att, g, mb = run("two-batch.undtset.json")
+    assert (ind, att, g["status"]) == (False, "apparent_only", "apparent_only") and g["eta"] > 0 and g["eta_ci"] is not None
+    e = mb["eta_eff_per_m"]                                     # 照样按这个值回放这批材料，只是不当可复用的材料参数
+    assert (e["status"], e["source"]) == ("apparent_only", "fit") and e["estimate"] == e["value_used"] == g["eta"] and mb["status"] == "apparent_only"
+    ind, att, g, mb = run("two-batch-interface.undtset.json", interface=True)
+    assert (ind, att, g["status"], mb["eta_eff_per_m"]["status"]) == (True, "identified", "identified", "identified")
+    ind, att, g, mb = run("two-batch-one-coupling.undtset.json", interface=True, couplings=1)
+    assert (ind, att, g["status"], mb["eta_eff_per_m"]["status"]) == (True, "apparent_only", "apparent_only", "apparent_only")

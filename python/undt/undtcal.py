@@ -855,9 +855,21 @@ def fit(manifest, out=None, system=None, fix_n="manifest"):
             if bgs:
                 rep.grain = fit_grain_noise(None, cal, wedge, part, ref_flaw=None, noise_roi=rois, mode=mode,
                                             background=[p["frames"] for p in bgs], absolute_gain_db=G, **gkw)
+                # 这里没有参考孔可比（A_exp ≡ A_sim）：η = η0·P_stable / P̄_sim，P̄_sim 按 S_cal 的绝对幅值和这批材料的衰减正演。
+                # ① S_cal 是参考孔在参考材料上标的：参考材料衰减误差 δα_ref 让 |S_cal|² 带 e^{2δα_ref·L_ref}，η 带它的倒数；
+                # ② ROI 深度的衰减补偿用这批材料的 α：误差 δα 让 η 带 e^{2δα·L_roi}（L 都是往返声程；α 是单次底波绝对法时
+                #    δα = δα_ref·L_ref / L_t，两项只部分抵消）。两样有一样不是独立辨识的，η 只是表观值：照样回放这批材料，不入材料库
+                # shortcut: below_detection 的上界同样靠这两样，不降级（状态只有一个词，降成 apparent_only 就丢了「只有上界」）
+                why = [w for w, bad in (("参考材料的衰减没有独立观测（S_cal 吃进了它的误差）", not (ref_att or {}).get("independent")),
+                                        (f"这批材料的衰减是 {a.status if a else '手册值'}", a is None or a.status != "identified")) if bad]
+                if why and rep.grain.status == "identified":
+                    rep.grain.status = "apparent_only"
+                    rep.grain.warnings.append(f"材料 {mid}：η_eff 按 S_cal 的绝对幅值和这批材料的衰减解，{'；'.join(why)}："
+                                              "η_eff 只是表观值，可用于回放这批材料，不入材料库")
                 rep.warnings += rep.grain.warnings
             noise_rms = rep.grain.noise_rms_rf_equiv if rep.grain is not None else None
         g = rep.grain
+        pt = g is not None and g.status in ("identified", "apparent_only")     # 有点估计（apparent_only 只来自上面的换批次降级）
         n = np.array([len(_grid(*r, gr["step_m"])) for r in rois], float) if g is not None else None
         entry = dict(
             material_id=mid, batch=mats[mid].get("batch", ""), nominal=asdict(nom), material=asdict(part), velocity=dict(vel, mode=mode),
@@ -865,7 +877,7 @@ def fit(manifest, out=None, system=None, fix_n="manifest"):
                               sigma_alpha=x.sigma_alpha, f_ref=x.f_ref, n_status=x.n_status, n_estimate=x.n_estimate,
                               n_used=x.n_used, n_source=x.n_source, gate=x.gate) for x in rep.attenuation],
             grain=None if g is None else dict(
-                status=g.status, eta=g.eta if g.status == "identified" else None, eta_ci=g.eta_ci if g.status == "identified" else None,
+                status=g.status, eta=g.eta if pt else None, eta_ci=g.eta_ci if pt else None,
                 eta_upper=g.eta_upper, eta0=gr["eta0_per_m"], q_mean=g.q_mean, se=g.se, dof=g.dof, q=g.q,
                 rois=rois, p_sim=[r["p_sim"] for r in g.rois], a_flaw_exp=g.a_flaw_exp, a_flaw_sim=g.a_flaw_sim,
                 positions=len(g.positions), frames=[p["frames"] for p in g.positions], snr_grain_vs_rand_db=g.snr_grain_vs_elec_db,
@@ -1040,7 +1052,7 @@ def validate(snapshot, manifest, out=None):
             tau_all, cut = np.hstack(taus), np.cumsum([t.shape[1] for t in taus])[:-1]
             p_meas = _stack(fr, G, [], o["observation_id"], lambda x: [b.mean() for b in np.split(
                 np.abs(_complex_tfm(_dc(x), fs, t0, tau_all, fc)) ** 2, cut)])[0].mean(0)
-            eta = gm["eta"] if gm["status"] == "identified" else 0.0
+            eta = gm["eta"] if gm["status"] in ("identified", "apparent_only") else 0.0   # 表观值照样回放这批材料
             sig = _noise_equiv(Y["noise"], fr[0].meta.get("gain_db"))
             p_pred = np.array([eta / gm["eta0"] * gm["p_sim"][known.index(r)] + sig ** 2 * tfm_noise_power(t, n_t, fs, t0, fc).mean()
                                for r, t in zip(rois, taus)])
@@ -1112,7 +1124,8 @@ def publish(snapshot, validation=None, out=None):
     验证域只并目标材料那一项盲测的扩展。（旧版只看报告总的 passed：目标材料 B、唯一的盲孔在参考材料 A 上时 B 的档案也成了 validated。）
     scope_evidence.tx_plans：目标材料通过了盲测的发射方式 [{count, step}]（单阵元全矩阵 {1, 1}，CTFM 分组发射见 engine/SPEC.md §13），
     没有盲测报告为空。
-    衰减只有 identified 的才 reusable（能入材料库）；
+    衰减只有 identified 的才 reusable（能入材料库）；η_eff 没有 reusable 字段，只有 identified 的能入材料库，换批次的 η 靠 S_cal 和
+    这批材料的衰减，有一样不是独立辨识的就是 apparent_only（有点估计、照样回放这批材料）；
     n 辨识不了时 estimate = null、value_used = 先验值、source = fixed_prior；η_eff 绑定材料批次、波型、参考频率、频带、算子、模型版本。"""
     snap = _load(snapshot)
     _check_seal(snap)
@@ -1182,8 +1195,8 @@ def publish(snapshot, validation=None, out=None):
     bind = dict(material_batch=batch, mode=mode, f_ref_hz=part.f_ref, band_hz=band, operator=op)
     if gm is None:
         eta = _param(None, None, "none", "not_identified", ci=None, upper=None, binding=bind)
-    elif gm["status"] == "identified":
-        eta = _param(gm["eta"], gm["eta"], "fit", "identified", gm["eta"] * gm["se"] / gm["q_mean"], ci=gm["eta_ci"], upper=None,
+    elif gm["status"] in ("identified", "apparent_only"):
+        eta = _param(gm["eta"], gm["eta"], "fit", gm["status"], gm["eta"] * gm["se"] / gm["q_mean"], ci=gm["eta_ci"], upper=None,
                      binding=bind)
     else:
         eta = _param(None, None, "fit", gm["status"], None, ci=None, upper=gm["eta_upper"], binding=bind)
