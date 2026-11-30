@@ -12,7 +12,7 @@ from scipy.signal import hilbert
 from examples.make_golden_calibration import DEPTHS, FS, G_HI, PROBE, SIGMA_IN, STEP, T_ZERO, TRUE, run
 from undt import undtcal
 from undt.data import FMCData
-from undt.expcal import (_attenuated, _bandpass, _bounce, _flaw_paths, _gate_slice, _with_att, check_gain_linearity, check_window_timing,
+from undt.expcal import (_attenuated, _bandpass, _bounce, _flaw_paths, _gate_slice, _peak_abs, _with_att, check_gain_linearity, check_window_timing,
                          estimate_rf_noise, fit_velocity, noise_at)
 from undt.forward import simulate_fmc
 from undt.materials import REXOLITE
@@ -400,6 +400,50 @@ def test_gain_linearity_reads_the_aligned_sum_not_diluted_raw_channels():
     # 合成 A 扫：都在 ±0.1 dB 里（实测 ≤ 0.03 dB）、群延时差 0，合格
     for r in new.values():
         assert r["passed"] and all(abs(x["error_db"]) < 0.1 and abs(x["lag_samples"]) < 0.05 for x in r["steps"])
+
+
+def test_gain_linearity_checks_clipping_on_the_samples_the_sum_uses():
+    """合成 A 扫把每一对往前挪再相加，门里用到的是每一对「门 + 它挪的采样数」那一段原始样点。以前只查原始门内削波：浅平面配宽孔径时
+    外侧收发对晚到原始门外，削波了也没人查（GPT 审查 2026-11-30：64 阵元、25 mm，原始门内峰 0、门外 342 个样点 8191，照样合格）。"""
+    pr, fs = replace(REAL_PROBE, n_el=64), 50e6
+    t_ij = _bounce(pr, None, TRUE["A"], 25e-3, "L")[0]
+    t0, gate = t_ij.min() - 2e-6, (t_ij.min() - 1e-6, t_ij.min() + 1e-6)
+    st = 2.355 / (2 * np.pi * pr.bw * pr.f0)
+    tt = t0 + np.arange(800) / fs - t_ij[..., None]
+    echo = np.exp(-tt ** 2 / (2 * st ** 2)) * np.cos(2 * np.pi * pr.f0 * tt)
+    far = (t_ij - t_ij.min() > 2e-6)[..., None]                  # 晚到原始门外的那几对（8 % 的对；最外的一对晚 3.6 µs）
+    assert far.mean() > 0.05 and t_ij.max() - t_ij.min() > 3e-6
+
+    def shot(g, amp_far):
+        rf = np.clip(np.where(far, amp_far, 1000.0) * 10 ** ((g - 35) / 20) * echo, -8191, 8191)
+        return FMCData(rf, fs, t0, meta=dict(gain_db=g, full_scale=8192.0)), g
+    lo, hi = shot(35.0, 1000.0), shot(41.0, 1000.0)
+    ok = check_gain_linearity([lo, hi], t_ij, pr, gate)
+    assert ok["passed"] and not ok["steps"][0]["clipped"]
+    lo, hi = shot(35.0, 8000.0), shot(41.0, 8000.0)            # 41 dB 时外侧的对削波（16000 → 8191），原始门里没有
+    assert _peak_abs(hi[0].rf[..., _gate_slice(800, fs, t0, gate)]) < 0.98 * 8192
+    bad = check_gain_linearity([lo, hi], t_ij, pr, gate)
+    assert bad["steps"][0]["clipped"] and not bad["passed"]
+
+
+def test_sidewall_guard_for_a_plane_is_the_corner_echo():
+    """底面 / 台阶面是一整个平面，不是声轴上一个点：最外的阵元经侧壁、平面两次反射回来（两平面镜像），只比直接回波晚 2·(√((e − a)² + z²) − z)/c。
+    F13 Φ50 × 45（e = 25 mm）配 64 阵元 0.6 mm：0.14 µs（按点算 1.00 µs）。护栏线落在回波里时自动门不收（收了切进回波），告警分不开；
+    窄孔径时晚得多，自动门照旧收在它前面、不告警（GPT 审查 2026-11-30）。"""
+    part = TRUE["A"]
+
+    def prep(n_el, **o):
+        pr, fe, w = replace(REAL_PROBE, n_el=n_el, pitch=0.6e-3), dict(kind="backwall", thickness_m=45e-3, sidewall_e_m=25e-3), []
+        p = undtcal._prep(dict(observation_id="o", feature=fe, **o), [], pr, None, part, "L", dict(undtcal.READING), None, w, reject=False)
+        return p["gate"], undtcal._arrival(fe, pr, None, part, "L")[0], w
+
+    gate, t, w = prep(64)
+    assert gate is None and len(w) == 1 and "分不开" in w[0] and "只晚 0.14 µs" in w[0]
+    _, _, w = prep(64, gate_s=[t.min() - 1e-6, t.min() + 0.7e-6])
+    assert len(w) == 1 and "越过最早侧壁波" in w[0]
+    gate, t, w = prep(8)
+    a = 7 * 0.6e-3 / 2
+    assert gate[1] - t.min() == pytest.approx(2 * (np.hypot(25e-3 - a, 45e-3) - 45e-3) / part.cl, rel=1e-9) and not w
 
 
 def test_wizard_echo_linearity_is_aligned_as_a_plane_at_the_gate_centre(blocks):

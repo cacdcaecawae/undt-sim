@@ -1519,11 +1519,29 @@ def _ascan_sum(frames, t_ij, probe):
     return _bandpass(y / len(fr), d0.fs, probe.f0, probe.bw)
 
 
+def _clipped_in_sum(frames, t_ij, gate, lim):
+    """合成 A 扫门内实际用到的原始样点有没有削波：每一对往前挪了 round((t_ij − min t_ij)·fs) 个采样（同 _ascan_sum），门里用的是它「门 + 挪的数」那一段；
+    原始门内照旧查（门的约定，求解按原始门）。以前只查原始门：浅平面配宽孔径时外侧收发对晚到原始门外，削波了也没人查
+    （GPT 审查 2026-11-30：64 阵元、25 mm，原始门内峰 0、门外 342 个样点 8191，照样报 5.976 dB 合格）。"""
+    fr = _frames(frames)
+    n, fs, t0 = fr[0].rf.shape[-1], fr[0].fs, fr[0].t0
+    g = _gate_slice(n, fs, t0, gate) if gate is not None else slice(0, n)
+    sh = np.rint((np.asarray(t_ij) - np.min(t_ij)) * fs).astype(int)
+    for d in fr:
+        if g.stop > g.start and _peak_abs(d.rf[..., g]) >= lim:
+            return True
+        for s in np.unique(sh):
+            a, b = min(n, g.start + s), min(n, g.stop + s)
+            if a < b and _peak_abs(d.rf[sh == s][:, a:b]) >= lim:
+                return True
+    return False
+
+
 def check_gain_linearity(shots, t_ij, probe, gate=None, tol_db=0.5, max_lag=1.0):
     """同一回波、探头不动、几档增益（如三档各差 6 dB）→ 跨增益线性度。shots：[(帧或重复帧, 增益 dB)]，各档同一采集窗（单阵元全矩阵）。
     t_ij (N, N)：这个回波各收发对的名义预测到时，只用来对齐；probe：带通用它的 f0、bw。各档先做合成 A 扫（_ascan_sum，同向导看的那条），
     相邻两档：幅值比 = 合成 A 扫门内低档对高档的最小二乘增益 ⟨y_lo, y_hi⟩ / ⟨y_lo, y_lo⟩，应等于增益差，偏差 ≤ tol_db；
-    群延时差 = 合成 A 扫互相关峰的偏移，≤ max_lag 个采样。门内（原始各道）削波的档直接判不合格。
+    群延时差 = 合成 A 扫互相关峰的偏移，≤ max_lag 个采样。合成 A 扫门内用到的原始样点或原始门内削波的档直接判不合格（_clipped_in_sum）。
     为什么不在原始各道上回归（旧版）：低档里的噪声把 ⟨x_lo, x_lo⟩ 撑大（回归稀释），比值偏低 20·log10(1 + 门内噪声能量 / 回波能量)，
     单道信噪比低时偏得多：合成数据 64 阵元 2.25 MHz、准 6 dB 一档、4 µs 门，单道峰值 / 噪声 30 / 10 / 3 倍时旧法偏 −0.16 / −1.3 / −9.0 dB，
     合成 A 扫上都在 ±0.03 dB 里（tests/test_calib_v2.py）。真机 2026-11-30（128 阵元，Φ160 × 420 底波单道只有噪声约 3 倍）旧法报 5.60 / 5.17 dB，
@@ -1535,7 +1553,7 @@ def check_gain_linearity(shots, t_ij, probe, gate=None, tol_db=0.5, max_lag=1.0)
         d = _frames(fr)[0]
         seg.append(_gated(_ascan_sum(fr, t_ij, probe), d.fs, d.t0, gate))
         fsc = d.meta.get("full_scale")
-        clip.append(bool(fsc and any(np.abs(_gated(_rf(f), f.fs, f.t0, gate)).max() >= 0.98 * fsc for f in _frames(fr))))
+        clip.append(bool(fsc and _clipped_in_sum(fr, t_ij, gate, 0.98 * fsc)))
     steps = []
     for k in range(len(shots) - 1):
         lo, hi, dg = seg[k], seg[k + 1], shots[k + 1][1] - shots[k][1]

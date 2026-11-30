@@ -463,12 +463,22 @@ def _prep(o, fr, probe, wedge, part, mode, rd, vel, warns, reject=True, step=Non
             # 向导在合成 A 扫上画的护栏线 (√((2e − a)² + z²) − √(a² + z²))/c 是每一对按自己的直达对齐之后最早的侧壁波，不晚于这里（√(a² + z²) ≥ z）。
             # shortcut: 接触式几何；楔块探头的阵元投影、楔块里的走时不算，用到楔块 + 侧壁时再按 Fermat 声线算镜像接收点
             a = (probe.n_el - 1) * probe.pitch / 2
-            xf = abs(fe["center_m"][0] - probe.x_center) if fe["kind"] in HOLES else 0.0
-            guard = t.min() if a >= e else t.min() + (np.hypot(2 * e - a - xf, z) - np.hypot(max(xf - a, 0.0), z)) / c
-            if gate is None and auto[1] > guard:
+            plane = fe["kind"] in PLANES
+            xf = abs(fe["center_m"][0] - probe.x_center) if not plane else 0.0
+            # 底面 / 台阶面是一整个平面，不是声轴上一个点：最外的阵元经侧壁、平面两次反射回来（两平面镜像，自发自收那一对最早），
+            # 原始轴、合成轴一样晚 2·(√((e − a)² + z²) − z)/c。按点算晚得多：F13 Φ50 × 45 配 64 阵元 0.6 mm 0.14 µs（按点 1.00 µs），
+            # Φ160 × 420 配 128 阵元 0.8 mm 0.34 µs（按点 1.85 µs），GPT 审查 2026-11-30
+            guard = (t.min() if a >= e else t.min() + 2 * (np.hypot(e - a, z) - z) / c if plane
+                     else t.min() + (np.hypot(2 * e - a - xf, z) - np.hypot(max(xf - a, 0.0), z)) / c)
+            into = guard < t.max() + 1 / (probe.bw * probe.f0)    # 护栏线落在外侧收发对的直达回波里
+            if gate is None and plane and into:
+                # 平面：收门就切进回波（真谱、名义谱脉冲形状不同，截断后不再是一个公共 S(f)），侧壁波又躲不开：门不收，告警幅值混着侧壁波
+                warns.append(f"观测 {oid}：侧壁波和平面回波分不开（最外的阵元经侧壁、平面两次反射，只晚 {(guard - t.min()) * 1e6:.2f} µs，"
+                             f"落在回波里）：自动门不收，回波幅值混着模型外的侧壁波；少用几个阵元或换更宽的试块")
+            elif gate is None and auto[1] > guard:
                 auto[1] = guard
                 gate = tuple(auto)
-                if guard < t.max() + 1 / (probe.bw * probe.f0):    # 外侧收发对的直达回波还没过完侧壁波就到了：自动门切进了回波
+                if into:    # 外侧收发对的直达回波还没过完侧壁波就到了：自动门切进了回波
                     warns.append(f"观测 {oid}：最早侧壁波 {guard * 1e6:.2f} µs（护栏线，按离侧壁最近的最外端阵元算）落在外侧收发对的直达回波里"
                                  f"（到 {(t.max() + 1 / (probe.bw * probe.f0)) * 1e6:.2f} µs），自动门切掉了一部分回波：少用几个阵元或离侧壁远一点")
             elif gate is not None and gate[1] > guard:
