@@ -2457,6 +2457,13 @@ class UiSmokeTest
         int kw = CalibWizard.WallPeak(wall, 0, 20e-9, 15.25e-6, 13.56e-6, 0.29e-6, 8192), kw0 = CalibWizard.WallPeak(wall, 0, 20e-9, 15.25e-6, 0, 0.29e-6, 8192);
         Check(Math.Abs(kw * 20e-9 / 15.25e-6 - 1.02) < 0.002 && kw0 >= 0 && CalibWizard.WallPeak(new int[1000], 0, 20e-9, 15.25e-6, 13.56e-6, 0.29e-6, 8192) < 0,
             "认底面：台阶面和底面一样强时认出底面（比例 " + (kw * 20e-9 / 15.25e-6).ToString("F4") + "）、没回波不认");
+        // F13-5/380/3：孔底 380、沉孔底 395、底面 400 mm（128.8 / 133.9 / 135.6 µs），沉孔底和底面只差 1.25 %；2.25 MHz 70 % 带宽脉冲 0.63 µs、25 MHz 采样，
+        // 三个回波都削波、都晚 2 %（全宽 ±1 个脉冲）：要认出底面，比例差 < 0.2 %
+        int[] deep = new int[4500];   // t0 = 0、dt = 40 ns，到 180 µs
+        foreach (double t in new[] { 128.81e-6, 133.90e-6, 135.59e-6 })
+            for (int i = -16; i <= 16; i++) deep[(int)Math.Round(t * 1.02 / 40e-9) + i] = (i & 1) == 0 ? 8192 : -8192;
+        int kd = CalibWizard.WallPeak(deep, 0, 40e-9, 135.59e-6, 133.90e-6, 0.635e-6, 8192);
+        Check(kd >= 0 && Math.Abs(kd * 40e-9 / 135.59e-6 - 1.02) < 0.002, "认底面 F13-5/380/3（沉孔底离底面 1.7 µs、孔底也在范围里，都削波）：比例 " + (kd * 40e-9 / 135.59e-6).ToString("F4") + "，应为 1.0200");
         string skip =!live ? "没有真内核" : !File.Exists(GrabClient.Exe) ? "没有 bin\\TpacGrab.exe" : CalibPython.Find() == null ? "没有 Python 标定环境（.venv / UNDT_PYTHON）" : null;
         if (skip != null) { Console.WriteLine("SKIP 标定向导端到端：" + skip); return; }
         string tmp = Path.Combine(Path.GetTempPath(), "undt_wizard_" + System.Diagnostics.Process.GetCurrentProcess().Id);
@@ -2506,6 +2513,20 @@ class UiSmokeTest
                 Check(w.Status.Text.StartsWith("增益线性合格") && w.Est.Text.Contains("最长一次按住约"), "做完写结果；采过一次后按住时间按实测：" + w.Status.Text + " | " + w.Est.Text);
                 double tw = w.S.Time(300) / 0.997;   // 模拟的「真机」声速是手册的 0.997
                 Check(w.LLin.State == 1 && w.CurrentGate[0] < tw && tw < w.CurrentGate[1], "300 mm 体检工件：门框在底波（" + (tw * 1e6).ToString("F1") + " µs）上，增益线性合格：" + w.LLin.Text);
+                // 深块真模拟（模拟设备按试块几何出孔底、沉孔底、底面三个回波）：体检样件选 F13-5/380/3，门要框在 400 mm 底面上、不锁到 1.7 µs 前的沉孔底。
+                // 测试的库只有块25 / 50 / 75：往库里加这块（不选用，试块清单不变）、重列体检样件——选着的「其他工件」照旧选着
+                var lib = BlockLibrary.Load();
+                lib.Add(new LibBlock { Name = "F13-5/380/3", Material = "04Cr13Ni5Mo", D = 125, C = 400, Dia = 3, B = 380, CbDia = 15, CbDepth = 5 });
+                BlockLibrary.Save(lib);
+                w.ReloadQcLib();
+                Check(w.qcPick.Count == other + 2 && w.qcPick.Selected == other + 1 && w.qcT.Value == 300, "试块库加了一块：体检样件重列（多一项），选着的「其他工件」和厚度照旧");
+                other++;
+                int deepQc = Enumerable.Range(0, other).First(i => w.qcPick.Item(i).StartsWith("F13-5/380/3"));
+                w.qcPick.Selected = deepQc;
+                await Step(w.CheckLinearity, "增益线性（F13-5/380/3）");
+                double te380 = w.CurrentGate[0] + 1.5e-6, tw380 = w.S.Time(400) / 0.997, ts380 = w.S.Time(395) / 0.997;   // 门 = 峰前 1.5 µs 起
+                Check(Math.Abs(te380 - tw380) < 0.8e-6 && Math.Abs(te380 - ts380) > 1.0e-6 && w.LLin.State == 1,
+                    "F13-5/380/3 体检：认的是底面（峰 " + (te380 * 1e6).ToString("F2") + " µs，底面 " + (tw380 * 1e6).ToString("F2") + "、沉孔底 " + (ts380 * 1e6).ToString("F2") + " µs），增益线性合格：" + w.LLin.Text);
                 w.qcPick.Selected = 0;
             }
             await Step(w.CheckLinearity, "增益线性");
@@ -2516,7 +2537,18 @@ class UiSmokeTest
             }
             await Step(w.CheckTiming, "延迟窗对时");
             await Step(w.CheckNoise, "噪底");
-            if (files == null) Check(w.Scope.Trace != null && w.Scope.Trace.Length < 1000, "噪底连采按需开窗（不满窗）：" + (w.Scope.Trace == null ? 0 : w.Scope.Trace.Length) + " 点");
+            if (files == null)
+            {
+                Check(w.Scope.Trace != null && w.Scope.Trace.Length < 1000, "噪底连采按需开窗（不满窗）：" + (w.Scope.Trace == null ? 0 : w.Scope.Trace.Length) + " 点");
+                double[] ng0 = w.S.Acqs.Single(q => q.Purpose == "noise").Gate;
+                Check(Math.Abs(ng0[0] - 2.5e-6) < 1e-12 && Math.Abs(ng0[1] - 4.5e-6) < 1e-12, "噪底默认门 2.5–4.5 µs");
+                // 真机主声脉冲拖得长：在 A 扫上把噪底的门往后拖，再点「原地连采」就按拖的门重采（窗是门前后各 6 µs，看得到主声脉冲）
+                w.Scope.MoveGate(3.5e-6, 5.5e-6);
+                await Step(w.CheckNoise, "噪底（按拖过的门重采）");
+                double[] ng = w.S.Acqs.Single(q => q.Purpose == "noise").Gate;
+                Check(Math.Abs(ng[0] - 3.5e-6) < 1e-12 && Math.Abs(ng[1] - 5.5e-6) < 1e-12 && w.LNoise.State == 1 && w.Scope.GateFrom == 3.5e-6,
+                    "噪底的门可拖、重采照用：" + (ng[0] * 1e6).ToString("F2") + "–" + (ng[1] * 1e6).ToString("F2") + " µs，" + w.LNoise.Text);
+            }
             await Step(w.CheckGhost, "PRF 鬼波");
             if (files == null)
             {
@@ -2580,14 +2612,24 @@ class UiSmokeTest
                         w.hiGain.Value = g0;
                         // 采集窗自己设（同 PaStudio：起点 + 范围，点「应用」）：起点 2、范围 38 µs，重新对准同一个回波照用；盖不住门的拒收（框里退回）；「按试块建议」恢复。
                         // 放在门 / 削波灯检查之后：重新对准会把信号灯清回未知
-                        w.winFrom.Text = "2"; w.winFrom.Commit();
-                        Check(w.winInfo.Text.Contains("按试块建议"), "只改了框、没点「应用」：还是建议窗：" + w.winInfo.Text);
-                        w.winLen.Text = "38"; w.winLen.Commit(); w.ApplyWindow();
+                        w.winFrom.Text = "2";   // 打了字、还没回车
+                        Check(w.WinPending && w.winInfo.Text.Contains("已改，未应用") && w.winInfo.ForeColor == Theme.Orange, "打了字没应用：橙字提示：" + w.winInfo.Text);
+                        await w.Preview();      // 实时预览来一帧：以前每帧都重写框，打了一半的数被盖掉
+                        Check(w.winFrom.Text == "2" && w.WinPending, "实时预览来一帧不盖掉框里打了一半的数：" + w.winFrom.Text);
+                        w.winFrom.Commit();     // 离开框只提交、不应用（先改起点时窗会短暂盖不住门）
+                        Check(w.WinPending && w.winFrom.Value == 2, "离开框：还是「未应用」");
+                        w.winLen.Text = "38"; w.winLen.KeyForTest(Keys.Enter);   // 回车 = 应用
+                        Check(!w.WinPending && w.winInfo.Text.Contains("自己设的"), "回车应用：" + w.winInfo.Text);
                         await Step(() => w.AimBlock(w.S.Blocks[0]), "按自己设的窗重新对准");
                         int want = (int)Math.Round(38e-6 * 50e6 / (w.rate.Selected + 1)) + 1;   // 这里已切到 25 MHz：951 点
                         Check(Math.Abs(len() - want) <= 1 && w.winInfo.Text.Contains("自己设的"), "自己设的采集窗 起点 2、范围 38 µs：重新对准照用，" + len() + " 点，应为 " + want + "（" + w.winInfo.Text + "）");
                         w.winFrom.Text = "30"; w.winFrom.Commit(); w.ApplyWindow();
-                        Check(w.Status.Text.Contains("盖住门") && w.winFrom.Value == 2, "采集窗 30–68 µs 盖不住孔的门：拒收、框里退回 2：" + w.Status.Text);
+                        Check(w.Status.Text.Contains("盖住门") && w.winFrom.Value == 2 && !w.WinPending, "采集窗 30–68 µs 盖不住孔的门：拒收、框里退回 2：" + w.Status.Text);
+                        // 改了没应用就去点采集：先按框里的数应用；不合格这次不采、红字说原因（以前一对准就被盖回去，改的数悄悄没了）
+                        int npy = Directory.GetFiles(w.S.Dir, "*.npy").Length;
+                        w.winFrom.Text = "30"; w.winFrom.Commit();
+                        Check(!await w.Do(w.GrabHole) && w.LastError.Contains("盖住门") && Directory.GetFiles(w.S.Dir, "*.npy").Length == npy && w.winFrom.Value == 2,
+                            "没应用的窗不合格就不采：" + w.LastError.Split('\n')[0]);
                         w.SuggestWindow();
                         await Step(() => w.AimBlock(w.S.Blocks[0]), "按试块建议重新对准");
                         Check(len() < 1200 && w.winInfo.Text.Contains("按试块建议"), "「按试块建议」恢复：" + len() + " 点");

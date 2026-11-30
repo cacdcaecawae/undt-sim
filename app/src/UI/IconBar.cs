@@ -308,7 +308,7 @@ namespace UndtSim
     /// 键盘：↑ / ↓ 直接换上一个 / 下一个；回车、空格、F4、Alt+↓ 打开菜单。</summary>
     class Dropdown : Control
     {
-        readonly string[] items;
+        string[] items;
         int selected;
         bool hover;
         ContextMenuStrip open;
@@ -317,13 +317,20 @@ namespace UndtSim
         public Dropdown(string[] items, int selected)
         {
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
-            this.items = items;
-            this.selected = Math.Max(0, Math.Min(items.Length - 1, selected));
             TabStop = true;
             Cursor = Cursors.Hand;
-            Size = new Size(Math.Max(Theme.Px(88), items.Max(s => TextRenderer.MeasureText(s, Theme.Body).Width) + Theme.Px(30)), Theme.CtlH);
             AccessibleRole = AccessibleRole.ComboBox;
+            SetItems(items, selected);
+        }
+
+        /// <summary>换一套选项（列表来自会变的库时用，例如向导的体检样件跟着试块库）；不触发 Changed。</summary>
+        public void SetItems(string[] items, int selected)
+        {
+            this.items = items;
+            this.selected = Math.Max(0, Math.Min(items.Length - 1, selected));
+            Size = new Size(Math.Max(Theme.Px(88), items.Max(s => TextRenderer.MeasureText(s, Theme.Body).Width) + Theme.Px(30)), Theme.CtlH);
             base.Text = items[this.selected];
+            Invalidate();
         }
 
         public int Count { get { return items.Length; } }
