@@ -80,26 +80,31 @@ void pair_sum(const cf* b, int N, int n, std::vector<cf>& out, CancelFlag cancel
     }, cancel);
 }
 
-void das(const cf* b, int N, int n, double fs, double th, double s0, const double* ttx, const double* trx, int64_t P, float* out, int mode,
-         CancelFlag cancel) {
+void das(const cf* b, int A, int N, int n, double fs, double th, double s0, const double* ttx, const double* trx, int64_t P, float* out,
+         int mode, CancelFlag cancel) {
     const int BS = 64;
     const double xmax = n - 1;
     const int n2 = n - 2;
     const bool same = mode == 1;
     parallel_for((P + BS - 1) / BS, [&](int64_t b0, int64_t b1) {
-        // 块内按 [像素][阵元] 转置：内层沿接收阵元 j 走，累加器留在寄存器里
-        std::vector<double> Tt((size_t)BS * N), Tr((size_t)BS * N), Et((size_t)BS * N * 2), Er((size_t)BS * N * 2);
+        // 块内按 [像素][发射点 / 阵元] 转置：内层沿接收阵元 j 走，累加器留在寄存器里
+        std::vector<double> Tt((size_t)BS * A), Tr((size_t)BS * N), Et((size_t)BS * A * 2), Er((size_t)BS * N * 2);
         for (int64_t blk = b0; blk < b1; ++blk) {
             int64_t p0 = blk * BS;
             int m = (int)std::min<int64_t>(BS, P - p0);
-            for (int i = 0; i < N; ++i)
+            for (int i = 0; i < A; ++i)
                 for (int q = 0; q < m; ++q) {
-                    double t = ttx[(size_t)i * P + p0 + q] * fs, r = trx[(size_t)i * P + p0 + q] * fs;
-                    size_t o = (size_t)q * N + i;
+                    double t = ttx[(size_t)i * P + p0 + q] * fs;
+                    size_t o = (size_t)q * A + i;
                     Tt[o] = t;
-                    Tr[o] = r;
                     Et[2 * o] = std::cos(th * t);
                     Et[2 * o + 1] = std::sin(th * t);
+                }
+            for (int j = 0; j < N; ++j)
+                for (int q = 0; q < m; ++q) {
+                    double r = trx[(size_t)j * P + p0 + q] * fs;
+                    size_t o = (size_t)q * N + j;
+                    Tr[o] = r;
                     if (!same) {
                         Er[2 * o] = std::cos(th * r);
                         Er[2 * o + 1] = std::sin(th * r);
@@ -107,12 +112,12 @@ void das(const cf* b, int N, int n, double fs, double th, double s0, const doubl
                 }
             const double* ER = same ? Et.data() : Er.data();
             for (int q = 0; q < m; ++q) {
-                const double* tq = Tt.data() + (size_t)q * N;
+                const double* tq = Tt.data() + (size_t)q * A;
                 const double* rq = Tr.data() + (size_t)q * N;
-                const double* eq = Et.data() + (size_t)q * N * 2;
+                const double* eq = Et.data() + (size_t)q * A * 2;
                 const double* fq = ER + (size_t)q * N * 2;
                 double sr = 0, si = 0, s2r = 0, s2i = 0;
-                for (int i = 0; i < N; ++i) {
+                for (int i = 0; i < A; ++i) {
                     double ti = tq[i], ar = 0, ai = 0, br = 0, bi = 0;
                     int j0 = same ? i : 0;
                     // mode 1：b 为 i ≤ j 的合并迹，(i, j) 在 i·N − i(i−1)/2 + (j − i)；mode 0 / 2：b_ij 在 i·N + j

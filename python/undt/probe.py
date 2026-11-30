@@ -1,7 +1,36 @@
 """楔块上的线阵探头几何与系统频谱。坐标：x 沿工件表面，z 向下为正，工件上表面 z=0，楔块在 z<0。"""
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 
 import numpy as np
+
+TX_MAX = 64                     # 设备一次最多同时激发 64 个阵元（TPAC PwSetup.TxCount）
+
+
+def tx_shots(n_el, tx):
+    """CTFM 发射计划 tx = (first, count, step) 的发射次数：第 a 次从 first + a·step 号阵元（0 起，相对探头）起同时发 count 个、延时 0，
+    每次收全部 n_el 个；孔径出探头就停，次数 (n_el − first − count) // step + 1（同 TPAC PwSetup.Shots）。范围不对报错。"""
+    first, count, step = tx
+    if not all(isinstance(v, int) and not isinstance(v, bool) for v in tx):
+        raise ValueError(f"tx 的 first、count、step 须为整数，收到 {tx}")
+    if not (first >= 0 and 1 <= count <= min(TX_MAX, n_el) and step >= 1 and first + count <= n_el):
+        raise ValueError(f"tx：要 first ≥ 0、1 ≤ count ≤ min({TX_MAX}, n_el = {n_el})、step ≥ 1、first + count ≤ n_el（至少发一次），"
+                         f"收到 first = {first}、count = {count}、step = {step}")
+    return (n_el - first - count) // step + 1
+
+
+def tx_sources(probe, tx):
+    """CTFM 每次发射当成孔径中心的点源（在阵元面上：接触式 z = 0，有楔块是楔块里的虚拟阵元），A 次发射的点源排成等间距虚拟线阵：
+    A 个阵元、间距 step·pitch，中心相对探头中心沿阵列方向挪 u·pitch，u = first + ((A − 1)·step + count − n_el)/2（半整数，二进制精确）。
+    返回同几何的 WedgeArray，发射腿的走时照阵元算（声路可逆，多视图六条声路都不用改）。
+    shortcut: 点源近似只在远场、散射体在每组主瓣里时准（峰位与单阵元 TFM 至多差 0.05 mm 网格的一格）；有的组看散射体在旁瓣里时峰横向偏，
+    接触式 16 阵元 count 8、(4, 20) mm 偏 0.45 mm，楔块 T-T count 8 偏 0.65 mm（tests/test_ctfm.py 钉住，SPEC §13.3）。同 TPAC PwImager 的发法，
+    图像能和他们的软件比。要近场准就按孔径里每个阵元的走时做发射合成（发射走时 = 组内各阵元走时的包络），两边一起改。"""
+    A = tx_shots(probe.n_el, tx)
+    first, count, step = tx
+    d = (first + ((A - 1) * step + count - probe.n_el) / 2) * probe.pitch
+    ax = probe.axis
+    kw = {f.name: getattr(probe, f.name) for f in fields(WedgeArray)}
+    return WedgeArray(**dict(kw, n_el=A, pitch=step * probe.pitch, x_center=probe.x_center + d * ax[0], height=probe.height - d * ax[1]))
 
 
 @dataclass

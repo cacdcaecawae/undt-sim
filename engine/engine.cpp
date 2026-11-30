@@ -21,6 +21,8 @@ static_assert(sizeof(undt_spectrum_desc_v4) == 48 && offsetof(undt_spectrum_desc
               offsetof(undt_spectrum_desc_v4, f_hz) == 16 && offsetof(undt_spectrum_desc_v4, re) == 24 &&
               offsetof(undt_spectrum_desc_v4, im) == 32 && offsetof(undt_spectrum_desc_v4, interp_delay_s) == 40,
               "undt_spectrum_desc_v4 48 字节（ABI 4 增量）");
+static_assert(sizeof(undt_tx_plan_v5) == 16 && offsetof(undt_tx_plan_v5, first) == 4 && offsetof(undt_tx_plan_v5, count) == 8 &&
+              offsetof(undt_tx_plan_v5, step) == 12, "undt_tx_plan_v5 16 字节（ABI 5 增量）");
 
 using namespace undt;
 
@@ -83,7 +85,7 @@ struct undt_ctx {
     std::vector<float> image, ascan_rf, ascan_env;
     std::vector<cd> X;                                             // 每帧的大缓冲常驻（Windows 上大块内存每次新分配都整块缺页）
     std::vector<V2> pts;
-    std::vector<double> tau[6], env, disp, ad;
+    std::vector<double> tau[12], env, disp, ad;                    // 走时：6 条声路 × 阵元 / CTFM 发射点
     std::vector<float> img, best, v, vimg;                         // vimg：want_views 的逐视图图像
     std::vector<cd> lines, grid;
     std::vector<int32_t> in_sec;
@@ -395,6 +397,44 @@ Prepared prepare(const undt_job& j) {
     return P;
 }
 
+// CTFM 发射计划（SPEC §13，同 Python probe.tx_shots / engine._tx_plan）：on = false 是单阵元全矩阵（NULL 或 {0, 1, 1}），与 v4 逐位相同
+struct Tx {
+    int first = 0, count = 1, step = 1, shots = 0;
+    bool on = false;
+};
+Tx tx_plan(const undt_tx_plan_v5* t, int n_el, int mode) {
+    Tx x;
+    x.shots = n_el;
+    if (!t) return x;
+    if (t->struct_size != (int32_t)sizeof(undt_tx_plan_v5)) throw Error("tx.struct_size 须为 16（sizeof(undt_tx_plan_v5)）");
+    if (!(t->first >= 0 && t->count >= 1 && t->count <= std::min(64, n_el) && t->step >= 1 && t->first <= n_el - t->count))
+        throw Error("tx：要 first ≥ 0、1 ≤ count ≤ min(64, n_el = " + std::to_string(n_el) + ")、step ≥ 1、first + count ≤ n_el（至少发一次），"
+                    "收到 first = " + std::to_string(t->first) + "、count = " + std::to_string(t->count) + "、step = " + std::to_string(t->step));
+    if (t->first == 0 && t->count == 1 && t->step == 1) return x;
+    if (mode != UNDT_MODE_TFM && mode != UNDT_MODE_MULTIVIEW)
+        throw Error("CTFM 发射计划只用于 tfm / multiview_tfm（扇扫、声场按聚焦法则发射，没有分组发射）");
+    x.first = t->first;
+    x.count = t->count;
+    x.step = t->step;
+    x.shots = (n_el - x.first - x.count) / x.step + 1;
+    x.on = true;
+    return x;
+}
+
+// 每次发射当成孔径中心的点源，A 次发射排成等间距虚拟线阵（同 Python probe.tx_sources）：A 个、间距 step·pitch，中心沿阵列方向挪
+// u·pitch，u = first + ((A − 1)·step + count − n_el)/2（半整数，精确）。发射腿的走时表照阵元算（tau_table 按几何进键，自动和阵元表分开）。
+// shortcut: 点源近似只在远场准（tests/test_ctfm.py 量的近场偏差见 SPEC §13），同 TPAC PwImager 的发法；要近场准两边一起改成按组内阵元合成
+Probe tx_probe(const Probe& p, const Tx& t) {
+    Probe v = p;
+    double d = (t.first + ((t.shots - 1) * t.step + t.count - p.n_el) / 2.0) * p.pitch;
+    V2 ax = p.axis();
+    v.n_el = t.shots;
+    v.pitch = t.step * p.pitch;
+    v.xc = p.xc + d * ax.x;
+    v.height = p.height - d * ax.z;
+    return v;
+}
+
 // A 扫那条声线上图像各行深度对应的 A 扫时刻 2·min_i(δ_i + τ_i)（与 sscan 逐点取样同法），只依赖几何
 void ray_table(undt_ctx& C, const Setup& S, const std::vector<double>& zg, double ang, const std::vector<double>& dl, int wave,
                undt_result& R) {
@@ -416,17 +456,20 @@ void ray_table(undt_ctx& C, const Setup& S, const std::vector<double>& zg, doubl
 // 逐视图图像、晶粒表与逐晶粒插值。在分配之前查，超过 2 GB 报错，免得分配失败或把桌面端拖进换页。
 // shortcut: 按当前作业估，比实测 DLL 峰值低约 15%；不计 ctx 里别的缓存（走时表 ≤ 12 张、晶粒表见 grains_fmc 的 1 GB 上限）——
 //           要算就得按键区分本帧会复用的表，否则接近上限的作业会把自己的缓存重复计入而反复失败或重建
-void mem_guard(const Prepared& P, int N, double n_t, double nF, bool extra_rf, double eta, double gx0, double gx1, double gz0,
+// A：FMC 的发射行数（单阵元 N；CTFM 是发射次数，迹、基带都是 A·N 条，没有合并迹，另有 A 个发射点的走时表，非对角视图各成两幅）
+void mem_guard(const Prepared& P, int N, int A, double n_t, double nF, bool extra_rf, double eta, double gx0, double gx1, double gz0,
                double gz1, double H, double hg) {
-    double NN = (double)N * N, b = NN * n_t * (8 + 16 + 8) + N * (N + 1) / 2.0 * n_t * 8 + 2 * NN * nF * 16;
-    if (extra_rf) b += 2 * NN * n_t * 8;
+    bool ctfm = A != N;
+    double NN = (double)N * N, AN = (double)A * N;
+    double b = AN * n_t * (8 + 16 + 8) + (ctfm ? 0.0 : N * (N + 1) / 2.0 * n_t * 8) + 2 * NN * nF * 16;   // 频域 X 仍是 N × N
+    if (extra_rf) b += 2 * AN * n_t * 8;
     double NP = (double)P.xg.size() * P.zg.size();
     if (P.mode == UNDT_MODE_TFM || P.mode == UNDT_MODE_MULTIVIEW) {
         bool used[6] = {};
         for (const GpuView& v : P.views) used[v.tx] = used[v.rx] = true;
         int np = P.mode == UNDT_MODE_TFM ? 1 : (int)std::count(used, used + 6, true);
         double Pg = ((P.xg.back() - P.xg.front() + 60e-3) / H + 2) * ((P.zg.back() - P.zg.front()) / H + 3);
-        b += np * N * (Pg + NP) * 8 + NP * 4 * (P.views.size() + 4);
+        b += np * (N + (ctfm ? A : 0)) * (Pg + NP) * 8 + NP * 4 * (P.views.size() * (ctfm ? 2 : 1) + 4);
     }
     if (eta > 0) {
         const Setup& S = P.S;
@@ -507,7 +550,9 @@ const TauTab& tau_table(undt_ctx& C, const Setup& S, Path path, bool withT, cons
     return *tab;
 }
 
-GpuTab gpu_tab(const TauTab& t) { return {t.id, t.tt.data(), t.gx.size() * t.gz.size(), (int)t.gx.size(), (int)t.gz.size(), t.gx[0], t.gz[0], t.H}; }
+GpuTab gpu_tab(const TauTab& t, const Probe& p) {
+    return {t.id, t.tt.data(), t.gx.size() * t.gz.size(), (int)t.gx.size(), (int)t.gz.size(), t.gx[0], t.gz[0], t.H, p.n_el, p.xc};
+}
 
 // Engine._tau：阵元 → pts 沿声路的走时 (N, P)，表上双线性插值（网格外按边上的格子线性外推）
 void tau_lookup(undt_ctx& C, const Setup& S, Path path, bool withT, const std::vector<V2>& pts, double H, std::vector<double>& out,
@@ -582,8 +627,8 @@ void init_result(undt_result* o) {
     o->fs = o->fmc_peak = NaN;
 }
 
-// cal：标定复谱（amp = CALIBRATED_LINEAR_RF），NULL = 名义高斯谱（ABI 3 的流程，逐位不变）
-int32_t run(undt_ctx& C, const undt_job& job, int32_t amp, const undt_spectrum_handle* cal, undt_result& R) {
+// cal：标定复谱（amp = CALIBRATED_LINEAR_RF），NULL = 名义高斯谱（ABI 3 的流程，逐位不变）；txp：CTFM 发射计划（SPEC §13），NULL = 单阵元全矩阵
+int32_t run(undt_ctx& C, const undt_job& job, int32_t amp, const undt_spectrum_handle* cal, const undt_tx_plan_v5* txp, undt_result& R) {
     auto tic = std::chrono::steady_clock::now();
     if (amp == UNDT_AMP_LEGACY_VIRTUAL_REF) {
         if (cal) throw Error("LEGACY 模式不带复谱句柄");
@@ -603,6 +648,10 @@ int32_t run(undt_ctx& C, const undt_job& job, int32_t amp, const undt_spectrum_h
     Setup& S = P.S;
     const Probe& pr = S.probe;
     int N = pr.n_el, wave = P.wave, nx = (int)P.xg.size(), nz = (int)P.zg.size();
+    const Tx tx = tx_plan(txp, N, P.mode);
+    const int rows = tx.shots;                                 // FMC 的发射行数：单阵元 N，CTFM 发射次数
+    Setup Sv = S;                                              // 发射点的阵列：单阵元就是探头，CTFM 是孔径中心的虚拟线阵
+    if (tx.on) Sv.probe = tx_probe(pr, tx);
     double y = job.probe.y;
     bool has_depth = job.has_focus != 0;
     double depth = job.focus_depth;
@@ -744,7 +793,7 @@ int32_t run(undt_ctx& C, const undt_job& job, int32_t amp, const undt_spectrum_h
         if (!((t_max - t0) * fs < 2e8)) throw Error("采集窗过长（" + std::to_string((t_max - t0) * 1e3) + " ms）：请减小板厚或成像范围");
         int n_t = 512 * (int)std::ceil((t_max - t0) * fs / 512);
         double hg = std::max(0.5e-3, std::min(job.grid_step, 1.0e-3));   // 晶粒表步长（SPEC §10.8）
-        mem_guard(P, N, n_t, n_t * (f_hi / fs), job.has_reverb || (job.has_noise && job.noise_rms > 0), eta, gx0, gx1, gz0, gz1,
+        mem_guard(P, N, rows, n_t, n_t * (f_hi / fs), job.has_reverb || (job.has_noise && job.noise_rms > 0), eta, gx0, gx1, gz0, gz1,
                   tab_step(job.grid_step), hg);
         std::vector<double> fb, spv;                           // 带内频点与名义谱
         std::vector<cd> spc;                                   // 或标定复谱
@@ -759,7 +808,8 @@ int32_t run(undt_ctx& C, const undt_job& job, int32_t amp, const undt_spectrum_h
                              (double)job.has_reverb, job.has_reverb ? job.reverb_db : 0.0, (double)job.has_noise,
                              job.has_noise ? job.noise_rms : 0.0, y, P.xg.front(), P.xg.back(), P.zg.back(), t0,
                              eta > 0 ? gz0 : 0.0, eta > 0 ? gz1 : 0.0, eta > 0 ? hg : 0.0,   // 晶粒深度范围与表步长只在有散斑时进键
-                             (double)amp, cal ? (double)cal->id : 0.0});   // 幅值模式与复谱编号放在定长段（缺陷段变长，放末尾可能撞键）
+                             (double)amp, cal ? (double)cal->id : 0.0,     // 幅值模式与复谱编号放在定长段（缺陷段变长，放末尾可能撞键）
+                             (double)tx.first, (double)tx.count, (double)tx.step});   // 发射计划同样在定长段（单阵元 0, 1, 1）
         for (int idx : P.act_idx) {                           // 参与正演的缺陷（截面内挤出型 + 全部点状）
             const undt_flaw& f = job.flaws[idx];
             fk.insert(fk.end(), {(double)idx, (double)f.type, (double)f.tip_diffraction, (double)f.n_pts, f.x, f.z, f.radius, f.length,
@@ -819,28 +869,44 @@ int32_t run(undt_ctx& C, const undt_job& job, int32_t amp, const undt_spectrum_h
                         for (size_t k = 0; k < nF; ++k) X[(size_t)q * nF + k] *= ph[k];
                 }, cancel);
             }
-            C.rf.assign((size_t)N * N * n_t, 0.0);
+            if (tx.on) {
+                // CTFM（SPEC §13）：第 a 次发射 = 组内 count 个阵元单发的行之和。谱 S(f)、e^{−iω t0} 都逐收发对线性，所以在 to_time 之前对频域行
+                // 求和与 Python 乘谱之后求和代数等价，to_time 只做 A·N 条迹。原地写：第 a 行只用到 ≥ first + a·step ≥ a 的行（之后的发射不再读第 a 行），
+                // 按列分块并行，每块先在临时数组里加完再写回
+                size_t row = (size_t)N * nF;
+                parallel_for((int64_t)row, [&](int64_t q0, int64_t q1) {
+                    std::vector<cd> acc((size_t)(q1 - q0));
+                    for (int a = 0; a < rows; ++a) {
+                        const cd* src = X.data() + (size_t)(tx.first + a * tx.step) * row;
+                        std::copy(src + q0, src + q1, acc.begin());
+                        for (int m = 1; m < tx.count; ++m)
+                            for (int64_t q = q0; q < q1; ++q) acc[(size_t)(q - q0)] += src[(size_t)m * row + (size_t)q];
+                        std::copy(acc.begin(), acc.end(), X.data() + (size_t)a * row + (size_t)q0);
+                    }
+                }, cancel);
+            }
+            C.rf.assign((size_t)rows * N * n_t, 0.0);
             bool added_signal = job.has_reverb || (job.has_noise && job.noise_rms > 0);
             C.spec.resize(C.rf.size());
-            if (cal) to_time(X.data(), N, spc, k0, n_t, C.rf.data(), added_signal ? nullptr : C.spec.data(), cancel);
-            else to_time(X.data(), N, spv, k0, n_t, C.rf.data(), added_signal ? nullptr : C.spec.data(), cancel);
+            if (cal) to_time(X.data(), (int64_t)rows * N, spc, k0, n_t, C.rf.data(), added_signal ? nullptr : C.spec.data(), cancel);
+            else to_time(X.data(), (int64_t)rows * N, spv, k0, n_t, C.rf.data(), added_signal ? nullptr : C.spec.data(), cancel);
             double pk = 0;
             for (double v : C.rf) pk = std::max(pk, std::fabs(v));
             C.peak = pk;
             uint64_t seed = (uint64_t)((long long)round_half_even(y * 1e4) & 0x7FFFFFFF);
-            if (job.has_reverb) {
+            if (job.has_reverb) {                             // CTFM：发射点是孔径中心，每次发射一份（不是组内 count 份相加）
                 Key rk;
                 add(rk, S, false);
-                rk.insert(rk.end(), {fs, (double)n_t, (double)seed, t0});
+                rk.insert(rk.end(), {fs, (double)n_t, (double)seed, t0, (double)tx.first, (double)tx.count, (double)tx.step});
                 if (C.rkey != rk) {
-                    C.reverb = wedge_reverb(S, fb, fs, n_t, seed, t0);
+                    C.reverb = wedge_reverb(S, Sv.probe, fb, fs, n_t, seed, t0);
                     C.rkey = rk;
                 }
                 double a = pk * std::pow(10.0, job.reverb_db / 20);
                 for (size_t q = 0; q < C.rf.size(); ++q) C.rf[q] += C.reverb[q] * a;
             }
-            if (job.has_noise && job.noise_rms > 0) {
-                Key nk = {(double)seed, (double)N, (double)n_t};
+            if (job.has_noise && job.noise_rms > 0) {         // 每个样点一份 N(0, 1)·noise_rms：CTFM 每次发射的噪底与 count 无关
+                Key nk = {(double)seed, (double)N, (double)n_t, (double)rows};
                 if (C.nkey != nk) {
                     std::mt19937_64 rng(seed ^ 0x6e6f697365ull);
                     std::normal_distribution<double> Nn(0.0, 1.0);
@@ -850,8 +916,8 @@ int32_t run(undt_ctx& C, const undt_job& job, int32_t amp, const undt_spectrum_h
                 }
                 for (size_t q = 0; q < C.rf.size(); ++q) C.rf[q] += C.noise[q] * job.noise_rms;
             }
-            if (added_signal) hilbert_spec(C.rf.data(), (int64_t)N * N, n_t, C.spec.data(), cancel);
-            C.fc = center_freq(C.spec.data(), (int64_t)N * N, n_t, fs);
+            if (added_signal) hilbert_spec(C.rf.data(), (int64_t)rows * N, n_t, C.spec.data(), cancel);
+            C.fc = center_freq(C.spec.data(), (int64_t)rows * N, n_t, fs);
             C.fs = fs;
             C.n_t = n_t;
             C.N = N;
@@ -896,9 +962,9 @@ int32_t run(undt_ctx& C, const undt_job& job, int32_t amp, const undt_spectrum_h
         } else {
             if (!C.have_bb) {
                 C.bb.resize(C.spec.size());
-                baseband(C.spec.data(), (int64_t)N * N, n_t, th, C.bb.data(), cancel);
+                baseband(C.spec.data(), (int64_t)rows * N, n_t, th, C.bb.data(), cancel);
                 if (C.gpu) ++C.bb_gen;                        // GPU 的 DAS 在核函数里现加 b_ij + b_ji，不要合并迹
-                else pair_sum(C.bb.data(), N, n_t, C.bbs, cancel);
+                else if (!tx.on) pair_sum(C.bb.data(), N, n_t, C.bbs, cancel);   // CTFM 不是方阵，没有互易合并
                 C.have_bb = true;
             }
             std::vector<float>& img = C.img;
@@ -908,14 +974,25 @@ int32_t run(undt_ctx& C, const undt_job& job, int32_t amp, const undt_spectrum_h
             if (P.mode == UNDT_MODE_TFM) {                    // 展开坐标上的直线走时：z ≤ T 直射，z > T 即经底面的二次波
                 pts.resize(NP);
                 for (size_t k = 0; k < NP; ++k) pts[k] = {P.xg[k % nx], P.zg[k / nx]};
+                // CTFM（SPEC §13）：发射腿查虚拟线阵（孔径中心点源）的表，接收腿查阵元的表，一般 DAS（mode 0）
                 if (C.gpu) {
-                    GpuTab tb = gpu_tab(tau_table(C, S, path1(wave), false, pts, H, cancel));
-                    gpu_keep_tab(*C.gpu, tb, N);
+                    GpuTab tb[2]{};
+                    tb[0] = gpu_tab(tau_table(C, S, path1(wave), false, pts, H, cancel), S.probe);
+                    gpu_keep_tab(*C.gpu, tb[0]);
                     GpuView vw{0, 0, 1};
-                    gpu_das(*C.gpu, C.bb.data(), C.bb_gen, N, n_t, fs, th, s0, &tb, 1, S.probe.xc, pts, &vw, 1, img.data(), cancel);
+                    if (tx.on) {
+                        tb[1] = gpu_tab(tau_table(C, Sv, path1(wave), false, pts, H, cancel), Sv.probe);
+                        gpu_keep_tab(*C.gpu, tb[1]);
+                        vw = {1, 0, 0};
+                    }
+                    gpu_das(*C.gpu, C.bb.data(), C.bb_gen, rows, N, n_t, fs, th, s0, tb, tx.on ? 2 : 1, pts, &vw, 1, img.data(), cancel);
                 } else {
                     tau_lookup(C, S, path1(wave), false, pts, H, tau, cancel);
-                    das(C.bbs.data(), N, n_t, fs, th, s0, tau.data(), tau.data(), (int64_t)NP, img.data(), 1, cancel);
+                    if (tx.on) {
+                        tau_lookup(C, Sv, path1(wave), false, pts, H, C.tau[1], cancel);
+                        das(C.bb.data(), rows, N, n_t, fs, th, s0, C.tau[1].data(), tau.data(), (int64_t)NP, img.data(), 0, cancel);
+                    } else
+                        das(C.bbs.data(), N, N, n_t, fs, th, s0, tau.data(), tau.data(), (int64_t)NP, img.data(), 1, cancel);
                 }
                 env.assign(img.begin(), img.end());
             } else {
@@ -929,21 +1006,33 @@ int32_t run(undt_ctx& C, const undt_job& job, int32_t amp, const undt_spectrum_h
                 if (pts.empty()) throw Error("multiview 只在真实深度 z ≤ T 成像，grid.z 与之没有交集");
                 const Path paths[] = {path1(L), path1(T), path2(L,L), path2(L,T), path2(T,L), path2(T,T)};
                 std::vector<GpuView>& views = P.views;
-                int slot[6] = {-1,-1,-1,-1,-1,-1}, ntabs = 0;
-                GpuTab tabs[6]{};
-                auto load_path = [&](int id) {
-                    if (slot[id] >= 0) return slot[id];
-                    int t = slot[id] = ntabs++;
+                int slot[12] = {-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1}, ntabs = 0;   // 声路 id（+ 6 = CTFM 发射点的表）→ 表下标
+                GpuTab tabs[12]{};
+                auto load_path = [&](int id, bool src) {
+                    int k = id + (src ? 6 : 0);
+                    if (slot[k] >= 0) return slot[k];
+                    int t = slot[k] = ntabs++;
+                    const Setup& SS = src ? Sv : S;
                     if (C.gpu) {
-                        tabs[t] = gpu_tab(tau_table(C, S, paths[id], true, pts, H, cancel));
-                        gpu_keep_tab(*C.gpu, tabs[t], N);
-                    } else tau_lookup(C, S, paths[id], true, pts, H, C.tau[t], cancel);
+                        tabs[t] = gpu_tab(tau_table(C, SS, paths[id], true, pts, H, cancel), SS.probe);
+                        gpu_keep_tab(*C.gpu, tabs[t]);
+                    } else tau_lookup(C, SS, paths[id], true, pts, H, C.tau[t], cancel);
                     return t;
                 };
-                for (auto& vw : views) {
-                    vw.tx = load_path(vw.tx);
-                    vw.rx = load_path(vw.rx);
+                // 实际的 DAS 遍（压紧成表下标）：单阵元每个视图一遍（mode 照旧）；CTFM（SPEC §13）发射腿是点源，(a, b) 与 (b, a) 的像不同，
+                // 非对角视图两个方向各一遍（mode 0）、逐像素取大，对角视图一遍
+                std::vector<GpuView> runs;
+                std::vector<size_t> run0(views.size() + 1);
+                for (size_t i = 0; i < views.size(); ++i) {
+                    const GpuView& vw = views[i];
+                    run0[i] = runs.size();
+                    if (!tx.on) runs.push_back({load_path(vw.tx, false), load_path(vw.rx, false), vw.mode});
+                    else {
+                        runs.push_back({load_path(vw.tx, true), load_path(vw.rx, false), 0});
+                        if (vw.tx != vw.rx) runs.push_back({load_path(vw.rx, true), load_path(vw.tx, false), 0});
+                    }
                 }
+                run0[views.size()] = runs.size();
                 auto& v = C.v;
                 auto& best = C.best;
                 best.assign(pts.size(), -1.0f);
@@ -953,16 +1042,21 @@ int32_t run(undt_ctx& C, const undt_job& job, int32_t amp, const undt_spectrum_h
                     for (int b : P.vbit) R.view_bits |= 1u << b;
                 }
                 if (C.gpu) {
-                    v.resize(views.size() * pts.size());
-                    gpu_das(*C.gpu, C.bb.data(), C.bb_gen, N, n_t, fs, th, s0, tabs, ntabs, S.probe.xc, pts,
-                            views.data(), (int)views.size(), v.data(), cancel);
-                } else v.resize(pts.size());
+                    v.resize(runs.size() * pts.size());
+                    gpu_das(*C.gpu, C.bb.data(), C.bb_gen, rows, N, n_t, fs, th, s0, tabs, ntabs, pts, runs.data(), (int)runs.size(),
+                            v.data(), cancel);
+                } else v.resize(pts.size() * (tx.on ? 2 : 1));
                 for (size_t i = 0; i < views.size(); ++i) {
-                    const auto& vw = views[i];
-                    if (!C.gpu)
-                        das(vw.mode == 1 ? C.bbs.data() : C.bb.data(), N, n_t, fs, th, s0, C.tau[vw.tx].data(), C.tau[vw.rx].data(),
-                            (int64_t)pts.size(), v.data(), vw.mode, cancel);
-                    const float* values = v.data() + (C.gpu ? i * pts.size() : 0);
+                    float* w = v.data() + (C.gpu ? run0[i] * pts.size() : 0);
+                    for (size_t r = run0[i]; r < run0[i + 1]; ++r) {
+                        const GpuView& rw = runs[r];
+                        if (!C.gpu)
+                            das(rw.mode == 1 ? C.bbs.data() : C.bb.data(), rows, N, n_t, fs, th, s0, C.tau[rw.tx].data(),
+                                C.tau[rw.rx].data(), (int64_t)pts.size(), w + (r - run0[i]) * pts.size(), rw.mode, cancel);
+                    }
+                    if (run0[i + 1] - run0[i] == 2)
+                        for (size_t k = 0; k < pts.size(); ++k) w[k] = std::max(w[k], w[pts.size() + k]);
+                    const float* values = w;
                     if (P.vmain[i])
                         for (size_t k = 0; k < pts.size(); ++k) best[k] = std::max(best[k], values[k]);
                     if (P.want_views) {
@@ -976,8 +1070,8 @@ int32_t run(undt_ctx& C, const undt_job& job, int32_t amp, const undt_spectrum_h
             }
             disp = env;
         }
-        // A 扫与声线深度 ↔ 时刻表（接触式也有，SPEC §10.2）
-        if (job.has_ascan) {
+        // A 扫与声线深度 ↔ 时刻表（接触式也有，SPEC §10.2）。CTFM 没有 A 扫（发射不能按聚焦法则合成，SPEC §13）：has_ascan 照收，不报错
+        if (job.has_ascan && !tx.on) {
             double ang = job.ascan_angle;
             std::vector<double> dl = focal_law(S, ang, wave, has_depth, depth);
             std::vector<cd> a;
@@ -1049,8 +1143,9 @@ bool get_mat(const undt_material* m, Material& M, bool solid) {
     return true;
 }
 
-// undt_compute 与 undt_compute_v4 共用：空指针、调用时已取消、GPU 出错整帧改用 CPU、异常一律转成 UNDT_ERROR
-int32_t compute(undt_ctx* ctx, const undt_job* job, int32_t amp, const undt_spectrum_handle* cal, undt_result* out) {
+// undt_compute、undt_compute_v4、undt_compute_v5 共用：空指针、调用时已取消、GPU 出错整帧改用 CPU、异常一律转成 UNDT_ERROR
+int32_t compute(undt_ctx* ctx, const undt_job* job, int32_t amp, const undt_spectrum_handle* cal, const undt_tx_plan_v5* tx,
+                undt_result* out) {
     if (!out) return UNDT_ERROR;
     init_result(out);
     if (!ctx || !job) {
@@ -1063,7 +1158,7 @@ int32_t compute(undt_ctx* ctx, const undt_job* job, int32_t amp, const undt_spec
     }
     try {
         try {
-            out->status = run(*ctx, *job, amp, cal, *out);
+            out->status = run(*ctx, *job, amp, cal, tx, *out);
         } catch (const GpuError& e) {
             if (!ctx->gpu) throw;
             // 显卡出错（显存不够、驱动重置等）：这个 ctx 永久改用 CPU，清掉 FMC 缓存整帧重算；结果照常返回
@@ -1073,7 +1168,7 @@ int32_t compute(undt_ctx* ctx, const undt_job* job, int32_t amp, const undt_spec
             ctx->fkey.clear();
             ctx->have_bb = false;
             init_result(out);
-            out->status = run(*ctx, *job, amp, cal, *out);
+            out->status = run(*ctx, *job, amp, cal, tx, *out);
         }
     } catch (const Cancelled&) {
         // 缺陷正演开始前已清键，完整 FMC 才提交键。取消成像仍可复用已经完成的 FMC。
@@ -1118,12 +1213,17 @@ UNDT_API const char* UNDT_CALL undt_backend_info(const undt_ctx* ctx) { return c
 UNDT_API void UNDT_CALL undt_destroy(undt_ctx* ctx) { delete ctx; }
 
 UNDT_API int32_t UNDT_CALL undt_compute(undt_ctx* ctx, const undt_job* job, undt_result* out) {
-    return compute(ctx, job, UNDT_AMP_LEGACY_VIRTUAL_REF, nullptr, out);
+    return compute(ctx, job, UNDT_AMP_LEGACY_VIRTUAL_REF, nullptr, nullptr, out);
 }
 
 UNDT_API int32_t UNDT_CALL undt_compute_v4(undt_ctx* ctx, const undt_job* job, int32_t amplitude_mode,
                                            const undt_spectrum_handle* spectrum, undt_result* out) {
-    return compute(ctx, job, amplitude_mode, spectrum, out);
+    return compute(ctx, job, amplitude_mode, spectrum, nullptr, out);
+}
+
+UNDT_API int32_t UNDT_CALL undt_compute_v5(undt_ctx* ctx, const undt_job* job, int32_t amplitude_mode,
+                                           const undt_spectrum_handle* spectrum, const undt_tx_plan_v5* tx, undt_result* out) {
+    return compute(ctx, job, amplitude_mode, spectrum, tx, out);
 }
 
 UNDT_API int32_t UNDT_CALL undt_spectrum_create_v4(const undt_spectrum_desc_v4* desc, undt_spectrum_handle** out) {

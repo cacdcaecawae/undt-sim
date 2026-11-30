@@ -315,3 +315,52 @@ Python 协议仍是 3：作业加 `amplitude_mode`（`"legacy_virtual_ref"` 默�
   同一调用强制 4096 点长窗的前 1024 点与自动窗差 2.4e-4（只差带边跳变的泄漏）。§12.5 的两个对拍用例 τ = 0.3 / 0.7 μs 时 n_t 不变（512、1536）。
 - shortcut: 负延时（S_cal 冲激响应在 0 之前）不往前加长窗头：t0 = 0 时窗不能早于 0，自动 / 请求的 t0 只靠 §10.3 的 lead 余量；
   有负延时的档案再按 `max(0, −(τ + t̄ − 3σ))` 加大 lead，两边一起改。
+
+## 13. ABI 5 增量：CTFM 分组发射（2026-11-29，v3 / v4 不变）
+
+`UNDT_ABI_VERSION` 仍是 3，v3 / v4 的导出与结构体一字节不变；新增导出 `undt_compute_v5(ctx, job, amplitude_mode, spectrum, tx, out)`，
+调用方按名字运行时探测。`undt_tx_plan_v5`（x64 16 字节：struct_size 0、first 4、count 8、step 12），C++ static_assert、Python ctypes 断言。
+Python 协议仍是 3：作业加可选的 `tx = {first, count, step}`（字段不多不少）。发法同 TPAC 采集软件的 CTFM（`PwSetup.Tfm`、`Shots`、`TxFirstOf`）。
+
+### 13.1 发射计划
+- 第 a 次发射（a = 0 … A − 1）从阵元 `first + a·step` 起同时发 `count` 个（延时 0），每次收全部 n_el 个；`A = (n_el − first − count) // step + 1`。
+- 校验（两边同一句话）：struct_size = 16；整数 `first ≥ 0`、`1 ≤ count ≤ min(64, n_el)`、`step ≥ 1`、`first + count ≤ n_el`（至少发一次）。
+- tx = NULL 或 `{0, 1, 1}`（单阵元全矩阵）与 `undt_compute_v4` 逐位相同（Python 与不带 tx 逐位相同），任何模式都收。
+  其余计划只用于 TFM、MULTIVIEW（含 want_views）；SSCAN、BEAM 报错「CTFM 发射计划只用于 tfm / multiview_tfm（扇扫、声场按聚焦法则发射，没有分组发射）」，不静默退回。
+
+### 13.2 正演
+- 模型是线性的，没有新的散射物理：第 a 次发射的信号 = 组内 count 个阵元单发的 FMC 行之和。谱 S(f)（名义高斯谱或 §12 的 S_cal）、
+  `e^{−iω t0}` 都逐收发对乘一次，在求和之前：Python 乘谱之后 `forward.tx_sum`，C++ 对频域 X 的行求和后 `to_time` 只做 A·N 条迹（代数等价）。
+  共轭出口仍只有 irfft 前那一次。`out->fmc` 是 A × n_el × n_t 行优先（发射次序在最外层），`out->n_el` 不变；`fmc_peak` 是分组求和后确定性数据的峰。
+- 电子噪声：每个样点一份 `N(0, 1)·noise_rms`，在求和之后——每次发射的噪底与 count 无关（组内 count 行各带一份相加是 √count 倍）。
+- 楔块混响：每次发射一份，发射点取孔径中心 c_a（§13.3 的虚拟线阵），`t_aj = |c_a − e_j*| / c_楔块`，起始电平按分组后的 fmc_peak。
+- 采集窗、t0 同 §5、§10.3：单阵元全部收发对的走时已经覆盖分组后的到时（组内每个阵元都是一个单发阵元）。
+
+### 13.3 成像
+- 每次发射当成孔径中心的点源（阵元面上：接触式 z = 0，有楔块是楔块里的虚拟阵元）。A 个发射点排成等间距虚拟线阵：A 个、间距 `step·pitch`，
+  中心相对探头中心沿阵列方向挪 `u·pitch`，`u = first + ((A − 1)·step + count − n_el)/2`（半整数，二进制精确）；其余几何同探头
+  （Python `probe.tx_sources`，C++ `tx_probe`）。发射腿的走时表就按这个阵列算（§8、§10.4 的表规则不变，按几何进键，自然和阵元表分开），
+  六条声路都不用改；接收腿查阵元的表。
+- TFM：`|Σ_{a, j} a_aj(τ_src,a + τ_el,j)|`，一般 DAS（没有互易合并迹）。多视图：对角视图 (p, p) 一遍；非对角 (p, q) 两个方向
+  (src p, el q)、(src q, el p) 各一遍、逐像素取大（发射腿是点源，两个方向的像不同；Python 的 views 本来就含两个方向）。want_views 同 §10.1，
+  每张 = 那个视图单看。GPU：DAS 核多一个发射行数 A（非 CTFM 时 A = N，逐位不变），一次至多 12 张表（6 条声路 × 阵元 / 发射点）。
+- 没有扇扫、A 扫（发射不能按聚焦法则合成）：has_ascan 照收、不报错，`n_ascan = 0`、ascan / ray_t 为 NULL、angle = NaN；Python 结果里没有 ascan。
+- shortcut: 点源近似（同 TPAC PwImager，图像能和他们的软件比）。远场、散射体在每一组的主瓣里（|sin θ| < λ / (count·pitch)）时准：
+  接触式 16 阵元 0.6 mm、5 MHz、count 8，Φ0.2 横通孔在 (0, 20)、(4, 40) mm，CTFM 峰与单阵元 TFM 的峰差 0.05 mm、0（0.05 mm 网格，即至多一格）；
+  楔块横波 T-T、16 阵元 0.75 mm、2.25 MHz、count 4，Φ0.4 在 (−20, 10)、(0, 30) mm 都是 0。有的组看散射体在第一个零点之外（旁瓣，相位翻转）时峰横向偏：
+  接触式 count 8、(4, 20) mm 偏 0.45 mm（λ = 1.18 mm）；32 阵元 count 16、(4, 40) mm 偏 0.40 mm；楔块 count 8、(−20, 10) mm 偏 0.65 mm（λ_T = 1.44 mm）。
+  （`python\tests\test_ctfm.py` 钉住。）要近场准：发射走时改成按组内各阵元的走时合成（包络或逐阵元相干），两边一起改。
+
+### 13.4 缓存与内存
+- FMC 缓存键加 (first, count, step)（定长段，单阵元为 0, 1, 1）；混响键加计划；噪声键加发射行数。Python 的 fkey 含 tx（None = 单阵元）。
+- 内存守卫（§10.7）：迹、解析谱、基带按 A·N 条，没有合并迹；另加 A 个发射点的走时表，非对角视图的像按两幅算；频域 X 仍按 N × N（先算整个 FMC 再求和）。
+
+### 13.5 对拍与实测（2026-11-29，RTX 4070 SUPER）
+- 对本库（< 1e-4）：接触式 TFM（16 阵元，first 1、count 5、step 3）、接触式多视图（count 4、step 2）、楔块 TFM（first 2、count 8、step 3）、
+  楔块混合视图（6 阵元，count 3）：FMC CPU ≤ 4.0e-13、GPU ≤ 4.3e-7，图像 CPU ≤ 4.9e-8、GPU ≤ 6.2e-7。标定模式（§12.5 的非高斯谱，count 3、step 2）：
+  FMC CPU ≤ 9.3e-16、GPU ≤ 4.5e-8，TFM / 单视图图像 ≤ 2.1e-7。DLL 的 CTFM 数据 = 同一 DLL 单阵元 FMC 的发射行分组和（< 1e-12）。
+- GPU 对 CPU（焊缝场景，含散斑、全波型、底面）：16 阵元 count 4 图像 7.4e-7、FMC 4.1e-7、21 张单视图 7.4e-7；64 阵元 count 16、step 4（13 次）6.6e-7 / 4.1e-7。
+- 用时（undt.dll，tfm 冷帧 / 多视图换模式 FMC 命中 / 探头 y 变的新 FMC、表命中，ms）：
+  64 阵元焊缝 n_t 2560，CPU FMC 962 / 556 / 578，CTFM（count 32，33 次）1121 / 723 / 594；GPU FMC 406 / 123 / 254，CTFM 381 / 138 / 201。
+  128 阵元接触式，CPU FMC 1827 / 1734 / 1475，CTFM（count 32，97 次）2028 / 2888 / 1816；GPU FMC 894 / 136 / 591，CTFM 866 / 224 / 535。
+  CPU 的 CTFM 多视图慢：没有互易合并迹（对角视图 mode 1 → 0），非对角视图两个方向各算一遍。

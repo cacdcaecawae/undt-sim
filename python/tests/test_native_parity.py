@@ -22,7 +22,7 @@ from undt.engine import Engine
 from undt.forward import _band
 from undt.materials import MATERIALS, SPECKLE, TYPICAL_SPECKLE, Material
 from undt.physics import fermat_bounce, r_free_matrix, t_fluid_solid
-from undt.probe import CalibratedProbe, WedgeArray
+from undt.probe import CalibratedProbe, WedgeArray, tx_shots
 
 DLL = Path(os.environ.get("UNDT_DLL", Path(__file__).resolve().parents[2] / "bin" / "undt.dll"))
 pytestmark = [pytest.mark.parity, pytest.mark.skipif(not DLL.exists(), reason=f"没有原生内核 {DLL}")]
@@ -76,6 +76,10 @@ class SpecDesc(C.Structure):
                 ("im", C.POINTER(D)), ("interp_delay_s", D)]
 
 
+class TxPlan(C.Structure):
+    _fields_ = [("struct_size", I), ("first", I), ("count", I), ("step", I)]
+
+
 V4 = ("undt_spectrum_create_v4", "undt_spectrum_release_v4", "undt_compute_v4")
 
 
@@ -106,6 +110,10 @@ def _load(path):
     L.undt_compute_v4.argtypes = [P, C.POINTER(Job), I, P, C.POINTER(Result)]
     assert C.sizeof(SpecDesc) == 48
     assert [getattr(SpecDesc, n).offset for n in ("flags", "f_hz", "re", "im", "interp_delay_s")] == [12, 16, 24, 32, 40]
+    # ABI 5 增量（SPEC §13）：CTFM 发射计划，同样按名字探测
+    assert hasattr(L, "undt_compute_v5"), f"{path} 缺 ABI 5 增量入口 undt_compute_v5"
+    L.undt_compute_v5.argtypes = [P, C.POINTER(Job), I, P, C.POINTER(TxPlan), C.POINTER(Result)]
+    assert C.sizeof(TxPlan) == 16 and [getattr(TxPlan, n).offset for n in ("first", "count", "step")] == [4, 8, 12]
     return L
 
 
@@ -308,21 +316,28 @@ def _cjob(job, keep):
     return cj
 
 
-def _native(lib, ctx, job, want_views=0, amp=None, spec=None):
-    """amp = None 走 undt_compute（ABI 3）；给了走 undt_compute_v4(amp, spec 句柄)。"""
+def _native(lib, ctx, job, want_views=0, amp=None, spec=None, v5=False):
+    """amp = None 走 undt_compute（ABI 3）；给了走 undt_compute_v4(amp, spec 句柄)；作业带 tx（CTFM 发射计划）或 v5 = True 走
+    undt_compute_v5（没有 tx 时传 NULL），FMC 是 (发射次数, n_el, n_t)。"""
     backend = lib.undt_backend_info(ctx)
     keep = []
     res = Result()
     cj = _cjob(job, keep)
     cj.want_views = want_views                     # 只有 C ABI 有（Python 用 views = [[a, b]] 单看）
-    st = (lib.undt_compute(ctx, C.byref(cj), C.byref(res)) if amp is None else
-          lib.undt_compute_v4(ctx, C.byref(cj), amp, spec, C.byref(res)))
+    tx = job.get("tx")
+    if tx is not None or v5:
+        plan = None if tx is None else C.byref(TxPlan(16, tx["first"], tx["count"], tx["step"]))
+        st = lib.undt_compute_v5(ctx, C.byref(cj), amp or 0, spec, plan, C.byref(res))
+    else:
+        st = (lib.undt_compute(ctx, C.byref(cj), C.byref(res)) if amp is None else
+              lib.undt_compute_v4(ctx, C.byref(cj), amp, spec, C.byref(res)))
     assert st == 0, res.error.decode("utf-8", "replace")
     assert lib.undt_backend_info(ctx) == backend, lib.undt_backend_info(ctx).decode("utf-8")
     img = np.ctypeslib.as_array(res.image, (res.nz, res.nx)).astype(float)
     out = dict(res=res, image=img)
     if res.fmc:
-        out["fmc"] = np.ctypeslib.as_array(res.fmc, (res.n_el, res.n_el, res.n_t)).copy()
+        rows = res.n_el if tx is None else tx_shots(res.n_el, (tx["first"], tx["count"], tx["step"]))
+        out["fmc"] = np.ctypeslib.as_array(res.fmc, (rows, res.n_el, res.n_t)).copy()
     if res.n_ascan:
         out["ascan"] = np.ctypeslib.as_array(res.ascan_rf, (res.n_ascan,)) + 0.0
         out["ray_t"] = np.ctypeslib.as_array(res.ray_t, (res.nz,)).copy()
@@ -1097,3 +1112,165 @@ def test_calibration_disc_fbh_matches_native(lib, backends, monkeypatch):
             assert _relerr(nat["fmc"][..., :k], cal[..., :k]) < TOL and _relerr(nat["image"], img) < TOL
         finally:
             lib.undt_destroy(ctx)
+
+
+# ---------------- ABI 5 增量（SPEC §13）：CTFM 分组发射 ----------------
+
+CTFM = {
+    "contact_tfm": dict(CASES["contact_tfm"], tx=dict(first=1, count=5, step=3)),              # 16 阵元：4 次发射
+    "contact_multiview": dict(CASES["contact_multiview"], tx=dict(first=0, count=4, step=2)),  # 7 次；带 ascan_angle，CTFM 没有 A 扫
+    "wedge_tfm": dict(CASES["sdh_T_tfm"], tx=dict(first=2, count=8, step=3)),                  # 3 次
+    "wedge_mixed_views": dict(CASES["mixed_fusion"], tx=dict(first=0, count=3, step=1)),       # 6 阵元：4 次；非对角视图两个方向取大
+}
+
+
+def _rows_sum(fmc, tx):
+    """单阵元 FMC 的发射行按 CTFM 计划分组相加（forward.tx_sum）。"""
+    from undt.forward import tx_sum
+    return tx_sum(fmc, (tx["first"], tx["count"], tx["step"]))
+
+
+@pytest.mark.parametrize("name", sorted(CTFM))
+def test_ctfm_matches_python(lib, backends, name):
+    """CTFM：DLL（CPU / GPU）的每次发射数据 (A, N, n_t)、fmc_peak、TFM / 多视图图像对本库 < 1e-4；没有 A 扫（n_ascan = 0、angle = NaN）。
+    DLL 的 CTFM 数据 = 同一 DLL 单阵元 FMC 的发射行分组相加（线性模型，频域先求和与时域求和只差舍入）。"""
+    job = CTFM[name]
+    eng = Engine()
+    r, img = _python(eng, job)
+    assert "ascan" not in r
+    for be in backends:
+        ctx, _ = _ctx(lib, be)
+        try:
+            nat = _native(lib, ctx, job)
+            res = nat["res"]
+            assert nat["fmc"].shape == eng._fmc[1].shape and res.n_el == job["probe"]["n_el"]
+            assert _relerr(nat["fmc"], eng._fmc[1]) < TOL, (name, be, _relerr(nat["fmc"], eng._fmc[1]))
+            assert res.n_t == r["n_t"] and abs(res.fmc_peak / r["fmc_peak"] - 1) < TOL
+            e = _relerr(nat["image"], img)
+            assert e < TOL, f"{name} [{be}]: 图像相对误差 {e:.3g}"
+            assert res.n_ascan == 0 and not res.ascan_rf and not res.ray_t and math.isnan(res.angle)
+            single = _native(lib, ctx, {k: v for k, v in job.items() if k != "tx"})["fmc"]
+            assert np.abs(nat["fmc"] - _rows_sum(single, job["tx"])).max() < 1e-12 * np.abs(nat["fmc"]).max(), (name, be)
+        finally:
+            lib.undt_destroy(ctx)
+
+
+def test_ctfm_calibrated_matches_python(lib, backends):
+    """标定模式 + CTFM：S_cal 每个收发对乘一次（求和之前），DLL 的数据与图像对本库 < 1e-4，且 = 同一句柄单阵元 FMC 的分组和。"""
+    tau = 0.3e-6
+    f, s = _s_cal(tau)
+    st, h = _handle(lib, f, s, tau)
+    assert st == 0
+    try:
+        for name in sorted(CAL):
+            tx = dict(first=0, count=3, step=2)                                      # 8 阵元：3 次
+            job = dict(CAL[name], **_cal(f, s, tau), tx=tx)
+            jobs = {"tfm": job, "multiview_tfm": dict(job, mode="multiview_tfm", views=ONE_VIEW[name])}
+            eng = Engine()
+            ref = {m: _python(eng, jb) for m, jb in jobs.items()}
+            fmc = eng._fmc[1]
+            for be in backends:
+                ctx, _ = _ctx(lib, be)
+                try:
+                    for m, jb in jobs.items():
+                        nat = _native(lib, ctx, jb, amp=1, spec=h)
+                        assert _relerr(nat["fmc"], fmc) < TOL, (name, be, m, _relerr(nat["fmc"], fmc))
+                        assert _relerr(nat["image"], ref[m][1]) < TOL, (name, be, m, _relerr(nat["image"], ref[m][1]))
+                    single = _native(lib, ctx, CAL[name], amp=1, spec=h)["fmc"]
+                    assert np.abs(nat["fmc"] - _rows_sum(single, tx)).max() < 1e-12 * np.abs(nat["fmc"]).max(), (name, be)
+                finally:
+                    lib.undt_destroy(ctx)
+    finally:
+        lib.undt_spectrum_release_v4(h)
+
+
+def test_ctfm_trivial_plan_is_bit_identical(lib, backends):
+    """undt_compute_v5 的 tx = NULL、{0, 1, 1} 与 undt_compute_v4(LEGACY, NULL)、undt_compute 逐位相同（各自新建 ctx）：
+    图像、FMC、A 扫、逐视图图、fmc_peak、n_t 都比，扇扫、声场也照常（单阵元计划不算 CTFM，不拒收）。"""
+    for be in backends:
+        for name in ("sdh_T_tfm", "contact_multiview", "sdh_L_sscan", "beam_cw"):
+            want = int(name == "contact_multiview")
+            out = []
+            for kw in (dict(), dict(amp=0), dict(v5=True), dict(tx=dict(first=0, count=1, step=1))):
+                ctx, _ = _ctx(lib, be)
+                try:
+                    job = dict(CASES[name], **({"tx": kw.pop("tx")} if "tx" in kw else {}))
+                    out.append(_native(lib, ctx, job, want_views=want, **kw))
+                finally:
+                    lib.undt_destroy(ctx)
+            for o in out[1:]:
+                assert (o["res"].fmc_peak, o["res"].n_t) == (out[0]["res"].fmc_peak, out[0]["res"].n_t) or name == "beam_cw"
+                for k in ("image", "fmc", "ascan", "views"):
+                    assert (k in out[0]) == (k in o), (be, name, k)
+                    assert k not in o or np.array_equal(out[0][k], o[k], equal_nan=True), (be, name, k)
+
+
+def test_ctfm_rejections(lib):
+    """非单阵元计划只给 TFM / 多视图（扇扫、声场报错，不静默退回）；范围不对、struct_size 不对都报错。本库同一套规则、同一句话。"""
+    ctx, _ = _ctx(lib, "cpu")
+    good = dict(first=0, count=4, step=2)
+    bad = [("sdh_L_sscan", good, "只用于 tfm"), ("beam_cw", good, "只用于 tfm"), ("sdh_T_tfm", dict(first=0, count=17, step=1), "count"),
+           ("sdh_T_tfm", dict(first=0, count=4, step=0), "step"), ("sdh_T_tfm", dict(first=-1, count=4, step=1), "first"),
+           ("sdh_T_tfm", dict(first=13, count=4, step=1), "first + count"),
+           ("sdh_T_tfm", dict(first=0, count=65, step=1, n_el=128), "min(64")]
+    try:
+        for name, tx, msg in bad:
+            tx = dict(tx)
+            n_el = tx.pop("n_el", None)
+            job = dict(CASES[name], tx=tx, **({"probe": dict(CASES[name]["probe"], n_el=n_el)} if n_el else {}))
+            keep, res = [], Result()
+            st = lib.undt_compute_v5(ctx, C.byref(_cjob(job, keep)), 0, None, C.byref(TxPlan(16, tx["first"], tx["count"], tx["step"])),
+                                     C.byref(res))
+            err = res.error.decode("utf-8")
+            assert st == -1 and msg in err, (name, tx, err)
+            with pytest.raises(ValueError) as e:
+                Engine().compute(job)
+            assert str(e.value) == err, (str(e.value), err)
+        keep, res = [], Result()
+        assert lib.undt_compute_v5(ctx, C.byref(_cjob(CASES["sdh_T_tfm"], keep)), 0, None, C.byref(TxPlan(12, 0, 4, 2)), C.byref(res)) == -1
+        assert "struct_size" in res.error.decode("utf-8")
+    finally:
+        lib.undt_destroy(ctx)
+
+
+def test_ctfm_noise_reverb_once_per_shot_and_cache(lib, backends):
+    """电子噪声、楔块混响按每次发射加一次：(加噪 − 不加噪) 的 rms = noise_rms，与 count 无关（组内 8 行各带一份噪声相加会是 √8 倍）；
+    混响相对 fmc_peak 的电平与单阵元 FMC 同量级（组内各行的混响相加是 ~count 倍）。同一计划再算 fmc_ms = 0，换计划重算。"""
+    base = CASES["sdh_T_tfm"]
+    for be in backends:
+        ctx, _ = _ctx(lib, be)
+        try:
+            lv = {}
+            for tx in (None, dict(first=0, count=8, step=2)):
+                job = dict(base, **({} if tx is None else {"tx": tx}))
+                clean = _native(lib, ctx, job)
+                sig = 1e-3 * clean["res"].fmc_peak
+                noisy = _native(lib, ctx, dict(job, noise_rms=sig))
+                assert abs((noisy["fmc"] - clean["fmc"]).std() / sig - 1) < 0.03, (be, tx)
+                rv = _native(lib, ctx, dict(job, wedge_reverb_db=-20.0))
+                lv[tx is None] = np.sqrt(np.mean((rv["fmc"] - clean["fmc"]) ** 2)) / (clean["res"].fmc_peak * 0.1)
+            assert 0.5 < lv[False] / lv[True] < 2, (be, lv)
+            job = dict(base, tx=dict(first=0, count=8, step=2))
+            assert _native(lib, ctx, job)["res"].fmc_ms > 0 and _native(lib, ctx, job)["res"].fmc_ms == 0
+            assert _native(lib, ctx, dict(job, tx=dict(first=0, count=8, step=4)))["res"].fmc_ms > 0
+        finally:
+            lib.undt_destroy(ctx)
+
+
+@pytest.mark.parametrize("N", [16, 64])
+def test_ctfm_gpu_matches_cpu(lib, backends, N):
+    """CTFM 的 GPU（走时表、发射行数 A ≠ N 的 DAS、want_views 时 6 条声路 × 发射点 / 阵元 12 张表）与 CPU：同一焊缝场景（含散斑，
+    晶粒一样，逐样点比），FMC、TFM、多视图主图与 21 张单视图 < 1e-4。"""
+    if "gpu" not in backends:
+        pytest.skip("没有可用的 CUDA 显卡")
+    step, tx = (0.25e-3, dict(first=0, count=4, step=1)) if N <= 16 else (0.5e-3, dict(first=0, count=16, step=4))   # 13 次发射
+    ctx = {be: _ctx(lib, be)[0] for be in ("cpu", "gpu")}
+    try:
+        for mode in ("tfm", "multiview_tfm"):
+            out = {be: _native(lib, ctx[be], dict(_weld(N, mode, step=step), tx=tx), want_views=int(mode != "tfm")) for be in ctx}
+            for k in ("image", "fmc") + (("views",) if mode != "tfm" else ()):
+                e = _relerr(out["gpu"][k], out["cpu"][k])
+                assert e < TOL, f"{N} 阵元 {mode} {k}：GPU 与 CPU 相对误差 {e:.3g}"
+    finally:
+        for c in ctx.values():
+            lib.undt_destroy(c)

@@ -89,22 +89,23 @@ def _finish(s, s2, sg, n, weight):
 
 
 def tfm(rf, fs, tau, weight=None, saft=False, t0=0.0, tau_rx=None):
-    """全聚焦 TFM；saft=True 只用自发自收 (i=i)，即 SAFT。tau: 发射走时表 (N, P)；tau_rx: 接收走时表，默认同 tau。
-    发射、接收声路不同（如 T-TL）时就是多视图 TFM 的一个视图；各视图归一化后取最大即多视图融合。"""
+    """全聚焦 TFM；saft=True 只用自发自收 (i=i)，即 SAFT。tau: 发射走时表 (N_tx, P)；tau_rx: 接收走时表 (N_rx, P)，默认同 tau。
+    发射、接收声路不同（如 T-TL）时就是多视图 TFM 的一个视图；各视图归一化后取最大即多视图融合。
+    CTFM 的数据 (A, N, n_t) 不是方阵：tau 是 A 个发射点（probe.tx_sources）的走时、tau_rx 是 N 个阵元的。"""
     rf, fs, t0 = unpack(rf, fs, t0)
     spec = _hilbert_spec(rf)
     a = sfft.ifft(spec, axis=-1, workers=-1)
-    n = a.shape[0]
-    pairs = [(i, i) for i in range(n)] if saft else [(i, j) for i in range(n) for j in range(n)]
+    n, m = a.shape[:2]
+    pairs = [(i, i) for i in range(n)] if saft else [(i, j) for i in range(n) for j in range(m)]
     return _finish(*_das(a, fs, tau, tau if tau_rx is None else tau_rx, pairs, t0, _fc(spec, fs)), weight)
 
 
 def tfm_views(rf, fs, views, weight=None, t0=0.0):
-    """多个视图的 TFM，views = [(tau_tx, tau_rx), ...]，返回各视图图像的列表。解析信号只算一次（多视图 TFM 用）。"""
+    """多个视图的 TFM，views = [(tau_tx, tau_rx), ...]，返回各视图图像的列表。解析信号只算一次（多视图 TFM 用）。数据可以不是方阵（同 tfm）。"""
     rf, fs, t0 = unpack(rf, fs, t0)
     spec = _hilbert_spec(rf)
-    a, fc, n = sfft.ifft(spec, axis=-1, workers=-1), _fc(spec, fs), rf.shape[0]
-    pairs = [(i, j) for i in range(n) for j in range(n)]
+    a, fc, (n, m) = sfft.ifft(spec, axis=-1, workers=-1), _fc(spec, fs), rf.shape[:2]
+    pairs = [(i, j) for i in range(n) for j in range(m)]
     return [_finish(*_das(a, fs, tx, rx, pairs, t0, fc), weight) for tx, rx in views]
 
 

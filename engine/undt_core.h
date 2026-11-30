@@ -237,11 +237,13 @@ GpuPtr gpu_open(std::string& info);
 // 楔块走时表：同型二分、转换用有界 Newton 解水平慢度，结果按 id 保留显存副本。
 void gpu_tau_table(Gpu& g, uint64_t id, const std::vector<V2>& el, const std::vector<double>& gx, const std::vector<double>& gz, double c1,
                    double ca, double cb, Path path, double T, double* tt, CancelFlag c);
-struct GpuTab { uint64_t id; const double* tt; size_t Pg; int ngx, ngz; double gx0, gz0, H; };
-void gpu_keep_tab(Gpu& g, const GpuTab& t, int N);          // 表不在显存里就传上去（拿到表后立刻调：主机上的表可能被后建的挤掉）
-struct GpuView { int tx, rx, mode; };                      // 发射表、接收表的下标（最多 6 张），das 的 mode
-// 基带迹 bb（N·N·n）每代（gen）上传一次；表插值到像素 pts、逐视图 DAS → out[v·P + p] = |Σ|（同 imaging.cpp das，s0 同）
-void gpu_das(Gpu& g, const cf* bb, uint64_t gen, int N, int n, double fs, double th, double s0, const GpuTab* tabs, int ntab, double xc,
+// n：表里几个发射点（阵元数，CTFM 发射腿的表是虚拟线阵的点源数）；xc：这张表所属阵列的 x_center（表是相对它的）
+struct GpuTab { uint64_t id; const double* tt; size_t Pg; int ngx, ngz; double gx0, gz0, H; int n; double xc; };
+void gpu_keep_tab(Gpu& g, const GpuTab& t);                 // 表不在显存里就传上去（拿到表后立刻调：主机上的表可能被后建的挤掉）
+struct GpuView { int tx, rx, mode; };                      // 发射表、接收表的下标（最多 12 张），das 的 mode
+// 基带迹 bb（A·N·n，A 行发射 × N 个接收；非 CTFM 时 A = N）每代（gen）上传一次；表插值到像素 pts、逐视图 DAS → out[v·P + p] = |Σ|
+// （同 imaging.cpp das，s0 同）。mode 1、2 要 A = N
+void gpu_das(Gpu& g, const cf* bb, uint64_t gen, int A, int N, int n, double fs, double th, double s0, const GpuTab* tabs, int ntab,
              const std::vector<V2>& pts, const GpuView* views, int nv, float* out, CancelFlag c);
 // 晶粒基带 splat + 取带内频点，累加到 X；返回 false（M 太大）时调用方走 CPU
 bool gpu_splat(Gpu& g, int N, size_t G, int K, int M, const std::vector<std::vector<double>>& ta, const std::vector<std::vector<cf>>& Bp,
@@ -261,23 +263,25 @@ struct GrainCache {
 void grains_fmc(const Setup& S, int wave, const Grains& G, const Freq& F, double fs, int n_t, double h, GrainCache& cache, cd* X,
                 CancelFlag c, Gpu* gpu = nullptr);
 double grain_cache_bytes(const GrainCache& cache);         // 缓存里各晶粒表的字节数（内存守卫用）
-// 楔块混响杂波（起始 rms = 1）：rf[(i·N + j)·n_t + t]，第 t 个样点的绝对时刻 t0 + t/fs
-std::vector<double> wedge_reverb(const Setup& S, const std::vector<double>& fband, double fs, int n_t, uint64_t seed, double t0);
-// 频域 X（带内）→ 实信号：rf[(i·N + j)·n_t + t] = irfft(conj(X·S(f)))，k0 为带内首个 rfft 频点下标。
+// 楔块混响杂波（起始 rms = 1）：rf[(i·N + j)·n_t + t]，第 t 个样点的绝对时刻 t0 + t/fs。tx：发射点的阵列（i 走它的 n_el 个点；
+// 单阵元 FMC 就是 S.probe，CTFM 是孔径中心的虚拟线阵 tx_probe，SPEC §13）
+std::vector<double> wedge_reverb(const Setup& S, const Probe& tx, const std::vector<double>& fband, double fs, int n_t, uint64_t seed,
+                                 double t0);
+// 频域 X（带内）→ 实信号：rf[c·n_t + t] = irfft(conj(X·S(f)))，c < C 条迹（FMC C = N·N，CTFM C = n_shots·N），k0 为带内首个 rfft 频点下标。
 // S = double：名义高斯谱（与 ABI 3 逐位相同）；S = cd：标定复谱 S_cal（SPEC §12）。forward.cpp 显式实例化这两种
 template <class S>
-void to_time(const cd* X, int N, const std::vector<S>& spec, int k0, int n_t, double* rf, cd* analytic_spec, CancelFlag c);
+void to_time(const cd* X, int64_t C, const std::vector<S>& spec, int k0, int n_t, double* rf, cd* analytic_spec, CancelFlag c);
 
 // ---------------- 成像（imaging.cpp），对应 undt.imaging ----------------
 void hilbert_spec(const double* rf, int64_t C, int n, cd* spec, CancelFlag c);   // _hilbert_spec：FFT(rf)·h
 double center_freq(const cd* spec, int64_t C, int n, double fs);                 // _fc：功率加权中心频率
 void baseband(const cd* spec, int64_t C, int n, double th, cf* b, CancelFlag c);  // b_k = ifft(spec)_k·e^{−iθk}
-// _das（相位校正线性插值，SPEC §1.3）→ |Σ|：ttx、trx 为 (N, P) 行优先走时表。mode：
-//   0 一般；1 ttx == trx，b 为 pair_sum 的合并迹（x_ij = x_ji，Σ_ij = Σ_{i≤j} (a_ij + a_ji)，与逐对求和代数相等）；
-//   2 交叉视图对：out = max(|Σ a_ij(ttx_i + trx_j)|, |Σ a_ij(trx_i + ttx_j)|)，即视图 (a, b) 与 (b, a) 的较大者
+// _das（相位校正线性插值，SPEC §1.3）→ |Σ|：b 为 A 行发射 × N 个接收的迹 b[(i·N + j)·n]，ttx 为 (A, P)、trx 为 (N, P) 行优先走时表。mode：
+//   0 一般（CTFM 的 A < N 只用这个）；1 ttx == trx，b 为 pair_sum 的合并迹（x_ij = x_ji，Σ_ij = Σ_{i≤j} (a_ij + a_ji)，与逐对求和代数相等）；
+//   2 交叉视图对：out = max(|Σ a_ij(ttx_i + trx_j)|, |Σ a_ij(trx_i + ttx_j)|)，即视图 (a, b) 与 (b, a) 的较大者。1、2 要 A = N
 // s0 = t0·fs：采集窗起点的样点数，取样位置 (τ_tx + τ_rx)·fs − s0（e^{−iθ s0} 是公共相位，|Σ| 里省掉）
-void das(const cf* b, int N, int n, double fs, double th, double s0, const double* ttx, const double* trx, int64_t P, float* out, int mode,
-         CancelFlag c);
+void das(const cf* b, int A, int N, int n, double fs, double th, double s0, const double* ttx, const double* trx, int64_t P, float* out,
+         int mode, CancelFlag c);
 void pair_sum(const cf* b, int N, int n, std::vector<cf>& out, CancelFlag c);   // 上三角 i ≤ j：b_ij + b_ji（i = j 为 b_ii）
 // sscan 的几何（与 FMC 无关，相对探头平移不变）：聚焦法则 DL[a·N + i] 与各取样点的发射到达时刻 tt[a·n_s + s] = min_i(δ_i + τ_i)
 void sscan_geom(const Setup& S, const std::vector<double>& angles, int wave, bool has_depth, double depth, const std::vector<double>& zs,

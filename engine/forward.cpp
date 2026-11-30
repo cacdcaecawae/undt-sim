@@ -770,10 +770,12 @@ void grains_fmc(const Setup& S, int wave, const Grains& Gr, const Freq& F, doubl
     }, cancel);
 }
 
-// _wedge_reverb：一条带限随机波形 r(t)，各收发对按楔块界面镜面回波时刻 t_ij 平移、指数衰减（decay 5 µs）；rms 归一。按绝对时刻 t0 + s/fs
-std::vector<double> wedge_reverb(const Setup& S, const std::vector<double>& fband, double fs, int n_t, uint64_t seed, double t0) {
+// _wedge_reverb：一条带限随机波形 r(t)，各收发对按楔块界面镜面回波时刻 t_ij 平移、指数衰减（decay 5 µs）；rms 归一。按绝对时刻 t0 + s/fs。
+// 发射点 i 走 tx 的 n_el 个（CTFM 是孔径中心，SPEC §13），接收 j 走 S.probe 的阵元
+std::vector<double> wedge_reverb(const Setup& S, const Probe& tx, const std::vector<double>& fband, double fs, int n_t, uint64_t seed,
+                                 double t0) {
     const Probe& pr = S.probe;
-    int N = pr.n_el, nh = n_t / 2 + 1;
+    int N = pr.n_el, A = tx.n_el, nh = n_t / 2 + 1;
     double decay = 5e-6, val = 1.0 / (n_t * (1.0 / fs));
     std::mt19937_64 rng(seed ^ 0x72657662ull);
     std::normal_distribution<double> Nn(0.0, 1.0);
@@ -783,13 +785,13 @@ std::vector<double> wedge_reverb(const Setup& S, const std::vector<double>& fban
         r[k] = cd(re, im) * pr.spectrum(fband[k]);
     }
     int k0 = (int)std::nearbyint(fband[0] / val);
-    std::vector<double> out((size_t)N * N * n_t), tij((size_t)N * N);
-    for (int i = 0; i < N; ++i)
+    std::vector<double> out((size_t)A * N * n_t), tij((size_t)A * N);
+    for (int i = 0; i < A; ++i)
         for (int j = 0; j < N; ++j) {
-            V2 a = pr.element(i), b = pr.element(j);
+            V2 a = tx.element(i), b = pr.element(j);
             tij[(size_t)i * N + j] = std::hypot(a.x - b.x, a.z + b.z) / S.wedge.cl;
         }
-    parallel_for((int64_t)N * N, [&](int64_t q0, int64_t q1) {
+    parallel_for((int64_t)A * N, [&](int64_t q0, int64_t q1) {
         std::vector<cd> Z(n_t);
         for (int64_t q = q0; q < q1; ++q) {
             std::fill(Z.begin(), Z.end(), cd(0));
@@ -813,7 +815,7 @@ std::vector<double> wedge_reverb(const Setup& S, const std::vector<double>& fban
     m /= (double)out.size();
     for (double x : out) v += (x - m) * (x - m);
     double sd = std::sqrt(v / (double)out.size()) + 1e-300;
-    for (int64_t q = 0; q < (int64_t)N * N; ++q)
+    for (int64_t q = 0; q < (int64_t)A * N; ++q)
         for (int s = 0; s < n_t; ++s) {
             double dt = t0 + s / fs - tij[(size_t)q];
             double& o = out[(size_t)q * n_t + s];
@@ -825,9 +827,9 @@ std::vector<double> wedge_reverb(const Setup& S, const std::vector<double>& fban
 // 频域 → 时域：spec[band] = conj(X·S(f))，irfft。两路实信号拼成一次复 IFFT（z = x1 + i·x2）。
 // 全库唯一的共轭出口：S 为复数（标定谱）时也只在这里乘一次、共轭一次
 template <class S>
-void to_time(const cd* X, int N, const std::vector<S>& spec, int k0, int n_t, double* rf, cd* analytic_spec, CancelFlag cancel) {
+void to_time(const cd* X, int64_t C, const std::vector<S>& spec, int k0, int n_t, double* rf, cd* analytic_spec, CancelFlag cancel) {
     size_t nF = spec.size();
-    int64_t C = (int64_t)N * N, nh = n_t / 2 + 1;
+    int64_t nh = n_t / 2 + 1;
     parallel_for((C + 1) / 2, [&](int64_t p0, int64_t p1) {
         std::vector<cd> Z(n_t);
         for (int64_t p = p0; p < p1; ++p) {
@@ -863,7 +865,7 @@ void to_time(const cd* X, int N, const std::vector<S>& spec, int k0, int n_t, do
         }
     }, cancel);
 }
-template void to_time(const cd*, int, const std::vector<double>&, int, int, double*, cd*, CancelFlag);
-template void to_time(const cd*, int, const std::vector<cd>&, int, int, double*, cd*, CancelFlag);
+template void to_time(const cd*, int64_t, const std::vector<double>&, int, int, double*, cd*, CancelFlag);
+template void to_time(const cd*, int64_t, const std::vector<cd>&, int, int, double*, cd*, CancelFlag);
 
 }  // namespace undt

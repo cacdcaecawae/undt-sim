@@ -20,6 +20,7 @@ import scipy.fft as sfft
 from . import _kernels as _k
 from .physics import (contact_directivity, element_fields, elevation_factor, elevation_noise_factor, elevation_point,
                       fermat_bounce, oop_distance, r_free_matrix, t_fluid_solid, travel_time)
+from .probe import tx_shots, tx_sources
 from .scatter import Crack, PolylineCrack, _Piece
 
 
@@ -152,14 +153,16 @@ def _backwall(probe, wedge, part, T, f, mode, roughness=0.0, combos=None):
     return X
 
 
-def _wedge_reverb(probe, wedge, f_all, band, spec, fs, n_t, t0, decay, rng):
+def _wedge_reverb(probe, wedge, f_all, band, spec, fs, n_t, t0, decay, rng, src=None):
     """楔块近表面残余混响杂波 (N, N, n_t)，起始 rms 为 1。一条带限（探头频谱）随机波形 r(t)，各收发对按楔块界面镜面回波的
     到达时刻 t_ij = |e_i − e_j*| / c_wedge 平移（e_j* 为阵元 j 关于 z=0 的镜像）：c_ij(t) = r(t − t_ij)·exp(−(t − t_ij)/decay)，t ≥ t_ij。
     所有收发对共用同一 r：杂波像真机的楔块多次反射一样在阵列上相干，成像后在近表面聚成随深度衰减的条带，而不会被叠加平均掉
     （各对独立的噪声成像后会低 ~20 dB）。t_ij 对称，所以严格互易。
+    src：发射点 (A, 2)（CTFM 每次发射的孔径中心，probe.tx_sources），None = 阵元；结果 (A, N, n_t)，每次发射一份混响。
     shortcut: 经验杂波模型，不是楔块几何内多次反射的确定性计算；要和真机对上，按实测楔块回波调 level / decay。"""
     el = probe.elements()
-    t_ij = np.hypot(el[:, None, 0] - el[None, :, 0], el[:, None, 1] + el[None, :, 1]) / wedge.cl
+    s = el if src is None else src
+    t_ij = np.hypot(s[:, None, 0] - el[None, :, 0], s[:, None, 1] + el[None, :, 1]) / wedge.cl
     f = f_all[band]
     r = (rng.standard_normal(len(f)) + 1j * rng.standard_normal(len(f))) * np.abs(spec)
     Z = np.zeros((*t_ij.shape, len(f_all)), complex)
@@ -326,7 +329,7 @@ def _band(probe, f_all):
 def simulate_fmc(probe, wedge, part, T, flaws, mode="T", fs=25e6, n_t=2560,
                  grains=None, snr_db=None, seed=0, t0=0.0, views=None, exact_grains=False,
                  include_backwall=False, roughness=0.0, wedge_reverb_db=None, reverb_decay=5e-6, cache=None,
-                 noise_rms=None, y=0.0, grain_step=0.5e-3):
+                 noise_rms=None, y=0.0, grain_step=0.5e-3, tx=None):
     """返回实信号 FMC，形状 (N_tx, N_rx, n_t)，第 k 个采样的时刻为 t0 + k/fs。
 
     T=None：只算直射视图（不含底面反射）。
@@ -344,6 +347,8 @@ def simulate_fmc(probe, wedge, part, T, flaws, mode="T", fs=25e6, n_t=2560,
     snr_db: 电子噪声，高斯白噪声，相对 FMC 峰值（含上面各项之后）。noise_rms：电子噪声的绝对 rms（与 rf 同单位，不随峰值变）。
     cache: 可选 dict，跨调用缓存晶粒快速版的相对探头网格表（交互拖动探头时用，见 _grains_fast）。
     grain_step: 晶粒快速版插值表的网格间距（_grains_fast 的 h，进表的缓存键）；大范围粗网格成像时放大到 1 mm 省内存。
+    tx: CTFM 发射计划 (first, count, step)（probe.tx_shots），None = 单阵元全矩阵。模型是线性的：第 a 次发射的信号 = 组内各阵元单发的
+        FMC 行之和（谱 S(f) 仍按每个收发对乘一次，求和在共轭出口之前），返回 (A, N_rx, n_t)；混响、电子噪声在求和之后按每次发射加一次。
     """
     rng = np.random.default_rng(seed)
     f_all = np.fft.rfftfreq(n_t, 1 / fs)
@@ -430,22 +435,35 @@ def simulate_fmc(probe, wedge, part, T, flaws, mode="T", fs=25e6, n_t=2560,
             X = X + cache[key]
     X = X * probe.spectrum(f)[:, None, None] * np.exp(-2j * np.pi * f * t0)[:, None, None]
     n = probe.n_el
-    spec = np.zeros((len(f_all), n, n), complex)
+    if tx is not None:                                 # 没有任何回波时 X 是 (F, 1, 1)，先铺成方阵再分组
+        X = tx_sum(np.broadcast_to(X, (len(f), n, n)), tx, 1)
+    spec = np.zeros((len(f_all), n if tx is None else X.shape[1], n), complex)
     spec[band] = np.conj(X)  # e^{-iωt} 约定 → numpy FFT 的 e^{+iωt} 约定
     rf = sfft.irfft(spec, n=n_t, axis=0, workers=-1).transpose(1, 2, 0)
-    return _clutter(rf, probe, wedge, fs, t0, rng, wedge_reverb_db, reverb_decay, snr_db, noise_rms)
+    return _clutter(rf, probe, wedge, fs, t0, rng, wedge_reverb_db, reverb_decay, snr_db, noise_rms, tx)
 
 
-def _clutter(rf, probe, wedge, fs, t0, rng, reverb_db=None, decay=5e-6, snr_db=None, noise_rms=None):
+def tx_sum(x, tx, axis=0):
+    """CTFM：沿发射轴 axis 把第 a 组（first + a·step 起 count 个阵元）的单发行加起来 → 发射轴长 A（probe.tx_shots）。线性模型下这就是
+    count 个阵元同时发（延时 0）的信号。噪声、混响不能这样加（32 行各带一份噪声加起来噪底高 √32 倍），由 _clutter 按每次发射加一次。"""
+    first, count, step = tx
+    A = tx_shots(x.shape[axis], tx)
+    x = np.moveaxis(x, axis, 0)
+    return np.moveaxis(np.stack([x[s:s + count].sum(0) for s in range(first, first + A * step, step)]), 0, axis)
+
+
+def _clutter(rf, probe, wedge, fs, t0, rng, reverb_db=None, decay=5e-6, snr_db=None, noise_rms=None, tx=None):
     """确定性 FMC rf 上加楔块混响（起始 rms = rf 峰值 × 10^(reverb_db/20)）与电子噪声：snr_db 相对加混响后的峰值，
-    noise_rms 为固定的绝对 rms（开底面、放强缺陷时噪底不变）。引擎先取确定性 FMC 的峰值（fmc_peak）再调它。"""
+    noise_rms 为固定的绝对 rms（开底面、放强缺陷时噪底不变）。引擎先取确定性 FMC 的峰值（fmc_peak）再调它。
+    tx：CTFM 发射计划（rf 已是 (A, N, n_t) 的每次发射数据）：混响的发射点取孔径中心（probe.tx_sources），噪声逐样点照加——都是每次发射一份。"""
     n_t = rf.shape[-1]
     if reverb_db is not None:
         if wedge is None:
             raise ValueError("楔块混响杂波需要楔块")
         f_all = np.fft.rfftfreq(n_t, 1 / fs)
         band = _band(probe, f_all)
-        rf = rf + _wedge_reverb(probe, wedge, f_all, band, probe.spectrum(f_all[band]), fs, n_t, t0, decay, rng) \
+        src = None if tx is None else tx_sources(probe, tx).elements()
+        rf = rf + _wedge_reverb(probe, wedge, f_all, band, probe.spectrum(f_all[band]), fs, n_t, t0, decay, rng, src) \
             * np.abs(rf).max() * 10 ** (reverb_db / 20)
     if snr_db is not None:
         rf = rf + rng.standard_normal(rf.shape) * np.abs(rf).max() * 10 ** (-snr_db / 20)

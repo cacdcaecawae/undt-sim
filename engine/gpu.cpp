@@ -296,14 +296,16 @@ TI_END:
 // e^{iθx} = E_tx,i·E_rx,j 可分离。0 ≤ x ≤ n − 1 才取；精确命中末样点 x = n − 1 时 i0 夹到 n − 2、fr = 1，取到 b_{n−1}（同 CPU）。
 // mode 0：Σ_ij；mode 1：同一张表，Σ_{i ≤ j}(b_ij + b_ji)（i = j 只取 b_ii；两路 float 相加与 CPU 合并迹逐位相同）；
 // mode 2：另累加 b_ji 的那一份，输出 max(|Σ b_ij|, |Σ b_ji|)。内层 j 循环 float 累加，外层 i 循环 double 累加。
+// 外层 i 走 A 行发射（CTFM 是发射次数，迹 b_ij 在 (i·N + j)·n；非 CTFM 时 A = N，与加这个参数之前逐位相同）；mode 1、2 要 A = N。
 const char* PTX_DAS = R"PTX(
 .visible .entry undt_das(
-    .param .u64 da_b,           // float2[N·N·n] 基带迹
-    .param .u64 da_tx,          // double[N·P] 发射走时（采样数）
-    .param .u64 da_ex,          // float2[N·P] e^{iθ·tx}
+    .param .u64 da_b,           // float2[A·N·n] 基带迹
+    .param .u64 da_tx,          // double[A·P] 发射走时（采样数）
+    .param .u64 da_ex,          // float2[A·P] e^{iθ·tx}
     .param .u64 da_rx,          // double[N·P] 接收走时
     .param .u64 da_er,          // float2[N·P] e^{iθ·rx}
     .param .u64 da_out,         // float[P] |Σ|
+    .param .u32 da_A,           // 发射行数
     .param .u32 da_N,
     .param .u32 da_n,
     .param .u32 da_P,
@@ -325,6 +327,7 @@ const char* PTX_DAS = R"PTX(
     setp.ge.u32     %p1, %r1, %r4;
     @%p1 bra        DA_END;
     ld.param.u32    %r5, [da_N];                // %r5 = N
+    ld.param.u32    %r17, [da_A];               // %r17 = A
     ld.param.u32    %r6, [da_n];                // %r6 = n（采样点数）
     ld.param.u32    %r7, [da_mode];
     setp.eq.u32     %p2, %r7, 1;                // %p2 = mode 1
@@ -449,7 +452,7 @@ DA_JEND:
     add.rn.f64      %fd5, %fd5, %fd14;
 DA_INEXT:
     add.u32         %r10, %r10, 1;
-    setp.lt.u32     %p9, %r10, %r5;
+    setp.lt.u32     %p9, %r10, %r17;            // i < A
     @%p9 bra        DA_I;
     mul.rn.f64      %fd16, %fd2, %fd2;
     fma.rn.f64      %fd16, %fd3, %fd3, %fd16;
@@ -951,7 +954,7 @@ const size_t U32_MAX = 0xFFFFFFFFull;
 static_assert(sizeof(device::Scatter) == 152 && sizeof(device::Kirch) == 80 && sizeof(device::Series) == 24, "PTX 参数布局");
 
 struct Gpu {
-    DevBuf bb, px, pz, out, ex, ez, gx, gz, ts[6], e[6], ta, bp, w, tw, wk, bins, pairs, sout;
+    DevBuf bb, px, pz, out, ex, ez, gx, gz, ts[12], e[12], ta, bp, w, tw, wk, bins, pairs, sout;   // CTFM 多视图：6 条声路 × 发射点 / 阵元两套表
     std::vector<std::pair<uint64_t, DevBuf>> tabs;   // 走时表的显存副本（按 TauTab 的 id，最近用的在后，最多 16 张）
     DevBuf X, V, R, f, sk, G, dG, ei, es, Ea, Eb, coeff, pre, psi, chi, orders, tips, ptd, d2;
     device::Scatter scatter{};
@@ -1085,11 +1088,11 @@ static DevBuf* dev_find(Gpu& g, uint64_t id) {
     return nullptr;
 }
 
-void gpu_keep_tab(Gpu& g, const GpuTab& t, int N) {
+void gpu_keep_tab(Gpu& g, const GpuTab& t) {
     current();
     if (dev_find(g, t.id)) return;
     DevBuf b;
-    size_t bytes = (size_t)N * t.Pg * 8;
+    size_t bytes = (size_t)t.n * t.Pg * 8;
     b.need(bytes);
     b.put(t.tt, bytes);
     if (g.tabs.size() >= 16) g.tabs.erase(g.tabs.begin());
@@ -1130,7 +1133,7 @@ void gpu_tau_table(Gpu& g, uint64_t id, const std::vector<V2>& el, const std::ve
     g.tabs.emplace_back(id, std::move(tab));
 }
 
-void gpu_das(Gpu& g, const cf* bb, uint64_t gen, int N, int n, double fs, double th, double s0, const GpuTab* tabs, int ntab, double xc,
+void gpu_das(Gpu& g, const cf* bb, uint64_t gen, int A, int N, int n, double fs, double th, double s0, const GpuTab* tabs, int ntab,
              const std::vector<V2>& pts, const GpuView* views, int nv, float* out, CancelFlag cancel) {
 #ifdef UNDT_TEST_HOOKS
     // 测试用：环境变量 UNDT_GPU_FAULT 存在时模拟显卡出错，检查引擎整帧改用 CPU 的回退（tests/test_native_parity.py）
@@ -1138,7 +1141,8 @@ void gpu_das(Gpu& g, const cf* bb, uint64_t gen, int N, int n, double fs, double
 #endif
     current();
     Driver& d = drv();
-    size_t P = pts.size(), nb = (size_t)N * N * n;
+    if (ntab > 12) throw GpuError("内部错误：一次 DAS 至多 12 张走时表");
+    size_t P = pts.size(), nb = (size_t)A * N * n;
     if (nb + n >= U32_MAX) throw GpuError("FMC 太大（" + std::to_string(nb) + " 个采样）");
     if (g.bb_gen != gen) {                   // 每帧 FMC 变了才传一次（所有视图共用）
         g.bb_gen = 0;
@@ -1152,30 +1156,31 @@ void gpu_das(Gpu& g, const cf* bb, uint64_t gen, int N, int n, double fs, double
     g.px.put(x.data(), P * 8);
     g.pz.need(P * 8);
     g.pz.put(z.data(), P * 8);
-    CUdeviceptr tp[6] = {};
+    CUdeviceptr tp[12] = {};
     for (int t = 0; t < ntab; ++t) {                 // 表由 gpu_keep_tab 先放进显存（主机上的表可能已被后建的表挤掉，这里不再读它）
         DevBuf* b = dev_find(g, tabs[t].id);
         if (!b) throw GpuError("内部错误：走时表不在显存里");
         tp[t] = b->p;
     }
-    const size_t CH = (size_t)1 << 18;   // 像素分块：每块的走时、相位 N·CH 个，显存与单次核函数时长都有界
+    const size_t CH = (size_t)1 << 18;   // 像素分块：每块的走时、相位 n_表·CH 个，显存与单次核函数时长都有界
     size_t ch = std::min(P, CH);
     if ((size_t)N * ch >= U32_MAX) throw GpuError("像素块太大");
     for (int t = 0; t < ntab; ++t) {
-        g.ts[t].need((size_t)N * ch * 8);
-        g.e[t].need((size_t)N * ch * 8);
+        g.ts[t].need((size_t)tabs[t].n * ch * 8);
+        g.e[t].need((size_t)tabs[t].n * ch * 8);
     }
     g.out.need((size_t)nv * P * 4);
     for (size_t p0 = 0; p0 < P; p0 += CH) {
         check(cancel);
         size_t m = std::min(CH, P - p0);
         for (int t = 0; t < ntab; ++t)
-            launch(d.fInterp, u32((m + 255) / 256), 1, 256, 0, tp[t], g.px.p + p0 * 8, g.pz.p + p0 * 8, g.ts[t].p, g.e[t].p, (uint32_t)N,
-                   u32(m), (uint32_t)tabs[t].ngx, (uint32_t)tabs[t].ngz, xc, tabs[t].gx0, tabs[t].gz0, tabs[t].H, fs, th);
+            launch(d.fInterp, u32((m + 255) / 256), 1, 256, 0, tp[t], g.px.p + p0 * 8, g.pz.p + p0 * 8, g.ts[t].p, g.e[t].p,
+                   (uint32_t)tabs[t].n, u32(m), (uint32_t)tabs[t].ngx, (uint32_t)tabs[t].ngz, tabs[t].xc, tabs[t].gx0, tabs[t].gz0,
+                   tabs[t].H, fs, th);
         for (int v = 0; v < nv; ++v) {
             int a = views[v].tx, b = views[v].rx;
             launch(d.fDas, u32((m + 127) / 128), 1, 128, 0, g.bb.p, g.ts[a].p, g.e[a].p, g.ts[b].p, g.e[b].p,
-                   g.out.p + ((size_t)v * P + p0) * 4, (uint32_t)N, (uint32_t)n, u32(m), (uint32_t)views[v].mode, s0);
+                   g.out.p + ((size_t)v * P + p0) * 4, (uint32_t)A, (uint32_t)N, (uint32_t)n, u32(m), (uint32_t)views[v].mode, s0);
         }
     }
     g.out.get(out, (size_t)nv * P * 4);

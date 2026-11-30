@@ -172,7 +172,8 @@ typedef struct undt_result {
     int32_t point_ix, point_iz;
     double fs;                /* 实际采样率 */
     double fmc_peak;          /* 确定性 FMC（缺陷 + 底面 + 散斑，不含混响、噪声）|rf| 最大值 */
-    const double* fmc;        /* n_el × n_el × n_t 行优先的 FMC 实信号（含混响、噪声），对拍用；beam 模式为 NULL */
+    const double* fmc;        /* n_el × n_el × n_t 行优先的 FMC 实信号（含混响、噪声），对拍用；beam 模式为 NULL。
+                                 undt_compute_v5 带 CTFM 发射计划时是 n_shots × n_el × n_t（见文件末 ABI 5） */
     int32_t n_t;
     int32_t n_el;
     double fmc_ms;            /* 本次重算 FMC 的耗时（命中缓存为 0） */
@@ -255,6 +256,27 @@ UNDT_API void UNDT_CALL undt_spectrum_release_v4(undt_spectrum_handle* h);
 UNDT_API int32_t UNDT_CALL undt_compute_v4(undt_ctx* ctx, const undt_job* job, int32_t amplitude_mode,
                                            const undt_spectrum_handle* spectrum, undt_result* out);
 /* x64：undt_spectrum_desc_v4 48 字节，偏移 struct_size 0、kind 4、count 8、flags 12、f_hz 16、re 24、im 32、interp_delay_s 40。 */
+
+/* ---- ABI 5 增量（SPEC §13）：CTFM 分组发射。v3 / v4 的导出与结构体一字节不变；undt_compute_v5 运行时按名字探测 ----
+ * 第 a 次发射（a = 0 … n_shots − 1）从阵元 first + a·step 起同时发 count 个（延时 0），每次收全部 n_el 个；
+ * n_shots = (n_el − first − count) / step + 1（整数除法，同 TPAC PwSetup.Shots），调用方用这个式子自己推。 */
+typedef struct undt_tx_plan_v5 {
+    int32_t struct_size;   /* sizeof = 16 */
+    int32_t first;         /* 第一次发射的起始阵元（0 起，相对 probe） */
+    int32_t count;         /* 每次同时发几个（延时 0，1..64） */
+    int32_t step;          /* 下一次往后挪几个（≥ 1） */
+} undt_tx_plan_v5;
+/* 同 undt_compute_v4（幅值模式、复谱句柄、参数校验、取消、GPU 出错整帧改 CPU、result 指针有效期都相同），另给发射计划：
+ *   tx = NULL 或 {first 0, count 1, step 1}：与 undt_compute_v4 逐位相同（amplitude_mode = 0 且 spectrum = NULL 时即 undt_compute）；
+ *   其余计划（CTFM）：只用于 UNDT_MODE_TFM / UNDT_MODE_MULTIVIEW（含 want_views），SSCAN / BEAM 报错，不静默退回。
+ *     校验：struct_size = 16、0 ≤ first、1 ≤ count ≤ min(64, n_el)、step ≥ 1、first + count ≤ n_el（至少发一次）。
+ *     out->fmc 为 n_shots × n_el × n_t 行优先（发射次序在最外层）的每次发射数据，out->n_el 不变；fmc_peak 是分组求和后确定性数据的峰。
+ *     电子噪声、楔块混响按每次发射加一次（不是组内 count 份相加）；标定模式的 S_cal 仍是每个收发对乘一次（在求和之前）。
+ *     成像把每次发射当成孔径中心（阵元面上）的点源；多视图非对角视图两个方向各成一幅取大。
+ *     CTFM 没有 A 扫：has_ascan 照收、不报错，n_ascan = 0，ascan_rf / ascan_env / ray_t = NULL，angle 为 NaN。 */
+UNDT_API int32_t UNDT_CALL undt_compute_v5(undt_ctx* ctx, const undt_job* job, int32_t amplitude_mode,
+                                           const undt_spectrum_handle* spectrum, const undt_tx_plan_v5* tx, undt_result* out);
+/* x64：undt_tx_plan_v5 16 字节，偏移 struct_size 0、first 4、count 8、step 12。 */
 
 #ifdef __cplusplus
 }

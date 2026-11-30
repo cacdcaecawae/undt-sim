@@ -19,7 +19,7 @@ from .forward import _bilinear, _clutter, cache_key, simulate_fmc, split_flaw
 from .imaging import ascan, sscan, sscan_grid, tfm, tfm_views, tof, tof_path
 from .materials import MATERIALS, SPECKLE, TYPICAL_SPECKLE, Material, section_grains
 from .physics import beam_field, beam_pulse, exit_point, fermat_bounce, focal_law, oop_distance, travel_time
-from .probe import CalibratedProbe, WedgeArray
+from .probe import CalibratedProbe, WedgeArray, tx_shots, tx_sources
 from .scatter import SDH, Crack, DiscFBH, Hole, Notch, PolygonFlaw, PolylineCrack, Pore
 
 EXTRUDED = {"sdh": SDH, "hole": Hole, "crack": Crack, "polyline": PolylineCrack, "notch": Notch, "polygon": PolygonFlaw}
@@ -74,7 +74,7 @@ def _material(spec, what):
 
 
 JOB_KEYS = {"id", "mode", "display", "probe", "wedge", "part", "wave", "all_modes", "backwall", "wedge_reverb_db", "noise_rms",
-            "fs", "t0", "flaws", "grid", "sscan", "ascan_angle", "point", "time", "out_dir", "views", "amplitude_mode", "spectrum"}
+            "fs", "t0", "flaws", "grid", "sscan", "ascan_angle", "point", "time", "out_dir", "views", "amplitude_mode", "spectrum", "tx"}
 AMPLITUDE_MODES = ("legacy_virtual_ref", "calibrated_linear_rf")   # C ABI 4 的 UNDT_AMP_*（SPEC §12）
 SUB_KEYS = {"part": {"material", "T", "roughness", "speckle", "weld"}, "grid": {"x", "z", "step"},
             "sscan": {"angles", "focus_depth"}}
@@ -115,6 +115,23 @@ def _cal_spectrum(spec):
     if not (f[0] >= 0 and np.all(np.diff(f) > 0)):
         raise ValueError("spectrum.f_hz 须 ≥ 0 且严格递增")
     return f, re + 1j * im, float(spec["interp_delay_s"])
+
+
+def _tx_plan(job, n_el, mode):
+    """作业的 CTFM 发射计划 tx = {first, count, step} → (first, count, step)（规则同 C ABI 的 undt_compute_v5，SPEC §13）。
+    不给或 {0, 1, 1}（单阵元全矩阵）→ None，与不带 tx 逐位相同；别的计划只用于 tfm / multiview_tfm，不静默退回。"""
+    if "tx" not in job:
+        return None
+    t = job["tx"]
+    if not isinstance(t, dict) or set(t) != {"first", "count", "step"}:
+        raise ValueError("tx 须为 {first, count, step}")
+    plan = (t["first"], t["count"], t["step"])
+    tx_shots(n_el, plan)
+    if plan == (0, 1, 1):
+        return None
+    if mode not in ("tfm", "multiview_tfm"):
+        raise ValueError("CTFM 发射计划只用于 tfm / multiview_tfm（扇扫、声场按聚焦法则发射，没有分组发射）")
+    return plan
 
 
 def _kw(cls, spec, what, drop=()):
@@ -343,6 +360,7 @@ class Engine:
         T = float(partj["T"])
         if not (T > 0 and 1 <= probe.n_el <= 128 and probe.f0 > 0 and probe.bw > 0):
             raise ValueError("part.T 须 > 0，probe.n_el 须在 1..128，probe.f0、probe.bw 须 > 0")
+        tx = _tx_plan(job, probe.n_el, mode)
         wave = job.get("wave", "T")
         if wave not in ("L", "T") or (wedge is None and wave != "L"):
             raise ValueError("wave 须为 'L' 或 'T'（接触式只支持 'L'）")
@@ -420,7 +438,7 @@ class Engine:
         t0, n_t = window_points(probe, wedge, part, T, wave, fs, sig, f_hi, xg, zg, flaws, views, combos, grain_z,
                                 law_angles, depth, float(job.get("t0", 0.0)), y, reverb is not None)
         g_step = max(0.5e-3, min(step, 1e-3))                  # 晶粒插值表步长：粗网格的大范围成像放大到 1 mm，表的内存为 1/4
-        fkey = cache_key((geo, T, fs, t0, n_t, flaws, eta, grain_z, g_step, all_modes, combos, rough, reverb, noise, y, xg[0], xg[-1]))
+        fkey = cache_key((geo, T, fs, t0, n_t, flaws, eta, grain_z, g_step, all_modes, combos, rough, reverb, noise, y, xg[0], xg[-1], tx))
         t_fmc = 0.0
         if self._fmc[0] != fkey:
             start_fmc = time.perf_counter()
@@ -429,10 +447,10 @@ class Engine:
             if len(self._grains) > 8:
                 self._grains.clear()
             rf = simulate_fmc(probe, wedge, part, T, flaws, wave, fs, n_t, grains=grains, t0=t0, views=views,
-                              include_backwall=combos, roughness=rough, cache=self._grains, y=y, grain_step=g_step)
-            self._fmc_peak = float(np.abs(rf).max())              # 确定性 FMC（缺陷 + 底面 + 散斑）的峰值，混响按它定起始电平
+                              include_backwall=combos, roughness=rough, cache=self._grains, y=y, grain_step=g_step, tx=tx)
+            self._fmc_peak = float(np.abs(rf).max())              # 确定性 FMC（缺陷 + 底面 + 散斑；CTFM 是分组求和后的）的峰值，混响按它定起始电平
             rf = _clutter(rf, probe, wedge, fs, t0, np.random.default_rng(int(round(y * 1e4)) & 0x7FFFFFFF), reverb,
-                          noise_rms=noise)
+                          noise_rms=noise, tx=tx)
             self._fmc = (fkey, rf)
             t_fmc = time.perf_counter() - start_fmc
         rf = self._fmc[1]
@@ -447,17 +465,25 @@ class Engine:
             img = sscan_grid(s, angles, Zs[0], probe, wedge, part, xg, zg, wave)
             res["angles"] = angles
         elif mode == "tfm":                                   # 展开坐标上的直线走时：z ≤ T 直射，z > T 即经底面的二次波
-            img = tfm(rf, fs, self._tau(probe, wedge, part, wave, None, np.c_[X.ravel(), Z.ravel()], H), t0=t0).reshape(X.shape)
+            pts = np.c_[X.ravel(), Z.ravel()]
+            tau = self._tau(probe, wedge, part, wave, None, pts, H)
+            if tx is None:
+                img = tfm(rf, fs, tau, t0=t0).reshape(X.shape)
+            else:                                             # CTFM：发射腿从孔径中心的点源算（SPEC §13），接收腿照旧
+                img = tfm(rf, fs, self._tau(tx_sources(probe, tx), wedge, part, wave, None, pts, H), t0=t0, tau_rx=tau).reshape(X.shape)
         else:
             real = Z <= T
             if not real.any():
                 raise ValueError("multiview_tfm 只在真实深度 z ≤ T 成像，grid.z 与之没有交集")
             pts = np.c_[X[real], Z[real]]
-            legs = {p: self._tau(probe, wedge, part, p, T, pts, H) for p in dict.fromkeys(p for v in selected for p in v)}
+            used = list(dict.fromkeys(p for v in selected for p in v))
+            legs = {p: self._tau(probe, wedge, part, p, T, pts, H) for p in used}
+            src = legs if tx is None else {p: self._tau(tx_sources(probe, tx), wedge, part, p, T, pts, H) for p in used}
             img = np.full(X.shape, np.nan)
-            img[real] = np.maximum.reduce(tfm_views(rf, fs, [(legs[a], legs[b]) for a, b in selected], t0=t0))
+            # selected 里互易对 (a, b)、(b, a) 都在：CTFM 两个方向的像不同（发射腿是点源），逐像素取大，同电子噪声下的规则（SPEC §8）
+            img[real] = np.maximum.reduce(tfm_views(rf, fs, [(src[a], legs[b]) for a, b in selected], t0=t0))
         res.update(image=img, kind="envelope")
-        if "ascan_angle" in job:
+        if "ascan_angle" in job and tx is None:              # CTFM 没有 A 扫：发射不能按聚焦法则合成（SPEC §13）
             ang = float(job["ascan_angle"])
             t, a = ascan(rf, fs, probe, wedge, part, ang, wave, depth, t0)
             # 这条声线上各深度（图像的 z 轴，展开坐标）对应的 A 扫时刻，取法和 sscan 逐点取样相同：2·min_i(δ_i + τ_i)。
