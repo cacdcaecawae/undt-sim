@@ -2699,7 +2699,12 @@ class UiSmokeTest
                     Check(w.S.Count("tgt-bw") == 1, "#18 没点「下一次耦合」的重采不算新的耦合：" + w.S.Count("tgt-bw"));
                 }
             }
-            for (int k = 0; k < 3; k++) await Step(w.GrabBackground, "母材位置");
+            for (int k = 0; k < 3; k++)
+            {
+                await Step(w.GrabBackground, "母材位置");
+                // 采完自动换到下一处：A 扫留着刚采的那条（以前清空，真机一帧 99 MB 要几秒才刷出来，像是坏了），标题写第几处
+                if (k == 0 && files == null) Check(w.Scope.Trace != null && w.Scope.Caption.StartsWith("母材第 2 处"), "采完第 1 处换到第 2 处：A 扫留着、标题写第 2 处：" + w.Scope.Caption);
+            }
             if (files == null)
             {
                 int before = w.S.Count("bg");

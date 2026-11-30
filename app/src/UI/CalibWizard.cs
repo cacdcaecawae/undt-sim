@@ -2439,7 +2439,7 @@ namespace UndtSim
 
         Task AimTarget() { return bgMode ? AimBackground(bgSel) : AimBackwall(); }
 
-        Task AimBackwall() { bgMode = false; return Aim(null, S.TargetT, tgtGain.Value, "target", double.NaN, S.TargetSide, bwMount); }
+        Task AimBackwall() { bgMode = false; Scope.Caption = "目标件底面 T = " + Mm(S.TargetT); return Aim(null, S.TargetT, tgtGain.Value, "target", double.NaN, S.TargetSide, bwMount); }
 
         internal async Task GrabTargetBackwall()
         {
@@ -2458,8 +2458,9 @@ namespace UndtSim
         /// <summary>目标件底波的重耦合要显式确认（#18）：点了才进下一次，重采同一次不会多出一组。</summary>
         internal Task NextBwMount() { if (HasAt("tgt-bw", bwMount) && bwMount < 2) bwMount++; return Task.CompletedTask; }
 
-        /// <summary>第 k 处母材：圆柱件（给了侧壁距）在半径 27.5 mm 的中圈上等分，平板件横向每 30 mm 一处；窗和门盖住背景框的深度范围。</summary>
-        async Task AimBackground(int k)
+        /// <summary>第 k 处母材：圆柱件（给了侧壁距）在半径 27.5 mm 的中圈上等分，平板件横向每 30 mm 一处；窗和门盖住背景框的深度范围。
+        /// keep：采完一处自动换到下一处时留着刚采的那条 A 扫（各处的窗、门一样），等实时预览刷新——以前清空，一帧 99 MB 要几秒，像是 A 扫坏了（td-test-2）。</summary>
+        async Task AimBackground(int k, bool keep = false)
         {
             bgMode = true;
             int n = (int)bgN.Value;
@@ -2468,7 +2469,9 @@ namespace UndtSim
             double[] g = S.BackgroundGate(S.RoiZ0, S.RoiZ1);
             double[] w = await WindowT(g[0], g[1], "背景框（全孔径，到 " + Theme.Num(g[1] * 1e6, "0.0") + " µs）");   // 连采：按需开窗
             target = new Dictionary<string, object> { { "gain_analog_db", bgGain.Value }, { "start_s", w[0] }, { "range_s", w[1] }, { "mock", Place("target", x, y, 100 + k) }, { "gate_s", g } };
-            Scope.Clear();
+            if (keep) { Scope.Guard = double.NaN; Scope.Extra.Clear(); Scope.Draggable = false; }
+            else Scope.Clear();
+            Scope.Caption = "母材第 " + (k + 1) + " 处 · 背景框 " + Theme.Num(S.RoiZ0, "0.#") + "–" + Theme.Num(S.RoiZ1, "0.#") + " mm（单道）";
             Scope.GateFrom = g[0]; Scope.GateTo = g[1];
         }
 
@@ -2484,7 +2487,7 @@ namespace UndtSim
             int nxt = Enumerable.Range(0, (int)bgN.Value).Select(i => (k + 1 + i) % (int)bgN.Value).Where(i => !BgGot(i)).DefaultIfEmpty(k).First();
             bgSel = nxt;
             Say("母材第 " + (k + 1) + " 处已采", Theme.Green);
-            if (!Import && nxt != k) await AimBackground(nxt);
+            if (!Import && nxt != k) await AimBackground(nxt, true);
         }
 
         // ---------------- 第 4 步：留出盲测、求解、体检单 ----------------
