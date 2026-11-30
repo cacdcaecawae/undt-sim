@@ -956,7 +956,7 @@ namespace UndtSim
             target = null;
             ShowWindow();
             Scope.Clear();
-            Scope.Caption = k == 0 ? "体检回波：体检样件的底面（可拖门）" : "";
+            Scope.Caption = k == 0 ? QcCaption : "";
             LClip.Set(0, "门内不削波"); LLevel.Set(0, "幅值 20–80 %"); LArrive.Set(0, "到时差 < 1 %（提示）");   // 上一步留下的读数不带过来
             // 探头示意只有一个：第 ① 步在「系统体检」卡片顶上，第 ② 步在「当前试块」卡片顶上
             WizCard host = k == 0 ? checkCard : k == 1 ? blockCard : null;
@@ -1993,7 +1993,10 @@ namespace UndtSim
         }
 
         /// <summary>对准体检样件的底面（按名义声速 ±10 % 开窗、找、拖过的门照用，见 Aim）。导入模式 Aim 直接返回，门用 NominalGate。</summary>
-        Task AimQc(double gain) { CalBlock b = QcBlock; return Aim(b, b.Height, gain); }
+        Task AimQc(double gain) { CalBlock b = QcBlock; Scope.Caption = QcCaption; return Aim(b, b.Height, gain); }
+
+        // 第 ① 步 A 扫上写的是哪一段：噪底那一窗紧挨着主声脉冲、看单道（以前标题还写「体检回波」，采完噪底像是底波变了样）
+        const string QcCaption = "体检回波：体检样件的底面（可拖门）", NoiseCaption = "噪底：主声脉冲之后的安静段（单道：中间阵元自发自收，可拖门）";
 
         double[] QcImportGate { get { CalBlock b = QcBlock; return NominalGate(b.Height, b.Side); } }
 
@@ -2063,6 +2066,7 @@ namespace UndtSim
                 double[] w = await WindowT(quiet[0], quiet[1], "噪底");
                 target = new Dictionary<string, object> { { "gain_analog_db", g }, { "start_s", w[0] }, { "range_s", w[1] }, { "mock", Place(at) }, { "gate_s", quiet }, { "_key", NoiseKey } };
                 Scope.Clear();
+                Scope.Caption = NoiseCaption;
                 Scope.GateFrom = quiet[0]; Scope.GateTo = quiet[1];
                 Scope.Draggable = true;
             }

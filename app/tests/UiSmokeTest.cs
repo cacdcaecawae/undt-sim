@@ -2554,7 +2554,7 @@ class UiSmokeTest
             {
                 Check(w.Scope.Trace != null && w.Scope.Trace.Length < 1000, "噪底连采按需开窗（不满窗）：" + (w.Scope.Trace == null ? 0 : w.Scope.Trace.Length) + " 点");
                 double[] ng0 = w.S.Acqs.Single(q => q.Purpose == "noise").Gate;
-                Check(Math.Abs(ng0[0] - 2.5e-6) < 1e-12 && Math.Abs(ng0[1] - 4.5e-6) < 1e-12, "噪底默认门 2.5–4.5 µs");
+                Check(Math.Abs(ng0[0] - 2.5e-6) < 1e-12 && Math.Abs(ng0[1] - 4.5e-6) < 1e-12 && w.Scope.Caption.StartsWith("噪底") && !w.Scope.Synth, "噪底默认门 2.5–4.5 µs，A 扫标题写噪底、画单道：" + w.Scope.Caption);
                 // 真机主声脉冲拖得长：在 A 扫上把噪底的门往后拖，再点「原地连采」就按拖的门重采（窗是门前后各 6 µs，看得到主声脉冲）
                 w.Scope.MoveGate(3.5e-6, 5.5e-6);
                 await Step(w.CheckNoise, "噪底（按拖过的门重采）");
