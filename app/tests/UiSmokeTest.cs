@@ -201,13 +201,59 @@ class UiSmokeTest
         await Idle(f);
     }
 
-    // 关窗时布局写进 %LocalAppData%\UndtSim\layout.txt（测试换成临时文件）；下次打开照旧：布局种类、两种布局各自的分隔条比例
+    // 关窗时布局写进 %LocalAppData%\UndtSim\layout.txt（测试换成临时文件）；下次打开照旧：布局种类、两种布局各自的分隔条比例、截面只看成像区
     static void LayoutSaved()
     {
         string text = File.Exists(WeldForm.LayoutPath) ? File.ReadAllText(WeldForm.LayoutPath) : "";
         using (var f = new WeldForm())
-            Check(text.Contains("layout=1") && text.Contains("sideLeft=0.55") && text.Contains("left=") && f.layoutPref == 1 && f.sideLeft == .55 && !f.Stacked,
-                "关窗存布局、下次打开照旧（并排、截面 | 三维 55%）：" + text.Replace("\r\n", " "));
+            Check(text.Contains("layout=1") && text.Contains("sideLeft=0.55") && text.Contains("left=") && text.Contains("areaOnly=0") && f.layoutPref == 1 && f.sideLeft == .55 && !f.Stacked && !f.view.AreaOnly,
+                "关窗存布局、下次打开照旧（并排、截面 | 三维 55%、截面不只看成像区）：" + text.Replace("\r\n", " "));
+    }
+
+    // 截面图放大：滚轮绕鼠标那一点放大（那一点不动、刻度变细）、放大后拖光标照常、空白处拖动平移（不选角、不调内核）、缩回适配就是原来的画面；
+    // 功能区「视图 → 成像区」：适配只包住成像范围（不带楔块），再点回来。截图 ui_weld_zoom.png、ui_weld_area_only.png
+    static async Task ZoomChecks(WeldForm f, string bin, int fr)
+    {
+        WeldView v = f.view;
+        RectangleF fit0 = v.World;
+        double angle = f.setup.Angle;
+        var c = new PointF((float)v.CursorX, (float)v.CursorZ);
+        Point mp = Point.Round(v.S(c.X, c.Y));
+        v.WheelForTest(mp, 4 * 120);
+        PointF under = v.W(mp);
+        Check(v.Zoomed && Math.Abs(v.ZoomFactor - Math.Pow(1.25, 4)) < 0.01 && Math.Abs(under.X - c.X) < 0.2 && Math.Abs(under.Y - c.Y) < 0.2 && v.World.Width < fit0.Width / 2,
+            "滚轮放大 4 格（×" + v.ZoomFactor.ToString("F2") + "）：鼠标下那一点不动 (" + under.X.ToString("F2") + ", " + under.Y.ToString("F2") + ") ≈ (" + c.X.ToString("F2") + ", " + c.Y.ToString("F2") + ")");
+        // 放大后拖光标：照常跟着鼠标
+        v.DragForTest(c, new PointF(c.X + 1, c.Y + 1), 4);
+        double cx = v.CursorX, cz = v.CursorZ;
+        Check(Math.Abs(cx - (c.X + 1)) < 0.2 && Math.Abs(cz - (c.Y + 1)) < 0.2, "放大后拖光标照常：" + cx.ToString("F2") + ", " + cz.ToString("F2"));
+        // 空白处（离开光标的两条线、往画面中间去）按住左键拖 60 像素：画面平移 60 / k mm
+        mp = Point.Round(v.S(v.CursorX, v.CursorZ));
+        Point a = new Point(mp.X + Math.Sign(v.Width / 2 - mp.X) * Theme.Px(40), mp.Y + Math.Sign(v.Height / 2 - mp.Y) * Theme.Px(30));
+        RectangleF w0 = v.World;
+        v.MouseForTest(a, new Point(a.X + Theme.Px(60), a.Y), 6);
+        RectangleF w1 = v.World;
+        double want = -Theme.Px(60) * w0.Width / Math.Max(1, v.Width - Theme.Px(90));
+        Check(w1.Left < w0.Left - 1 && Math.Abs(w1.Width - w0.Width) < 1e-3 && f.setup.Angle == angle && f.frames == fr && !f.engine.Busy,
+            "放大后空白处拖动：画面平移（左边 " + w0.Left.ToString("F1") + " → " + w1.Left.ToString("F1") + " mm，约 " + want.ToString("F1") + "）、不选角、不调内核");
+        Tidy(f, "截面放大");
+        await Task.Delay(300);
+        Shot(f, Path.Combine(bin, "ui_weld_zoom.png"));
+        v.WheelForTest(mp, -40 * 120);
+        RectangleF back = v.World;
+        Check(!v.Zoomed && Math.Abs(back.Left - fit0.Left) < 1e-3 && Math.Abs(back.Right - fit0.Right) < 1e-3 && Math.Abs(back.Top - fit0.Top) < 1e-3 && Math.Abs(back.Bottom - fit0.Bottom) < 1e-3,
+            "缩回去：回到原来的画面（包住成像范围和楔块）");
+        // 功能区「成像区」：适配只包住成像范围（四边留 1 mm）；再点回来
+        f.areaButton.PerformClick();
+        double[] ar = f.setup.Area;
+        RectangleF ao = v.World;
+        Check(v.AreaOnly && f.areaButton.Checked && Math.Abs(ao.Left - (ar[0] - 1)) < 1e-3 && Math.Abs(ao.Right - (ar[1] + 1)) < 1e-3 && Math.Abs(ao.Top - (ar[2] - 1)) < 1e-3 && Math.Abs(ao.Bottom - (ar[3] + 1)) < 1e-3,
+            "视图 → 成像区：截面只包住成像范围 " + ao.Left.ToString("F1") + " ~ " + ao.Right.ToString("F1") + " × " + ao.Top.ToString("F1") + " ~ " + ao.Bottom.ToString("F1") + " mm");
+        Tidy(f, "截面只看成像区");
+        await Task.Delay(300);
+        Shot(f, Path.Combine(bin, "ui_weld_area_only.png"));
+        f.areaButton.PerformClick();
+        Check(!v.AreaOnly && !f.areaButton.Checked && Math.Abs(v.World.Left - fit0.Left) < 1e-3, "再点「成像区」：回到包住成像范围和楔块");
     }
 
     // 双击 UndtSim.exe：没带文件先到启动页（窗口最大化，还没起内核）；命令行给旧 .utweld 直接打开进工作台、记进最近工程；给坏文件停在启动页、原因写在底下
@@ -437,6 +483,7 @@ class UiSmokeTest
         Console.WriteLine("焊缝页拖十字光标：每步 " + per.ToString("F1") + " ms");
         Check(per < 16, "拖光标每步要在一帧（16 ms）以内：" + per.ToString("F1") + " ms");
         Check(Math.Abs(f.ascan.CursorTime - t0) > 0.1 && f.frames == fr && !f.engine.Busy, "拖光标：A 扫时间光标跟着动、不发给引擎");
+        await ZoomChecks(f, bin, fr);
 
         // 剖线页：过光标的横 / 竖剖线就是当前帧图像那一行 / 一列（拖光标时内存里切，不调内核）
         Drawer dw = f.drawer;
@@ -982,7 +1029,7 @@ class UiSmokeTest
         Func<string> open = () => { f.menuButtons[1].PerformClick(); Application.DoEvents(); string s = ticks(); vm.Close(); return s; };
         f.menuButtons[1].PerformClick();
         await Task.Delay(100);
-        Check(vm.Visible && vm.Items.Cast<ToolStripItem>().Where(i => !(i is ToolStripSeparator)).Select(i => i.Text).SequenceEqual(new[] { "模型与属性", "三维视图", "底部面板", "自动（按截面形状）", "并排：截面 | 三维", "三维在上", "恢复默认布局" })
+        Check(vm.Visible && vm.Items.Cast<ToolStripItem>().Where(i => !(i is ToolStripSeparator)).Select(i => i.Text).SequenceEqual(new[] { "模型与属性", "三维视图", "底部面板", "截面只看成像区", "自动（按截面形状）", "并排：截面 | 三维", "三维在上", "恢复默认布局" })
             && ticks() == "✓✓✓" && ((ToolStripMenuItem)Item(vm, "自动（按截面形状）")).Checked, "视图 ▾：模型与属性 / 三维视图 / 底部面板（都开着、都勾上）+ 布局（勾着自动）+ 恢复默认布局：" + ticks());
         ShotMenu(f, vm, f.menuButtons[1], Path.Combine(bin, "ui_weld_menu_view.png"), true);
         vm.Close();

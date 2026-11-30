@@ -4,6 +4,7 @@
 // 右边一条竖色标（导出图片也带着）：dB 刻度、色窗上下两个拖柄（拖柄 / 平移 / 滚轮 / 双击复位，工作台重画，不调内核），射频是只读的 −1 ~ +1 色带。
 // 操作：单击工件里一点 = 选过那点的折射角（重算；只在 S 扫、声场，和主声线一起）；按住楔块左右拖 = 挪探头（每动一下都发给内核，内核只算最新一帧）；
 //       拖十字光标看读数（只在界面这边动，不重算，和下面的 A 扫时间光标联动）。光标靠拖线，不是点哪跳哪。
+//       滚轮绕鼠标那一点放大 / 缩小（缩回适配就是原来的画面），放大后空白处按住左键或任意处按住中键拖动平移；「只看成像区」时适配只包住成像范围。
 using System;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -30,6 +31,15 @@ namespace UndtSim
         RectangleF? hold;                                         // 拖楔块时冻住画面范围：范围跟着楔块变，鼠标 → 世界坐标就边拖边变（楔块越拖越快）；松手再重排
         bool dragCX, dragCZ;                                      // 正在拖光标的竖线 / 横线
         Point down = new Point(-1, -1);
+        // 放大：滚轮绕鼠标那一点缩放，放大后在空白处按住左键（或任意处按住中键）拖动平移，缩回到适配就回到原来的画面。
+        // zoomK = 每 mm 多少像素（NaN = 适配），zoomC = 画面中心（mm）；只对放大时的那个工程有效（换工程回到适配，同一工程改参数不动）
+        double zoomK = double.NaN;
+        PointF zoomC, panC;
+        WeldSetup zoomOf;
+        Point panFrom = new Point(-1, -1);
+        bool panning;
+        /// <summary>只看成像区：适配时画面只包住成像范围（不管楔块在哪）；关着时包住成像范围和楔块。</summary>
+        public bool AreaOnly;
         public event Action<double> AngleClicked, ProbeMoved;
         public event Action ProbeReleased, CursorMoved;
         static readonly Color Dark = Color.FromArgb(0x1C, 0x1C, 0x1E), Part = Color.FromArgb(0x2A, 0x2A, 0x2E), Geo = Color.FromArgb(0xD8, 0xD8, 0xDE),
@@ -112,16 +122,63 @@ namespace UndtSim
         // ---------------- 坐标 ----------------
 
         const int Left0 = 30, Bottom0 = 24, Top0 = 6, Right0 = 8;   // 刻度留边（Px 之前）
-        /// <summary>画的范围（mm）：包住成像范围（Setup.Area，和内核网格、三维截面贴图同一个）和楔块 / 探头（楔块外留 4 mm）。</summary>
+        /// <summary>画的范围（mm）：放大时是放大的那一块（铺满整个绘图区）；适配时包住成像范围（Setup.Area，和内核网格、三维截面贴图同一个）和楔块 / 探头（楔块外留 4 mm），
+        /// 只看成像区时只包住成像范围（四边留 1 mm）。</summary>
         internal RectangleF World
         {
             get
             {
                 if (hold.HasValue) return hold.Value;
+                if (!Zoomed) return FitWorld;
+                Rectangle b = Box;
+                float k = (float)zoomK;
+                return new RectangleF(zoomC.X - b.Width / 2f / k, zoomC.Y - b.Height / 2f / k, b.Width / k, b.Height / k);
+            }
+        }
+
+        RectangleF FitWorld
+        {
+            get
+            {
                 double[] a = Setup.Area;
+                if (AreaOnly) return RectangleF.FromLTRB((float)a[0] - 1, (float)a[2] - 1, (float)a[1] + 1, (float)a[3] + 1);
                 double[][] w = Setup.WedgeAt(Setup.X);
                 return RectangleF.FromLTRB((float)Math.Min(a[0], w.Min(p => p[0]) - 4), (float)(w.Min(p => p[1]) - 4), (float)Math.Max(a[1], w.Max(p => p[0]) + 4), (float)(a[3] + 1));
             }
+        }
+
+        /// <summary>绘图区（像素）：刻度、色标之外的那一块。</summary>
+        Rectangle Box { get { return Rectangle.FromLTRB(Theme.Px(Left0), Theme.Px(Top0), Width - Theme.Px(Right0 + BarSpace), Height - Theme.Px(Bottom0)); } }   // 右边一直留着色标的位置：第一帧回来时画面不跳
+
+        internal bool Zoomed { get { return !double.IsNaN(zoomK) && zoomOf == Setup; } }
+        double FitK { get { RectangleF w = FitWorld; Rectangle b = Box; return Math.Min(b.Width / w.Width, b.Height / w.Height); } }
+        /// <summary>放大倍数（相对适配；1 = 没放大）。</summary>
+        internal double ZoomFactor { get { return Zoomed ? zoomK / FitK : 1; } }
+
+        /// <summary>回到适配（换「只看成像区」、恢复默认布局时）。</summary>
+        internal void ResetZoom() { zoomK = double.NaN; panFrom = new Point(-1, -1); panning = false; Invalidate(); }
+
+        /// <summary>绕控件上的点 p 缩放 factor 倍：p 下面那一点（mm）缩放后还在 p 下面。缩到不比适配大就回到适配；最大 40 像素 / mm（0.25 mm 网格一格 10 像素）。</summary>
+        internal void ZoomAt(Point p, double factor)
+        {
+            if (Box.Width < 20 || Box.Height < 20) return;
+            float k0, ox, oy;
+            Map(out k0, out ox, out oy);
+            PointF w = W(p);
+            double fit = FitK, k = Math.Min(k0 * factor, Math.Max(fit, Theme.Px(40)));
+            if (k <= fit * 1.001) { ResetZoom(); return; }
+            Rectangle b = Box;
+            zoomK = k;
+            zoomOf = Setup;
+            SetCenter((float)(w.X - (p.X - b.Left - b.Width / 2.0) / k), (float)(w.Y - (p.Y - b.Top - b.Height / 2.0) / k));
+        }
+
+        /// <summary>放大时的画面中心夹在适配画面里：平移不会把截面整个拖出去。</summary>
+        void SetCenter(float x, float z)
+        {
+            RectangleF f = FitWorld;
+            zoomC = new PointF(Math.Max(f.Left, Math.Min(f.Right, x)), Math.Max(f.Top, Math.Min(f.Bottom, z)));
+            Invalidate();
         }
 
         /// <summary>第 k 个缺陷在不在当前截面里：有当前帧时以内核的 in_section 为准。</summary>
@@ -131,7 +188,7 @@ namespace UndtSim
         void Map(out float k, out float ox, out float oy)
         {
             RectangleF w = World;
-            var p = Rectangle.FromLTRB(Theme.Px(Left0), Theme.Px(Top0), Width - Theme.Px(Right0 + BarSpace), Height - Theme.Px(Bottom0));   // 右边一直留着色标的位置：第一帧回来时画面不跳
+            Rectangle p = Box;
             k = Math.Max(1e-3f, Math.Min(p.Width / w.Width, p.Height / w.Height));
             ox = p.Left + (p.Width - w.Width * k) / 2 - w.Left * k;
             oy = p.Top + (p.Height - w.Height * k) / 2 - w.Top * k;
@@ -198,7 +255,8 @@ namespace UndtSim
             }
             float ty = S(0, T).Y + Theme.Px(2);   // 底面在成像范围最下沿（锻件）时写在线上面，不压刻度
             if (ty + Theme.Tick.Height > plot.Bottom) ty = S(0, T).Y - Theme.Tick.Height - Theme.Px(2);
-            if (T <= zb + 1e-9) TextRenderer.DrawText(g, "底面 T = " + Theme.Num(T, "0.##") + " mm", Theme.Tick, Point.Round(new PointF(plot.Left + Theme.Px(6), ty)), Color.FromArgb(200, Geo));
+            // 放大后底面在画面外：不写（文字不受裁剪）
+            if (T <= zb + 1e-9 && ty >= plot.Top && ty + Theme.Tick.Height <= plot.Bottom) TextRenderer.DrawText(g, "底面 T = " + Theme.Num(T, "0.##") + " mm", Theme.Tick, Point.Round(new PointF(plot.Left + Theme.Px(6), ty)), Color.FromArgb(200, Geo));
             // 截面内的缺陷：直射区实线、镜像区虚线；正在改的洋红粗线
             for (int k = 0; k < s.Flaws.Count; k++)
             {
@@ -244,7 +302,7 @@ namespace UndtSim
                     g.SmoothingMode = SmoothingMode.AntiAlias;
                 }
                 g.ResetClip();   // 读数药丸可以伸出画面：Ø150 锻件这类窄图里放不下
-                Badge(g, Readout, c.X + Theme.Px(6), c.Y + Theme.Px(6), plot);
+                if (plot.Contains(c)) Badge(g, Readout, c.X + Theme.Px(6), c.Y + Theme.Px(6), plot);   // 放大后光标在画面外：不画药丸
             }
             g.ResetClip();
             if (bmp == null && EmptyText.Length > 0)
@@ -288,7 +346,7 @@ namespace UndtSim
         void Axes(Graphics g, RectangleF plot)
         {
             float k, ox, oy; Map(out k, out ox, out oy);
-            int step = new[] { 10, 20, 50, 100, 200 }.FirstOrDefault(v => k * v >= Theme.Px(28));
+            int step = (Zoomed ? new[] { 1, 2, 5, 10, 20, 50, 100, 200 } : new[] { 10, 20, 50, 100, 200 }).FirstOrDefault(v => k * v >= Theme.Px(28));   // 放大后刻度跟着变细
             if (step == 0) step = 500;
             double[] a = Setup.Area;
             RectangleF w = World;
@@ -306,8 +364,10 @@ namespace UndtSim
                 for (int z = 0; z <= a[3] + 0.01; z += step)
                 {
                     PointF p = S(a[0], z);
+                    if (p.Y < plot.Top - 1 || p.Y > plot.Bottom + 1) continue;   // 放大后画面外的深度不写
                     string t = Theme.Num(z, "0");
                     Size sz = TextRenderer.MeasureText(t, Theme.Tick);
+                    if (p.Y - sz.Height / 2 < plot.Top + sz.Height) continue;   // 放大、只看成像区时 z = 0 贴着画面顶：别压轴名「z」
                     TextRenderer.DrawText(g, t, Theme.Tick, new Point((int)plot.Left - sz.Width, (int)p.Y - sz.Height / 2), Theme.Axis);
                 }
                 TextRenderer.DrawText(g, "z", Theme.Tick, new Point((int)plot.Left - Theme.Px(14), (int)plot.Top), Theme.Muted);
@@ -421,10 +481,18 @@ namespace UndtSim
         protected override void OnMouseWheel(MouseEventArgs e)
         {
             base.OnMouseWheel(e);
-            if (BarHit(e.Location) == 0 || e.Delta == 0) return;
+            if (e.Delta == 0) return;
+            var h = e as HandledMouseEventArgs;
+            if (BarHit(e.Location) == 0)
+            {
+                // 截面上滚轮：绕鼠标那一点放大 / 缩小，一格 1.25 倍（拖着楔块、光标、色标时不动）
+                if (InBar(e.Location) || Dragging || barDrag > 0 || !Box.Contains(e.Location)) return;
+                ZoomAt(e.Location, Math.Pow(1.25, e.Delta / 120.0));
+                if (h != null) h.Handled = true;
+                return;
+            }
             double low = TopDb - RangeDb, s = Math.Max(barLo - low, Math.Min(barHi - TopDb, Math.Sign(e.Delta) * 2.0));
             if (s != 0 && ColorWindow != null) ColorWindow(TopDb + s, low + s);
-            var h = e as HandledMouseEventArgs;
             if (h != null) h.Handled = true;
         }
 
@@ -459,6 +527,7 @@ namespace UndtSim
         {
             base.OnMouseDown(e);
             lastDown = e.Location;
+            if (e.Button == MouseButtons.Middle && Zoomed && !InBar(e.Location)) { panFrom = e.Location; panC = zoomC; return; }   // 中键：哪儿都能拖着平移
             if (e.Button != MouseButtons.Left) return;
             if (InBar(e.Location))   // 色标在截面图外面，先判；射频只读色带上按下也不往下传（不然松手当成单击选角）
             {
@@ -471,12 +540,25 @@ namespace UndtSim
             if (dragCX || dragCZ) return;
             if (Inside(Setup.WedgeAt(Setup.X), w.X, w.Y)) { hold = World; dragX = Setup.X; grabX = w.X; grabSetupX = Setup.X; return; }
             down = e.Location;
+            if (Zoomed) { panFrom = e.Location; panC = zoomC; }   // 放大着：空白处按住拖 = 平移（没挪动松手照旧是单击选角）
         }
 
         protected override void OnMouseMove(MouseEventArgs e)
         {
             base.OnMouseMove(e);
             if (barDrag > 0) { BarMove(e.Y); return; }
+            if (panFrom.X >= 0)
+            {
+                if ((e.Button & (MouseButtons.Left | MouseButtons.Middle)) == 0) { panFrom = new Point(-1, -1); panning = false; return; }   // 松在窗口外没收到松开
+                if (panning || Math.Abs(e.X - panFrom.X) + Math.Abs(e.Y - panFrom.Y) >= Theme.Px(5))   // 挪过 5 像素才算拖（单击选角不带着画面动）
+                {
+                    panning = true;
+                    Cursor = Cursors.SizeAll;
+                    SetCenter(panC.X - (float)((e.X - panFrom.X) / zoomK), panC.Y - (float)((e.Y - panFrom.Y) / zoomK));
+                    Update();
+                }
+                return;
+            }
             int bh = BarHit(e.Location);
             if (bh > 0 && !Dragging) { Cursor = bh == 3 ? Cursors.Hand : Cursors.SizeNS; return; }
             if (!Dragging && InBar(e.Location)) { Cursor = Cursors.Default; return; }
@@ -505,6 +587,7 @@ namespace UndtSim
         {
             base.OnMouseUp(e);
             if (barDrag > 0) { barDrag = 0; Invalidate(); if (ColorReleased != null) ColorReleased(); return; }
+            if (panFrom.X >= 0) { panFrom = new Point(-1, -1); panning = false; Cursor = Cursors.Default; }
             if (!double.IsNaN(dragX)) { dragX = double.NaN; hold = null; Invalidate(); if (ProbeReleased != null) ProbeReleased(); return; }
             if (dragCX || dragCZ) { dragCX = dragCZ = false; return; }
             if (down.X < 0) return;

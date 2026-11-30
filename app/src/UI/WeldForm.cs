@@ -41,6 +41,7 @@ namespace UndtSim
         internal Ribbon ribbon;
         internal RibbonButton[] stageButtons;                // 功能区「模型」组：工件 / 探头 / 缺陷 ▾ / 环境 / 成像范围（选中的节点浅蓝）
         internal RibbonButton view3dButton, panelButton, layoutButton;   // 功能区「视图」组：三维开关、底部面板开关、布局 ▾
+        internal RibbonButton areaButton;                                // 功能区「视图 → 成像区」：截面图只看成像区（开关）
         internal RibbonButton sectionButton;                             // 功能区「输出 → 截面图」：还没算时没有截面，灰着
         ContextMenuStrip popped;                             // 功能区按钮现建的菜单（下一个弹出来时释放）
         Color chipDot = Theme.Green;
@@ -315,7 +316,9 @@ namespace UndtSim
             layoutButton.Click += (s, e) => Pop(layoutButton, LayoutChoiceMenu());
             toolTip.SetToolTip(panelButton, "A 扫 / 剖线 / 原始 FMC / 消息 / 日志");
             toolTip.SetToolTip(layoutButton, "并排（截面 | 三维）或三维在上；分隔条都能拖");
-            Ribbon.Group views = ribbon.Add("视图", Icons.Layout, LayoutMenu, col(new Control[] { view3dButton, panelButton, layoutButton }));
+            areaButton = B("成像区", Icons.Area, ToggleAreaOnly, false);
+            toolTip.SetToolTip(areaButton, "截面图只看成像区（不带楔块）。截面上滚轮放大，按住空白处拖动平移");
+            Ribbon.Group views = ribbon.Add("视图", Icons.Layout, LayoutMenu, col(new Control[] { view3dButton, panelButton, layoutButton, areaButton }));
 
             sectionButton = B("截面图", Icons.Export, ExportSection, false);
             Ribbon.Group output = ribbon.Add("输出", Icons.Camera, OutputMenu, col(new Control[] { B("截图", Icons.Camera, ExportWindow, false), sectionButton }));
@@ -340,6 +343,15 @@ namespace UndtSim
             view3dButton.Checked = ViewOn(1);
             view3dButton.Enabled = sectionButton.Enabled = !fresh;   // 还没算：三维一定铺满（点了也看不出变化，F5 后却消失）；没有截面可导
             panelButton.Checked = ViewOn(2);
+            areaButton.Checked = view.AreaOnly;
+        }
+
+        /// <summary>截面图只看成像区 ↔ 包住成像范围和楔块；换的时候回到适配（放大的那一块是按原来的画面定的）。</summary>
+        internal void ToggleAreaOnly()
+        {
+            view.AreaOnly = !view.AreaOnly;
+            view.ResetZoom();
+            SyncRibbon();
         }
 
         // 下面几个是功能区组收起后点开的菜单（每次现建）
@@ -405,6 +417,7 @@ namespace UndtSim
 
         static readonly string[] ViewNames = { "模型与属性", "三维视图", "底部面板" };
         internal static readonly string[] LayoutNames = { "自动（按截面形状）", "并排：截面 | 三维", "三维在上" };
+        const string AreaOnlyName = "截面只看成像区";
 
         // 视图 ▾：三块的显示开关（打开前按实际显示勾上；和功能区「视图」组的开关是同一个状态）+ 布局（自动 / 并排 / 三维在上）+ 恢复默认布局
         ContextMenuStrip LayoutMenu()
@@ -412,9 +425,11 @@ namespace UndtSim
             var m = Ios.Menu();
             m.ShowCheckMargin = true;
             for (int k = 0; k < ViewNames.Length; k++) { int i = k; m.Items.Add(new ToolStripMenuItem(ViewNames[i], null, (s, e) => ToggleView(i))); }
+            var area = new ToolStripMenuItem(AreaOnlyName, null, (s, e) => ToggleAreaOnly());
+            m.Items.Add(area);
             m.Items.Add(new ToolStripSeparator());
             LayoutItems(m);
-            m.Opening += (s, e) => { for (int i = 0; i < ViewNames.Length; i++) ((ToolStripMenuItem)m.Items[i]).Checked = ViewOn(i); m.Items[1].Enabled = !fresh; };
+            m.Opening += (s, e) => { for (int i = 0; i < ViewNames.Length; i++) ((ToolStripMenuItem)m.Items[i]).Checked = ViewOn(i); m.Items[1].Enabled = !fresh; area.Checked = view.AreaOnly; };
             return m;
         }
 
@@ -475,6 +490,9 @@ namespace UndtSim
             maxed = -1;
             treeFolded = false;
             show3d = true;
+            view.AreaOnly = false;
+            view.ResetZoom();
+            SyncRibbon();
             leftSplit.SetDistance(treeH);
             if (drawer.Open) ArrangeGraphics(); else drawer.Open = true;
         }
@@ -514,6 +532,7 @@ namespace UndtSim
                     case "sideLeft": sideLeft = f; break;
                     case "show3d": show3d = v != 0; break;
                     case "panel": panelOpen = v != 0; drawer.Open = panelOpen; break;
+                    case "areaOnly": view.AreaOnly = v != 0; break;
                 }
             }
         }
@@ -523,7 +542,7 @@ namespace UndtSim
             if (!laidOut) return;   // 没进过工作台：布局没动过
             Func<double, string> n = v => v.ToString("0.###", CultureInfo.InvariantCulture);
             string[] lines = { "layout=" + layoutPref, "left=" + n(leftW / Theme.K), "tree=" + n(treeH / Theme.K), "stackTop=" + n(stackTop), "stackLeft=" + n(stackLeft),
-                "sideTop=" + n(sideTop), "sideLeft=" + n(sideLeft), "show3d=" + (show3d ? 1 : 0), "panel=" + (panelOpen ? 1 : 0) };
+                "sideTop=" + n(sideTop), "sideLeft=" + n(sideLeft), "show3d=" + (show3d ? 1 : 0), "panel=" + (panelOpen ? 1 : 0), "areaOnly=" + (view.AreaOnly ? 1 : 0) };
             try { Directory.CreateDirectory(Path.GetDirectoryName(LayoutPath)); File.WriteAllLines(LayoutPath, lines); }
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }
