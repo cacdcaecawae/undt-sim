@@ -23,3 +23,6 @@ ext/
 *.p12
 *.key
 *.pem
+
+# Local Claude Code data (project skills, agent worktrees): machine-local, never committed
+.claude/
