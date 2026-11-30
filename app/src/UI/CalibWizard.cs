@@ -1291,8 +1291,8 @@ namespace UndtSim
             qcT = Num(double.NaN, 15, 2000);   // ≥ 15 mm：噪底安静段（2.5–4.5 µs）里不进底波，对时的两个窗起点错得开
             qcTRow = Row("厚度", Box(qcT, 50), "mm");
             qcTRow.Visible = false;
-            qcPick.Changed += k => { qcTRow.Visible = k == qcLib.Count; sceneDirty = true; if (page == 0) Guide.Show(WizardGuide.Kind.Hold, QcHint); Changed(); Arrange(); };
-            qcT.ValueChanged += (s, e) => { sceneDirty = true; if (page == 0) Guide.Show(WizardGuide.Kind.Hold, QcHint); };
+            qcPick.Changed += async k => { qcTRow.Visible = k == qcLib.Count; sceneDirty = true; if (page == 0) Guide.Show(WizardGuide.Kind.Hold, QcHint); Changed(); Arrange(); await QcChanged(); };
+            qcT.ValueChanged += async (s, e) => { sceneDirty = true; if (page == 0) Guide.Show(WizardGuide.Kind.Hold, QcHint); if (qcPick.Selected == qcLib.Count) await QcChanged(); };
             Guide.Margin = new Padding(0, Theme.Px(2), 0, Theme.Px(12));   // 高度在 LayoutPage 里按左栏的空给
             checkCard = new WizCard("系统体检", Row("体检样件", qcPick, qcTRow), Guide, TLin, TTim, TNoise) { Sub = "3 项 · 增益、对时、噪底" };
             AddCards(0, card1, checkCard);
@@ -1994,6 +1994,19 @@ namespace UndtSim
 
         /// <summary>对准体检样件的底面（按名义声速 ±10 % 开窗、找、拖过的门照用，见 Aim）。导入模式 Aim 直接返回，门用 NominalGate。</summary>
         Task AimQc(double gain) { CalBlock b = QcBlock; Scope.Caption = QcCaption; return Aim(b, b.Height, gain); }
+
+        /// <summary>换了体检样件（或改了「其他工件」的厚度）：上一块的对准（采集窗、门、实时预览）作废，连着设备就马上按新的那块对准一次（只预览、不采），
+        /// 窗、门、A 扫都换成它的。以前不重新对准：实时预览还在看上一块的窗，自己去改窗又被「要盖住门」（上一块的门）退回，改不回来（td-test-2，2026-11-30）。
+        /// 正在做别的动作时不动（那个动作开头已经按当时的样件对准了，做完下一个动作会再对准）。</summary>
+        async Task QcChanged()
+        {
+            if (page != 0 || Import || busy) return;
+            target = null;
+            ShowWindow();
+            Scope.Clear();
+            Scope.Caption = QcCaption;
+            if (connected && QcPicked != null) await Do(() => AimQc(baseGain.Value), "对准体检样件的底面");
+        }
 
         // 第 ① 步 A 扫上写的是哪一段：噪底那一窗紧挨着主声脉冲、看单道（以前标题还写「体检回波」，采完噪底像是底波变了样）
         const string QcCaption = "体检回波：体检样件的底面（可拖门）", NoiseCaption = "噪底：主声脉冲之后的安静段（单道：中间阵元自发自收，可拖门）";

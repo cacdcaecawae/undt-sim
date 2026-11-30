@@ -2510,6 +2510,11 @@ class UiSmokeTest
                 w.qcPick.Selected = other;
                 Check(!await w.Do(w.CheckLinearity) && w.LastError.Contains("先填体检工件的厚度") && w.LayoutCheck() == null, "其他工件没填厚度：不采，说先填：" + w.LastError.Split('\n')[0]);
                 w.qcT.Text = "300"; w.qcT.Commit();
+                // 填了厚度（换体检样件也一样）：马上按它对准（只预览不采）——以前不重新对准，窗和门停在上一块上，自己改窗又被「要盖住门」退回
+                for (int t = 0; t < 400 && w.Busy; t++) await Task.Delay(30);
+                double t300 = w.S.Time(300) / 0.997;
+                Check(w.CurrentGate != null && w.CurrentGate[0] < t300 && t300 < w.CurrentGate[1] && w.Scope.Synth && w.S.Acqs.Count == 0,
+                    "填了「其他工件」厚度 300：马上对准它的底面（门 " + (w.CurrentGate == null ? "无" : (w.CurrentGate[0] * 1e6).ToString("F1") + "–" + (w.CurrentGate[1] * 1e6).ToString("F1")) + " µs），没采：" + w.Status.Text);
                 Check(w.Est.Text.Contains("最长一次按住 ≥"), "还没采过：按住时间只算传帧、写「≥」（真机一次请求另有十几秒开销）：" + w.Est.Text);
                 // 真机 128 阵元一档要 20 s，点了以后状态条要马上说在做什么、走秒，做完写结果（以前一分多钟一声不吭）
                 var lin = w.Do(w.CheckLinearity, "采 3 档（各差 6 dB）");
@@ -2536,6 +2541,10 @@ class UiSmokeTest
                 other++;
                 int deepQc = Enumerable.Range(0, other).First(i => w.qcPick.Item(i).StartsWith("F13-5/380/3"));
                 w.qcPick.Selected = deepQc;
+                for (int t = 0; t < 400 && w.Busy; t++) await Task.Delay(30);
+                double tw400 = w.S.Time(400) / 0.997;
+                Check(w.CurrentGate != null && Math.Abs(w.CurrentGate[0] + 1.5e-6 - tw400) < 0.8e-6, "换体检样件 F13-5/380/3：马上对准它 400 mm 的底面，窗、门不停在上一块（300 mm）上：门 "
+                    + (w.CurrentGate == null ? "无" : (w.CurrentGate[0] * 1e6).ToString("F1")) + " µs 起");
                 await Step(w.CheckLinearity, "增益线性（F13-5/380/3）");
                 double te380 = w.CurrentGate[0] + 1.5e-6, tw380 = w.S.Time(400) / 0.997, ts380 = w.S.Time(395) / 0.997;   // 门 = 峰前 1.5 µs 起
                 Check(Math.Abs(te380 - tw380) < 0.8e-6 && Math.Abs(te380 - ts380) > 1.0e-6 && w.LLin.State == 1,
