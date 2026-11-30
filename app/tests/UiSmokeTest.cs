@@ -2450,6 +2450,14 @@ class UiSmokeTest
         int kw = CalibWizard.WallPeak(wall, 0, 20e-9, 15.25e-6, 13.56e-6, 0.29e-6, 8192), kw0 = CalibWizard.WallPeak(wall, 0, 20e-9, 15.25e-6, 0, 0.29e-6, 8192);
         Check(Math.Abs(kw * 20e-9 / 15.25e-6 - 1.02) < 0.002 && kw0 >= 0 && CalibWizard.WallPeak(new int[1000], 0, 20e-9, 15.25e-6, 13.56e-6, 0.29e-6, 8192) < 0,
             "认底面：台阶面和底面一样强时认出底面（比例 " + (kw * 20e-9 / 15.25e-6).ToString("F4") + "）、没回波不认");
+        // 第 ① 步体检回波（不看试块清单）：主声脉冲（0–2 µs 满刻度）不算，之后最强的当体检回波；拖过的门里有回波就照用；只有噪声不认
+        int[] qcA = new int[1000];   // t0 = 0、dt = 20 ns
+        for (int i = 0; i < 100; i++) qcA[i] = 8192;
+        qcA[400] = 3000; qcA[760] = 5000;   // 8 µs 的孔、15.2 µs 的底面
+        double[] qg = CalibWizard.QcGate(qcA, 0, 20e-9, 8192, null), qm = CalibWizard.QcGate(qcA, 0, 20e-9, 8192, new[] { 7e-6, 9e-6 });
+        Check(qg != null && Math.Abs(qg[0] - 13.7e-6) < 1e-9 && Math.Abs(qg[1] - 17.7e-6) < 1e-9 && qm != null && qm[0] == 7e-6 && qm[1] == 9e-6
+            && CalibWizard.QcGate(qcA, 0, 20e-9, 8192, new[] { 10e-6, 12e-6 }) == null && CalibWizard.QcGate(new int[1000], 0, 20e-9, 8192, null) == null,
+            "体检回波：跳过主声脉冲取最强的（底面 15.2 µs，门 13.7–17.7 µs）、拖过的门照用、门里没回波 / 只有噪声不认");
         string skip =!live ? "没有真内核" : !File.Exists(GrabClient.Exe) ? "没有 bin\\TpacGrab.exe" : CalibPython.Find() == null ? "没有 Python 标定环境（.venv / UNDT_PYTHON）" : null;
         if (skip != null) { Console.WriteLine("SKIP 标定向导端到端：" + skip); return; }
         string tmp = Path.Combine(Path.GetTempPath(), "undt_wizard_" + System.Diagnostics.Process.GetCurrentProcess().Id);
@@ -2496,6 +2504,10 @@ class UiSmokeTest
                 Check(w.LLin.State == 1 && w.LTim.State == 1 && w.LNoise.State == 1 && w.LGhost.State == 1 && w.TLin.State == 2 && w.TTim.State == 2 && w.TNoise.State == 2,
                     "第 ① 步体检：增益步进、延迟窗对时、噪底、鬼波都合格，三项任务都打 ✓：" + string.Join(" | ", new[] { w.LLin, w.LTim, w.LNoise, w.LGhost }.Select(l => l.Text)));
                 Check(w.Scope.Trace != null && !double.IsNaN(w.Scope.GateFrom), "第 ① 步：右边实时 A 扫有波形和时间门");
+                var qcGroups = w.S.Acqs.Where(q => q.Purpose == "lin" || q.Purpose == "tim" || q.Purpose == "noise").ToList();
+                Check(qcGroups.Count == 6 && qcGroups.All(q => q.Block == null) && w.S.Groups.Cast<System.Collections.Generic.Dictionary<string, object>>()
+                        .Where(gr => qcGroups.Any(q => q.Group == (string)gr["group_id"])).All(gr => (string)gr["specimen_id"] == "qc-echo"),
+                    "第 ① 步不看试块清单：3 档线性 + 2 窗对时 + 噪底 6 组都不挂试块行、试块标签 qc-echo（改试块表不作废它们）");
                 Check(w.Primary == w.Next && w.LayoutCheck() == null, "体检做完：主按钮是「下一步」，排版干净：" + w.LayoutCheck());
             }
             if (shots) Shot(w, Path.Combine(bin, "ui_calib_step1.png"));

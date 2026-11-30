@@ -38,10 +38,11 @@ namespace UndtSim
             });
         }
 
-        /// <summary>每种请求最多等多久（ms）：连采按帧数加，导入按文件数加。</summary>
+        /// <summary>每种请求最多等多久（ms）：连采按帧数加，导入按文件数加。connect 3 分钟、configure 2 分钟：真机断开后再连、PaStudio 等别的程序刚放开时
+        /// 要等 1–2 分钟（用户采集软件 DEVLOG 11/19），原来 30 s 就取消、5 s 不回还杀进程——SDK 连到一半被杀，连接反倒一直占着。</summary>
         internal static int Timeout(string cmd, Dictionary<string, object> q)
         {
-            double ms = cmd == "window" ? 10000 : cmd == "grab" ? 30000 + 3000 * UndtJson.Num(q, "frames", 32)
+            double ms = cmd == "window" ? 10000 : cmd == "connect" ? 180000 : cmd == "configure" ? 120000 : cmd == "grab" ? 30000 + 3000 * UndtJson.Num(q, "frames", 32)
                 : cmd == "import" ? 60000 + 5000 * ((UndtJson.Arr(q, "files") ?? new object[1]).Length) : 30000;
             return (int)(ms * TimeoutScale);
         }
