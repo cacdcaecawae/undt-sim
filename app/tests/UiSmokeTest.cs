@@ -2699,6 +2699,19 @@ class UiSmokeTest
                     Check(w.S.Count("tgt-bw") == 1, "#18 没点「下一次耦合」的重采不算新的耦合：" + w.S.Count("tgt-bw"));
                 }
             }
+            if (files == null)
+            {
+                // 改了侧壁距：3 次底波都作废，要从第 1 次补起（以前计数停在第 3 次：只补 1 次、却显示「✓ 已耦合 3 次」，td-test-2 实测）
+                w.tgtSide.Text = "41"; w.tgtSide.Commit(); w.tgtSide.Text = "40"; w.tgtSide.Commit();
+                Check(w.S.Count("tgt-bw") == 0, "改侧壁距：目标件底波作废：" + w.S.Count("tgt-bw"));
+                for (int m = 0; m < 3; m++)
+                {
+                    if (m > 0) await Step(w.NextBwMount, "下一次耦合（作废后补采）");
+                    await Step(w.GrabTargetBackwall, "目标件底波（作废后补采）");
+                }
+                Check(w.S.Acqs.Where(q => q.Purpose == "tgt-bw").Select(q => q.Mount).OrderBy(x => x).SequenceEqual(new[] { 0, 1, 2 }),
+                    "作废后从第 1 次耦合补起、补满 3 次：" + string.Join(",", w.S.Acqs.Where(q => q.Purpose == "tgt-bw").Select(q => q.Mount)));
+            }
             for (int k = 0; k < 3; k++)
             {
                 await Step(w.GrabBackground, "母材位置");
@@ -2712,6 +2725,9 @@ class UiSmokeTest
                 Check(before == 3 && w.S.Count("bg") == 3 && w.S.Acqs.Where(q => q.Purpose == "bg").Select(q => q.Position).OrderBy(x => x).SequenceEqual(new[] { 1, 2, 3 }),
                     "#18 采满 3 处后再采：重采选中的那一处，不绕回第 1 处多出第 4 处：" + string.Join(",", w.S.Acqs.Where(q => q.Purpose == "bg").Select(q => q.Position)));
                 Check(w.Ring.Mode == WizardGuide.Kind.Ring && w.Ring.Done == 3, "第 ③ 步：母材卡片里的圆盘上 3 个位置都变绿");
+                // 示意图按实物比例：位置离圆心 27.5 mm / 直径 2e，阵列长 (N − 1)·间距 / 2e（以前位置画在 0.31 倍直径，真机上照着画把阵列摆到了边上）
+                Check(Math.Abs(w.Ring.RingFrac - 27.5 / (2 * w.S.TargetSide)) < 1e-6 && Math.Abs(w.Ring.ArrayFrac - (w.S.Elements - 1) * w.S.Pitch * 1e3 / (2 * w.S.TargetSide)) < 1e-6,
+                    "母材位置示意按实物比例：位置 " + w.Ring.RingFrac.ToString("0.000") + "、阵列 " + w.Ring.ArrayFrac.ToString("0.000") + " 倍直径");
                 Check(w.LBgCount.Visible && w.LBgNoise.Visible && !w.LLevel.Visible && !w.LArrive.Visible && w.LBgNoise.Text.Contains("散斑 RMS"),
                     "#18 母材模式只显示门内削波、帧间噪底 / 散斑 RMS、已采位置，不显示幅值和到时差灯：" + w.LBgNoise.Text);
                 Check(w.LayoutCheck() == null, "第 ③ 步排版：" + w.LayoutCheck());

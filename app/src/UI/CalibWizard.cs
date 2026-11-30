@@ -342,6 +342,10 @@ namespace UndtSim
         readonly List<PointF> dots = new List<PointF>();
         readonly Timer timer = new Timer { Interval = 40 };
         public event Action<int> PickedPos;
+        /// <summary>Ring：采集位置离圆心 / 圆盘直径、阵列长 / 圆盘直径（按实物比例画，选中的那一处画出沿圆周摆的阵列；0 = 不画阵列）。
+        /// 以前位置画在 0.31 倍直径（Φ160 上像离中心 50 mm），真机上照着画把 102 mm 的阵列摆到了边上。</summary>
+        public float RingFrac { get; set; } = 0.31f;
+        public float ArrayFrac { get; set; }
         public WizardGuide()
         {
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
@@ -410,10 +414,16 @@ namespace UndtSim
                     for (int k = 0; k < count; k++)
                     {
                         double a = 2 * Math.PI * k / count - Math.PI / 2;
-                        float px = mode == Kind.Ring ? cx + (float)Math.Cos(a) * d * 0.31f : r.Left + Theme.Px(16) + (r.Width - Theme.Px(32)) * (count == 1 ? 0.5f : k / (float)(count - 1));
-                        float py = mode == Kind.Ring ? cy + (float)Math.Sin(a) * d * 0.31f : cy;
+                        float px = mode == Kind.Ring ? cx + (float)Math.Cos(a) * d * RingFrac : r.Left + Theme.Px(16) + (r.Width - Theme.Px(32)) * (count == 1 ? 0.5f : k / (float)(count - 1));
+                        float py = mode == Kind.Ring ? cy + (float)Math.Sin(a) * d * RingFrac : cy;
                         dots.Add(new PointF(px, py));
                         bool done = k < got.Length && got[k], on = k == sel;
+                        if (on && mode == Kind.Ring && ArrayFrac > 0)   // 选中的那一处：阵列沿圆周（切向）摆，两头离边最远
+                        {
+                            float arrX = -(float)Math.Sin(a) * d * ArrayFrac / 2, arrY = (float)Math.Cos(a) * d * ArrayFrac / 2;
+                            using (var bar = new Pen(Color.FromArgb(150, Theme.Accent), Math.Max(4f, 4 * Theme.K)) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+                                g.DrawLine(bar, px - arrX, py - arrY, px + arrX, py + arrY);
+                        }
                         if (on)   // 选中的那一处：外面一圈一呼一吸的光晕（数字本身不缩放）；采过的再套一道绿圈
                         {
                             float halo = dd + Theme.Px(6) + s * Theme.Px(4);
@@ -1072,6 +1082,11 @@ namespace UndtSim
             List<CalAcq> gone = S.Acqs.Where(a => KeyOf(a) != a.Key).ToList();
             if (gone.Count == 0) return;
             foreach (CalAcq a in gone) S.Remove(a.Group);
+            // 作废了的耦合从第一次缺的补起：计数停在原处时只补采最后一次、却显示「✓ 已耦合 3 次」（td-test-2：底波 3 组作废后只补了 1 / 3）
+            int Rewind(int at, Func<int, bool> has) { return Enumerable.Range(0, at + 1).Where(m => !has(m)).DefaultIfEmpty(at).First(); }
+            bwMount = Rewind(bwMount, m => HasAt("tgt-bw", m));
+            holdMount = Rewind(holdMount, m => HasAt("hold", m));
+            foreach (CalBlock b in mounts.Keys.ToList()) mounts[b] = Rewind(mounts[b], m => MountDone(b, m));
             Say("参数改了：" + gone.Count + " 组采集作废（" + string.Join("、", gone.Take(3).Select(a => a.Group)) + (gone.Count > 3 ? " …" : "") + "），要重采；原文件挪进了数据目录的 " + CalibSession.Superseded + "\\", Theme.Orange);
         }
 
@@ -2402,8 +2417,14 @@ namespace UndtSim
             TBw.Set(last != null ? 2 : 1, last != null ? "已采 " + S.Count("tgt-bw") + " 次耦合" : S.Count("tgt-bw") > 0 ? "已采 " + S.Count("tgt-bw") + " 次耦合" : "");
             int n = (int)bgN.Value, got = BgCount();
             bool[] mask = Enumerable.Range(0, n).Select(BgGot).ToArray();
-            Ring.Show(S.TargetSide > 0 ? WizardGuide.Kind.Ring : WizardGuide.Kind.Line,
-                got >= n ? "都采完了：点圆点选要重采的那一处" : "第 " + (bgSel + 1) + " 处：无缺陷母材，探头不动连采（点圆点换位置）", n, mask, bgSel);
+            bool ring = S.TargetSide > 0;
+            double arr = (S.Elements - 1) * S.Pitch * 1e3;   // 阵列长（mm）
+            Ring.RingFrac = ring ? (float)(RingR / (2 * S.TargetSide)) : 0.31f;
+            Ring.ArrayFrac = ring ? (float)(arr / (2 * S.TargetSide)) : 0;
+            // 圆柱件：探头中心离端面中心 RingR、阵列沿圆周方向——两头离侧壁最远（Φ160、102 mm 阵列：沿圆周 22 mm，沿半径只剩 2 mm）
+            string where = ring ? "探头中心离端面中心约 " + Theme.Num(RingR, "0.#") + " mm，阵列沿圆周方向摆（两头离边约 " + Theme.Num(S.TargetSide - Math.Sqrt(RingR * RingR + arr * arr / 4), "0") + " mm）；" : "";
+            Ring.Show(ring ? WizardGuide.Kind.Ring : WizardGuide.Kind.Line,
+                got >= n ? "都采完了：点圆点选要重采的那一处" : "第 " + (bgSel + 1) + " 处：" + where + "无缺陷母材，探头不动连采（点圆点换位置）", n, mask, bgSel);
             bgLabel.Text = "已采 " + got + " / " + n + " 处";
             LBgCount.Set(got >= n ? 1 : got > 0 ? 2 : 0, "已采位置 " + got + " / " + n);
         }
@@ -2458,13 +2479,15 @@ namespace UndtSim
         /// <summary>目标件底波的重耦合要显式确认（#18）：点了才进下一次，重采同一次不会多出一组。</summary>
         internal Task NextBwMount() { if (HasAt("tgt-bw", bwMount) && bwMount < 2) bwMount++; return Task.CompletedTask; }
 
+        const double RingR = 27.5;   // 圆柱件母材采集位置离端面中心（mm）
+
         /// <summary>第 k 处母材：圆柱件（给了侧壁距）在半径 27.5 mm 的中圈上等分，平板件横向每 30 mm 一处；窗和门盖住背景框的深度范围。
         /// keep：采完一处自动换到下一处时留着刚采的那条 A 扫（各处的窗、门一样），等实时预览刷新——以前清空，一帧 99 MB 要几秒，像是 A 扫坏了（td-test-2）。</summary>
         async Task AimBackground(int k, bool keep = false)
         {
             bgMode = true;
             int n = (int)bgN.Value;
-            double ang = 2 * Math.PI * k / n, x = S.TargetSide > 0 ? 27.5 * Math.Cos(ang) : 30.0 * (k + 1), y = S.TargetSide > 0 ? 27.5 * Math.Sin(ang) : 0;
+            double ang = 2 * Math.PI * k / n, x = S.TargetSide > 0 ? RingR * Math.Cos(ang) : 30.0 * (k + 1), y = S.TargetSide > 0 ? RingR * Math.Sin(ang) : 0;
             await SyncScene();
             double[] g = S.BackgroundGate(S.RoiZ0, S.RoiZ1);
             double[] w = await WindowT(g[0], g[1], "背景框（全孔径，到 " + Theme.Num(g[1] * 1e6, "0.0") + " µs）");   // 连采：按需开窗
@@ -2524,7 +2547,9 @@ namespace UndtSim
             return p;
         }
 
-        Task AimHoldout() { return Aim(null, S.Holdout.Depth, holdGain.Value, "target", S.TargetT, S.TargetSide, 200 + holdMount); }   // 第一次耦合连采（默认 8 帧）：按需开窗
+        // 标题每次对准时按填好的写（以前只在进第 ④ 步时写一次，那时还空着，填了、采了还是「Φ— 深 —」）
+        string HoldCaption() { return "留出缺陷 " + (S.Holdout.Kind == "sdh" ? "横通孔 ⌀" : "平底孔 Φ") + (double.IsNaN(S.Holdout.Dia) ? "—" : Theme.Num(S.Holdout.Dia, "0.#")) + " 深 " + Mm(S.Holdout.Depth); }
+        Task AimHoldout() { Scope.Caption = HoldCaption(); return Aim(null, S.Holdout.Depth, holdGain.Value, "target", S.TargetT, S.TargetSide, 200 + holdMount); }   // 第一次耦合连采（默认 8 帧）：按需开窗
 
         /// <summary>CTFM 发法（采集程序的 tx_plan）：从 0 号起，一组 txCount 个、间隔 txStep；一组比探头多、超过设备一次 64 个就拦。</summary>
         Dictionary<string, object> TxPlan()
@@ -2538,7 +2563,7 @@ namespace UndtSim
         void ShowHoldout()
         {
             ReadTarget();
-            Scope.Caption = "留出缺陷 " + (S.Holdout.Kind == "sdh" ? "横通孔 ⌀" : "平底孔 Φ") + (double.IsNaN(S.Holdout.Dia) ? "—" : Theme.Num(S.Holdout.Dia, "0.#")) + " 深 " + Mm(S.Holdout.Depth);
+            Scope.Caption = HoldCaption();
             if (Missing(HoldBoxes()) != null) { Say("可选：填好留出缺陷（类型、深度、孔径）再采；然后开始求解", Theme.Muted); return; }
             if (connected && !Import && !busy && IsHandleCreated) BeginInvoke(new Action(async () => await Do(AimHoldout)));
         }
