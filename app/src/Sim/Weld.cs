@@ -54,6 +54,31 @@ namespace UndtSim
             return pts.ToArray();
         }
 
+        /// <summary>闭合多边形围不成一个简单的面：边自相交（顶点顺序绕成「8」字）、顶点落在不相邻的边上、或面积为 0（全在一条线上）。
+        /// 内核按有向面积定外法向、按边算散射，自相交的多边形没有一致的内外，照算会出假回波；所以拦计算（模型树 ⚠），截面和三维照样画出来好让人看清哪儿绕错了。</summary>
+        internal static string PolygonFault(double[][] p)
+        {
+            int n = p.Length;
+            Func<double[], double[], double[], double> cross = (a, b, c) => (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+            Func<double[], double[], double[], bool> on = (a, b, c) => Math.Min(a[0], b[0]) <= c[0] && c[0] <= Math.Max(a[0], b[0]) && Math.Min(a[1], b[1]) <= c[1] && c[1] <= Math.Max(a[1], b[1]);
+            for (int i = 0; i < n; i++)
+                for (int j = i + 2; j < n; j++)
+                {
+                    if (i == 0 && j == n - 1) continue;   // 首尾两条边本来就共用第 0 个顶点
+                    double[] a = p[i], b = p[(i + 1) % n], c = p[j], d = p[(j + 1) % n];
+                    double d1 = cross(c, d, a), d2 = cross(c, d, b), d3 = cross(a, b, c), d4 = cross(a, b, d);
+                    bool hit = (d1 > 0 && d2 < 0 || d1 < 0 && d2 > 0) && (d3 > 0 && d4 < 0 || d3 < 0 && d4 > 0)
+                        || d1 == 0 && on(c, d, a) || d2 == 0 && on(c, d, b) || d3 == 0 && on(a, b, c) || d4 == 0 && on(a, b, d);
+                    if (hit) return "顶点 " + (i + 1) + "–" + (i + 2) + " 的边和顶点 " + (j + 1) + "–" + ((j + 1) % n + 1) + " 的边相交：多边形不能自相交，按外轮廓一圈的顺序排顶点";
+                }
+            // 先查相交再查面积：对称的「8」字有向面积正好是 0，先查面积会误报成「在一条线上」
+            double area = 0;
+            for (int i = 0; i < n; i++) area += p[i][0] * p[(i + 1) % n][1] - p[(i + 1) % n][0] * p[i][1];
+            double span = p.Max(q => Math.Max(Math.Abs(q[0]), Math.Abs(q[1]))) + 1;
+            if (Math.Abs(area) / 2 <= 1e-9 * span * span) return "顶点都在一条线上，围不成面积";
+            return null;
+        }
+
         /// <summary>截面上的轮廓（mm）：线段型（裂纹、折线、平底孔圆盘在截面上的弦）是顶点序列，闭合型（孔、刻槽、多边形空腔）是多边形，供截面图和三维用。</summary>
         public double[][] Outline(double T, double y)
         {
@@ -429,6 +454,8 @@ namespace UndtSim
                 if (!f.On) continue;
                 string e;
                 if ((f.Type == "polyline" || f.Type == "polygon") && f.Polyline(out e) == null) return new Problem(StageFlaws, k, f.Id + "：" + e);
+                double[][] pg;
+                if (f.Type == "polygon" && (pg = f.Polyline(out e)) != null && (e = WeldFlaw.PolygonFault(pg)) != null) return new Problem(StageFlaws, k, f.Id + "：" + e);
                 if (!f.Point && f.Y1 < f.Y0) return new Problem(StageFlaws, k, f.Id + "：沿焊缝范围起点大于终点");
                 if (f.Type == "notch" && f.Size >= T) return new Problem(StageFlaws, k, f.Id + "：刻槽深度要小于板厚");
                 if (f.Point && !(Length > 0)) return new Problem(StageFlaws, k, f.Id + "：" + f.KindName + "是点状缺陷，探头阵元长度要大于 0");
