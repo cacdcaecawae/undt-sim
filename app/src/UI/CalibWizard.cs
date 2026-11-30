@@ -668,6 +668,12 @@ namespace UndtSim
         int maxPoints = 4095;                                   // 设备一条 A 扫最多几个点（连上时读）：满窗按它开
         /// <summary>传输：td-test-2 的 mini 设 100 MB/s 实测约 50（TPAC software DEVLOG 2026-11-19：一帧 16 MB 约 3.1 帧/s），TpacGrab 也按 50 MB/s 排时隙。</summary>
         const double Throughput = 50e6;
+        /// <summary>一次采集请求里传帧以外的时间（下发设置、逐 cycle 读回、扔掉切换后的第一帧、等新帧、写盘）：第一次采完按实测记，没采过 NaN。
+        /// td-test-2 实测 128 阵元满窗单帧一次约 20 s（传帧约 2.7 s，其余约 17 s，2026-11-30）。</summary>
+        double reqOverhead = double.NaN;
+        // 进行中的动作：状态条写「这一步 · 在做什么 … N s」每秒走秒（真机一个动作要几十秒到几分钟，以前点了状态条一声不吭）
+        System.Diagnostics.Stopwatch busyWatch;
+        string phase, ticked;
         // 版面：白色标题栏 | 浅灰底的正文（左栏定宽卡片 + 右栏白色 A 扫面板）| 白色底栏
         readonly Panel body = new Panel { BackColor = Theme.Back }, left = new Panel { BackColor = Theme.Back };
         readonly Surface right = new Surface();
@@ -700,7 +706,7 @@ namespace UndtSim
         RButton MakeAct(int page, Func<string> text, Func<Task> run, Func<bool> done = null, Func<string> doneText = null, Func<bool> ready = null, Func<bool> show = null, bool helper = false)
         {
             var a = new Act { B = new RButton(), Page = page, Text = text, DoneText = doneText ?? (() => "✓ 重采"), Show = show ?? (() => true), Ready = ready ?? (() => true), Done = done ?? (() => false), Helper = helper };
-            a.B.Click += async (s, e) => await Do(run);
+            a.B.Click += async (s, e) => await Do(run, a.Text());
             acts.Add(a);
             PaintAct(a, 0);
             return a.B;
@@ -936,6 +942,10 @@ namespace UndtSim
 
         void Say(string text, Color c) { Status.Text = text; Status.ForeColor = c; }
 
+        /// <summary>进行中的动作换到下一个阶段（对准、调增益、采第几档……）：状态条马上改写并接着走秒；没有动作在跑（换页时自动对准）只记下不写。</summary>
+        void Phase(string text) { phase = text; Tick(); }
+        void Tick() { if (busyWatch == null) return; ticked = phase + " … " + (int)busyWatch.Elapsed.TotalSeconds + " s"; Say(ticked, Theme.Muted); }
+
         // 行：灰字名字 + 控件 + 单位
         internal static Control Row(params object[] items)
         {
@@ -962,17 +972,30 @@ namespace UndtSim
         void AddCards(int k, params Control[] cards) { pageCards[k].AddRange(cards); Pages[k].Controls.AddRange(cards); }
 
         /// <summary>跑一个采集 / 求解动作：期间暂停预览；失败在状态条写红字（采集程序、Python 给的原因原样显示），不弹窗、不崩。</summary>
-        internal async Task<bool> Do(Func<Task> act)
+        internal async Task<bool> Do(Func<Task> act, string label = null)
         {
             if (busy) return false;
             busy = true;
             foreach (NumBox n in AllNum()) n.Commit();
-            try { await act(); return true; }
+            // 走秒：动作中间有人另写了状态（橙字提醒、阶段结果）就不盖掉它，下一个 Phase 再接着走
+            busyWatch = System.Diagnostics.Stopwatch.StartNew();
+            Phase(label ?? "处理中");
+            var tick = new Timer { Interval = 1000 };
+            tick.Tick += (s, e) => { if (Status.Text == ticked) Tick(); };
+            tick.Start();
+            try
+            {
+                await act();
+                if (!IsDisposed && Status.Text == ticked) Say((label ?? "处理") + " 完成 · " + (int)busyWatch.Elapsed.TotalSeconds + " s", Theme.Green);   // 动作自己没写结果：至少说一声做完了
+                return true;
+            }
             // 和外部进程（采集程序、Python）打交道的边界：它们的任何失败——报错、超时、被取消、进程没了——都变成状态条上的一行红字，向导不崩
             catch (Exception e)
             { Say(e.Message.Split('\n')[0], Theme.Red); AppendError(e.Message); return false; }
             finally
             {
+                tick.Dispose();
+                busyWatch = null;
                 busy = false;
                 if (!IsDisposed) Changed();
                 if (closeAfter && !IsDisposed) BeginInvoke(new Action(Close));
@@ -1069,14 +1092,13 @@ namespace UndtSim
         {
             tight = false;
             double total = 0, hold = 0;
-            Action<double, double, int> acq = (frames, points, shots) => { double b = frames * FrameBytes(points, shots); total += b; hold = Math.Max(hold, b / Throughput); };
+            // 一次采集请求按住的时间 = 传帧 + 请求本身的开销（下发设置、读回、扔帧；第一次采完按实测，见 reqOverhead）
+            Action<double, double, int> acq = (frames, points, shots) => { double b = frames * FrameBytes(points, shots); total += b; hold = Math.Max(hold, b / Throughput + (double.IsNaN(reqOverhead) ? 0 : reqOverhead)); };
             int n = S.Elements;
-            CalBlock b0 = S.Blocks.FirstOrDefault();
-            if (page == 0 && b0 != null)
+            if (page == 0)
             {
                 for (int k = 0; k < 5; k++) acq(1, maxPoints, n);                        // 增益线性 3 档、对时 2 次：单帧满窗
-                double tz = S.Time(b0.Kind == "plane" ? b0.Height : b0.Depth);
-                acq(Math.Max(2, noiseFrames.Value), FramePoints(Span(tz, tz), false), n);   // 噪底：连采、按需开窗
+                acq(Math.Max(2, noiseFrames.Value), FramePoints(Span(QuietFrom, QuietFrom + 2e-6), false), n);   // 噪底：连采、只开安静段
             }
             else if (page == 1)
                 foreach (CalBlock b in S.Blocks)
@@ -1100,7 +1122,7 @@ namespace UndtSim
             }
             if (total <= 0) return "";
             tight = !double.IsNaN(free) && total > free;
-            return "本步约 " + Bytes(total) + " · 最长一次按住 " + Secs(hold) + (double.IsNaN(free) ? "" : " · 数据盘剩 " + Bytes(free));
+            return "本步约 " + Bytes(total) + " · 最长一次按住" + (double.IsNaN(reqOverhead) ? " ≥ " : "约 ") + Secs(hold) + (double.IsNaN(free) ? "" : " · 数据盘剩 " + Bytes(free));
         }
 
         void Emphasize()
@@ -1346,23 +1368,20 @@ namespace UndtSim
             await Precheck();
             sceneDirty = true;
             await SyncScene();
-            // 真机连接有时要等一两分钟（设备刚被别的程序放开）：状态条走秒，别让人以为卡死；没连上时第一行就写清怎么办（状态条只显示第一行）
+            // 真机连接有时要等一两分钟（设备刚被别的程序放开）：状态条走秒（Do），别让人以为卡死；没连上时第一行就写清怎么办（状态条只显示第一行）
             string addr = address.Text.Trim();
-            var waited = System.Diagnostics.Stopwatch.StartNew();
-            var tick = new Timer { Interval = 1000 };
-            tick.Tick += (s, e) => Say("正在连接 " + addr + " … 已等 " + (int)waited.Elapsed.TotalSeconds + " s（设备刚被别的程序用过时，要 1–2 分钟才放开连接）", Theme.Muted);
+            Phase("正在连接 " + addr + "（设备刚被别的程序用过时，要 1–2 分钟才放开连接）");
             Dictionary<string, object> info;
-            tick.Start();
             try { info = await Grab.Send("connect", new Dictionary<string, object> { { "address", addr }, { "hardware", hardware.Item(hardware.Selected) } }); }
             catch (Exception e) when (!Grab.Mock && (e is InvalidOperationException || e is TimeoutException))
             {
                 throw new InvalidOperationException("没连上设备（" + e.Message.Split('\n')[0] + "）：设备同一时间只接一个连接，PaStudio 等程序刚断开时要 1–2 分钟才放开——确认没有别的程序连着，稍后再点「连接并锁定」", e);
             }
-            finally { tick.Dispose(); }
             device = Grab.Mock ? "mock" : UndtJson.Str(info, "hardware") + " " + UndtJson.Str(info, "serial");
             serial = Grab.Mock ? "" : UndtJson.Str(info, "serial") ?? "";
             maxPoints = (int)UndtJson.Num(info, "max_points", 4095);
             ReadSetup();
+            Phase("下发探头配置、逐 cycle 读回核对");
             await Grab.Send("configure", ProbeReq(rate.Selected + 1));
             await ReadBack();
             LConn.Set(1, (Grab.Mock ? "模拟设备" : UndtJson.Str(info, "hardware") + " " + UndtJson.Str(info, "serial")) + " 已连接");
@@ -1543,6 +1562,7 @@ namespace UndtSim
             double[] w = await WindowT(tp, S.Time(double.IsNaN(zTo) ? depthMm : zTo) * kk, "深度 " + Theme.Num(depthMm, "0.#") + "–" + Theme.Num(double.IsNaN(zTo) ? depthMm : zTo, "0.#") + " mm 的回波", full);
             target = new Dictionary<string, object> { { "gain_analog_db", gain }, { "start_s", w[0] }, { "range_s", w[1] }, { "mock", Place(specimen ?? b.Id, 0, 0, mount) } };
             if (b == null && page == 3 && holdTx.Selected == 1) target["tx_plan"] = TxPlan();
+            Phase("对准 " + Theme.Num(depthMm, "0.#") + " mm 的回波 · 预览一帧");
             var r = await Grab.Send("preview", target);
             int[] a = UndtJson.Arr(r, "ascan").Select(v => Convert.ToInt32(v)).ToArray();
             double t0 = UndtJson.Num(r, "t0_s"), dt = UndtJson.Num(r, "dt_s"), fsc = UndtJson.Num(r, "full_scale", 8192), pulse = 1 / (S.Bw * S.F0);
@@ -1618,6 +1638,7 @@ namespace UndtSim
             if (b != null && !b.Backwall || double.IsNaN(h)) return double.NaN;
             double tp = S.Time(h);
             double[] w = await WindowT(tp, tp, "底面 " + Theme.Num(h, "0.#") + " mm", true);
+            Phase("看 " + Theme.Num(h, "0.#") + " mm 底面定到时比例 · 预览一帧");
             var r = await Grab.Send("preview", new Dictionary<string, object> { { "gain_analog_db", b != null ? loGain.Value : tgtGain.Value }, { "start_s", w[0] }, { "range_s", w[1] }, { "mock", Place(specimen ?? b.Id, 0, 0, mount) } });
             int[] a = UndtJson.Arr(r, "ascan").Select(v => Convert.ToInt32(v)).ToArray();
             double t0 = UndtJson.Num(r, "t0_s"), dt = UndtJson.Num(r, "dt_s"), fsc = UndtJson.Num(r, "full_scale", 8192);
@@ -1746,6 +1767,7 @@ namespace UndtSim
             {
                 string[] files = PickFiles(what);
                 if (files == null || files.Length == 0) throw new InvalidOperationException("没有选文件：" + what);
+                Phase(what + " · 导入 " + files.Length + " 个文件");
                 files = await ConvertMat(files, a.Group);
                 var q = new Dictionary<string, object> { { "files", files }, { "dir", S.Dir }, { "name", a.Group } };
                 if (logGain.On) { q["gain_analog_db"] = a.Gain; q["gain_digital_db"] = digitalGain.Value; }   // #14：不给就只认文件头，默认值不冒充实际增益
@@ -1768,7 +1790,11 @@ namespace UndtSim
                 if (a.Gates.Count > 0) q["gate_s"] = a.Gate;
                 if (a.Gates.Count > 1) q["gates_s"] = a.Gates.Skip(1).ToList();
                 if (over != null) foreach (var kv in over) q[kv.Key] = kv.Value;
+                double expect = reqOverhead + need / Throughput;   // 还没采过（NaN）就不报，不拿只算传帧的 2.7 s 骗人
+                Phase(what + " · 采 " + frames + " 帧" + (double.IsNaN(expect) ? "" : "，约 " + Secs(expect)) + "，探头别动");
+                var sw = System.Diagnostics.Stopwatch.StartNew();
                 r = await Grab.Send("grab", q);
+                reqOverhead = Math.Max(0, sw.Elapsed.TotalSeconds - need / Throughput);
             }
             if (rejectClip && Clipped(r))
             {
@@ -2034,6 +2060,7 @@ namespace UndtSim
             double g = (double)target["gain_analog_db"];
             for (int k = 0; k < 6; k++)
             {
+                Phase("调增益（门内峰值到满刻度 " + Theme.Num(100 * frac, "0") + " %）· 预览 " + Theme.Num(g, "0.#") + " dB");
                 target["gain_analog_db"] = g;
                 var r = await Grab.Send("preview", Request());
                 if (Clipped(r)) { g -= 20; continue; }
@@ -2041,6 +2068,7 @@ namespace UndtSim
                 break;
             }
             target["gain_analog_db"] = g;
+            Phase("调增益 · 按 " + Theme.Num(g, "0.#") + " dB 再看一帧");
             Show(await Grab.Send("preview", Request()));
             return g;
         }
@@ -2382,10 +2410,10 @@ namespace UndtSim
             solving = true;
             try
             {
-                Say("求解 1 / 3：拟合系统量和材料量…", Theme.Accent);
+                Phase("求解 1 / 3：拟合系统量和材料量");
                 await CalibPython.Run(py, "fit", man, "-o", snap);
-                if (hold) { Say("求解 2 / 3：冻结参数预测留出缺陷…", Theme.Accent); await CalibPython.Run(py, "validate", snap, man, "-o", val); }
-                Say("求解 3 / 3：写标定档案…", Theme.Accent);
+                if (hold) { Phase("求解 2 / 3：冻结参数预测留出缺陷"); await CalibPython.Run(py, "validate", snap, man, "-o", val); }
+                Phase("求解 3 / 3：写标定档案");
                 if (hold) await CalibPython.Run(py, "publish", snap, val, "-o", cal); else await CalibPython.Run(py, "publish", snap, "-o", cal);
             }
             finally { solving = false; }

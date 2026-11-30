@@ -2498,7 +2498,12 @@ class UiSmokeTest
                 w.qcPick.Selected = other;
                 Check(!await w.Do(w.CheckLinearity) && w.LastError.Contains("先填体检工件的厚度") && w.LayoutCheck() == null, "其他工件没填厚度：不采，说先填：" + w.LastError.Split('\n')[0]);
                 w.qcT.Text = "300"; w.qcT.Commit();
-                await Step(w.CheckLinearity, "增益线性（300 mm 体检工件）");
+                Check(w.Est.Text.Contains("最长一次按住 ≥"), "还没采过：按住时间只算传帧、写「≥」（真机一次请求另有十几秒开销）：" + w.Est.Text);
+                // 真机 128 阵元一档要 20 s，点了以后状态条要马上说在做什么、走秒，做完写结果（以前一分多钟一声不吭）
+                var lin = w.Do(w.CheckLinearity, "采 3 档（各差 6 dB）");
+                Check(w.Busy && w.Status.Text.Contains(" … ") && w.Status.Text.EndsWith(" s"), "点了「采 3 档」马上有反馈（在做什么 … 秒数）：" + w.Status.Text);
+                if (!await lin) throw new InvalidOperationException("向导「增益线性（300 mm 体检工件）」失败：" + w.LastError);
+                Check(w.Status.Text.StartsWith("增益线性合格") && w.Est.Text.Contains("最长一次按住约"), "做完写结果；采过一次后按住时间按实测：" + w.Status.Text + " | " + w.Est.Text);
                 double tw = w.S.Time(300) / 0.997;   // 模拟的「真机」声速是手册的 0.997
                 Check(w.LLin.State == 1 && w.CurrentGate[0] < tw && tw < w.CurrentGate[1], "300 mm 体检工件：门框在底波（" + (tw * 1e6).ToString("F1") + " µs）上，增益线性合格：" + w.LLin.Text);
                 w.qcPick.Selected = 0;
