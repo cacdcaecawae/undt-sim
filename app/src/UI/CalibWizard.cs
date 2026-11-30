@@ -612,7 +612,10 @@ namespace UndtSim
         internal Segmented Source;                              // 0 直连 TPAC / 1 模拟 / 2 导入文件夹
         TextBox address, probeId, matName;
         Dropdown hardware;
-        internal NumBox nEl, pitch, width, f0, bw, elev, first, cl, ct, rho, baseGain, noiseFrames, digitalGain;
+        internal Dropdown qcPick;      // 第 ① 步的体检样件：试块库里任一块，最后一项「其他工件」填厚度（qcT）
+        List<LibBlock> qcLib;
+        Control qcTRow;
+        internal NumBox nEl, pitch, width, f0, bw, elev, first, cl, ct, rho, baseGain, noiseFrames, digitalGain, qcT;
         internal Segmented rate;
         static readonly string[] Hardware = { "OEMPAmini", "OEMPAmax", "OEMPA1", "OEMPA2" };
         internal string DataRoot;                               // 数据文件夹（这次标定在它下面按开始时间建一个子目录；记住上次选的）
@@ -914,12 +917,12 @@ namespace UndtSim
             for (int i = 0; i < 4; i++) Pages[i].Visible = i == k;
             target = null;
             Scope.Clear();
-            Scope.Caption = k == 0 ? "体检回波：主声脉冲后最强的（可拖门）" : "";
+            Scope.Caption = k == 0 ? "体检回波：体检样件的底面（可拖门）" : "";
             LClip.Set(0, "门内不削波"); LLevel.Set(0, "幅值 20–80 %"); LArrive.Set(0, "到时差 < 1 %（提示）");   // 上一步留下的读数不带过来
             // 探头示意只有一个：第 ① 步在「系统体检」卡片顶上，第 ② 步在「当前试块」卡片顶上
             WizCard host = k == 0 ? checkCard : k == 1 ? blockCard : null;
-            if (host != null && Guide.Parent != host.Body) { host.Body.Controls.Add(Guide); host.Body.Controls.SetChildIndex(Guide, 0); }
-            if (k == 0) Guide.Show(WizardGuide.Kind.Hold, "探头按在任一试块的强回波上不动，约 2 分钟");
+            if (host != null && Guide.Parent != host.Body) { host.Body.Controls.Add(Guide); host.Body.Controls.SetChildIndex(Guide, k == 0 ? 1 : 0); }   // 第 ① 步排在「体检样件」那行下面
+            if (k == 0) Guide.Show(WizardGuide.Kind.Hold, QcHint);
             if (k == 1) ShowBlock();
             Say(k == 0 ? "选采集源并连接，然后做 3 项体检" : k == 1 ? "逐块采集：先低增益看一眼底面定声速比例（自动），再高增益采孔、低增益采台阶面 / 底波，各重耦合 3 次" :
                 k == 2 ? "目标件：同批沿用参考块，不同批独立标定（底波 + 母材多位置）" : "可选：采留出缺陷；然后开始求解", Theme.Muted);
@@ -1221,8 +1224,17 @@ namespace UndtSim
             TNoise = new TaskRow(3, "电子噪底与鬼波", Text2("帧数", Theme.Muted, Theme.Small), Box(noiseFrames, 44),
                 MakeAct(0, () => "原地连采", CheckNoise, () => LNoise.State == 1 || LNoise.State == 2, ready: () => connected),
                 MakeAct(0, () => "PRF 减半检查", CheckGhost, () => LGhost.State == 1 || LGhost.State == 2, () => "✓ 重查", () => connected));
+            // 体检样件：第 ① 步自己选（不看第 ② 步的试块清单），按它的底面深度开延迟窗——任何厚度都在 50 MHz 一条 A 扫里，不用为体检换采样率
+            // shortcut: 下拉在打开向导时按试块库列一次，第 ② 步里新加的试块要重开向导才出现在这里
+            qcLib = BlockLibrary.Load().Where(b => b.Check() == null).ToList();
+            qcPick = new Dropdown(qcLib.Select(b => b.Name.Trim()).Concat(new[] { "其他工件（填厚度）" }).ToArray(), 0);
+            qcT = Num(double.NaN, 15, 2000);   // ≥ 15 mm：噪底安静段（2.5–4.5 µs）里不进底波，对时的两个窗起点错得开
+            qcTRow = Row("厚度", Box(qcT, 50), "mm");
+            qcTRow.Visible = false;
+            qcPick.Changed += k => { qcTRow.Visible = k == qcLib.Count; sceneDirty = true; if (page == 0) Guide.Show(WizardGuide.Kind.Hold, QcHint); Changed(); Arrange(); };
+            qcT.ValueChanged += (s, e) => { sceneDirty = true; if (page == 0) Guide.Show(WizardGuide.Kind.Hold, QcHint); };
             Guide.Margin = new Padding(0, Theme.Px(2), 0, Theme.Px(12));   // 高度在 LayoutPage 里按左栏的空给
-            checkCard = new WizCard("系统体检", Guide, TLin, TTim, TNoise) { Sub = "3 项 · 增益、对时、噪底" };
+            checkCard = new WizCard("系统体检", Row("体检样件", qcPick, qcTRow), Guide, TLin, TTim, TNoise) { Sub = "3 项 · 增益、对时、噪底" };
             AddCards(0, card1, checkCard);
             return p;
         }
@@ -1345,9 +1357,11 @@ namespace UndtSim
             LConn.Set(1, (Grab.Mock ? "模拟设备" : UndtJson.Str(info, "hardware") + " " + UndtJson.Str(info, "serial")) + " 已连接");
             connected = true;
             foreach (Control c in new Control[] { address, hardware, probeId, nEl, first, pitch, width, f0, bw, elev, rate }) c.Enabled = false;   // 锁死非增益参数
-            await AimQc(baseGain.Value, false);
+            string aimErr = null;
+            try { await AimQc(baseGain.Value); }
+            catch (InvalidOperationException e) { aimErr = e.Message; }   // 体检工件厚度还没填：连上照算，点体检时再拦
             live.Start();
-            Say("已连接并锁定探头、采样率；只允许改增益、采集窗和留出缺陷的发法", Theme.Green);
+            Say(aimErr != null ? "已连接；" + aimErr : "已连接并锁定探头、采样率；只允许改增益、采集窗和留出缺陷的发法", aimErr != null ? Theme.Orange : Theme.Green);
         }
 
         /// <summary>设备读回三态（#1）：confirmed 绿、unsupported（设备没有读回接口）橙、mismatch（读回和设置明确不符）红——有红的就不算连上、不许正式采集。</summary>
@@ -1414,7 +1428,7 @@ namespace UndtSim
             RateButton.Visible = false;
             connected = true;
             Say("已切到 25 MHz（设备重新配置并读回核对）；之前 50 MHz 采的数据照样有效", Theme.Green);
-            if (page == 0) await AimQc(baseGain.Value, false); else if (page == 1 && Current != null) await AimBlock(Current); else if (page == 2) await AimTarget();
+            if (page == 0) await AimQc(baseGain.Value); else if (page == 1 && Current != null) await AimBlock(Current); else if (page == 2) await AimTarget();
             live.Start();
         }
 
@@ -1428,7 +1442,10 @@ namespace UndtSim
                 ? new Dictionary<string, object> { { "kind", "sdh" }, { "x_m", 0.0 }, { "z_m", b.Depth / 1e3 }, { "radius_m", b.Dia / 2e3 } }
                 : new Dictionary<string, object> { { "kind", "fbh" }, { "x_m", 0.0 }, { "z_m", b.Depth / 1e3 }, { "diameter_m", b.Dia / 1e3 } };
             var sp = new Dictionary<string, object>();
-            foreach (CalBlock b in S.Blocks)
+            var blocks = S.Blocks.ToList();
+            CalBlock qb = QcPicked;   // 体检样件不一定在第 ② 步的清单里
+            if (qb != null && blocks.All(b => b.Id != qb.Id)) blocks.Add(qb);
+            foreach (CalBlock b in blocks)
             {
                 var fl = new List<object>();
                 if (b.Kind != "plane") fl.Add(hole(b));
@@ -1760,81 +1777,49 @@ namespace UndtSim
             return r;
         }
 
-        // ---------------- 第 ① 步体检：不看试块清单 ----------------
-        // 体检查的是仪器（增益步进、采集窗起点、噪底、鬼波），任何稳定的强回波都行：不用知道它多深、在哪块试块上，采集组也不随试块表作废。
+        // ---------------- 第 ① 步体检：自己选体检样件，不看第 ② 步的试块清单 ----------------
+        // 体检查的是仪器（增益步进、采集窗起点、噪底、鬼波），用的是体检样件的底面：知道它多深，延迟窗就开到底波附近（任何厚度 50 MHz 一条 A 扫装得下），
+        // 门按位置找（沉孔底和底面按位置认开，见 Aim）；采集组不挂试块行、标签 qc-echo，改试块表不作废它们。
 
-        const string QcSpecimen = "qc-echo", QcKey = "qc";   // 体检采集组的试块标签；拖过的体检门按 QcKey 记
-        const double QuietFrom = 2.5e-6;                     // 主声脉冲之后从这里起算（钢里 7 mm）
-        double[] importQc;                                    // 导入模式的体检门（见 QcAfterImport）
+        const string QcSpecimen = "qc-echo";   // 体检采集组的试块标签
+        const double QuietFrom = 2.5e-6;       // 噪底安静段从主声脉冲之后这里起算（钢里 7 mm）
 
-        /// <summary>模拟模式里体检时探头放在哪：清单第 1 块（只有模拟要知道；真机上就是探头实际按着的那块）。</summary>
-        string MockSpecimen { get { return S.Blocks.Count > 0 ? S.Blocks[0].Id : "target"; } }
-
-        /// <summary>对准体检回波：满窗从 0 录起、预览一帧，主声脉冲之后最强的那个当体检回波（QcGate）；A 扫整条都显示、门可拖（拖到想要的回波上，之后照用）。
-        /// 没找到回波：need 时报错，刚连上时只提示（探头可能还没放上去）。</summary>
-        async Task AimQc(double gain, bool need)
+        /// <summary>选中的体检样件做成一块只看底面的 CalBlock；「其他工件」厚度没填返回 null。</summary>
+        internal CalBlock QcPicked
         {
-            if (!connected) throw new InvalidOperationException("先在第 ① 步连接（或选导入文件夹）");
-            if (Import) { target = null; return; }
-            await SyncScene();
-            double[] w = await WindowT(0, 0, "体检回波", true);
-            target = new Dictionary<string, object> { { "gain_analog_db", gain }, { "start_s", w[0] }, { "range_s", w[1] }, { "mock", Place(MockSpecimen) }, { "_key", QcKey } };
-            var r = await Grab.Send("preview", target);
-            double[] manual;
-            double[] gate = QcGate(Trace(r), UndtJson.Num(r, "t0_s"), UndtJson.Num(r, "dt_s"), UndtJson.Num(r, "full_scale", 8192), manualGates.TryGetValue(QcKey, out manual) ? manual : null);
-            Scope.Clear();
-            Scope.Draggable = true;
-            if (gate != null) { target["gate_s"] = gate; Scope.GateFrom = gate[0]; Scope.GateTo = gate[1]; Scope.ViewFrom = 0; Scope.ViewTo = 3 * gate[1]; }   // 显示到门后沿的 3 倍：孔、台阶面、底面、二次底波都在（整条满窗 164 µs 回波挤在左边十分之一）；记录照样满窗
-            Show(r);
-            const string none = "A 扫上没看到回波（主声脉冲之后都不到满刻度 5 %）：探头涂好耦合剂按在任一试块上，或调高「起始增益」";
-            if (gate == null && need) throw new InvalidOperationException(none);
-            if (gate == null) Say(none, Theme.Orange);
+            get
+            {
+                if (qcPick.Selected < qcLib.Count) return qcLib[qcPick.Selected].ToCalBlock();
+                return double.IsNaN(qcT.Value) ? null : new CalBlock { Id = "qc-part", Tag = "qc-part", Kind = "plane", Height = qcT.Value, Side = 0, Backwall = true };
+            }
         }
 
-        static int[] Trace(Dictionary<string, object> r) { return (UndtJson.Arr(r, "ascan") ?? new object[0]).Select(v => Convert.ToInt32(v)).ToArray(); }
+        CalBlock QcBlock { get { CalBlock b = QcPicked; if (b == null) throw new InvalidOperationException("先填体检工件的厚度（≥ 15 mm）"); return b; } }
 
-        /// <summary>体检回波的门：拖过的门（manual）里有回波就照用；不然取 QuietFrom 之后最强的样点，门 = 峰前 1.5 µs 到峰后 2.5 µs（几何不知道，没有侧壁护栏线）。
-        /// 范围里最强的都不到满刻度 5 %（只有噪声）返回 null。</summary>
-        internal static double[] QcGate(int[] a, double t0, double dt, double fullScale, double[] manual)
+        string QcHint
         {
-            double lo = manual != null ? manual[0] : QuietFrom, hi = manual != null ? manual[1] : double.MaxValue;
-            int k0 = Math.Max(0, (int)Math.Ceiling((lo - t0) / dt)), k1 = (int)Math.Min(a.Length - 1, Math.Floor((hi - t0) / dt)), km = -1;
-            for (int i = k0; i <= k1; i++) if (km < 0 || Math.Abs(a[i]) > Math.Abs(a[km])) km = i;
-            if (km < 0 || Math.Abs(a[km]) <= 0.05 * fullScale) return null;
-            if (manual != null) return (double[])manual.Clone();
-            double te = t0 + km * dt;
-            return new[] { Math.Max(t0, te - 1.5e-6), te + 2.5e-6 };
+            get
+            {
+                if (qcPick.Selected < qcLib.Count) return "探头放在 " + qcPick.Item(qcPick.Selected) + " 上端面正中、对着底面按住不动，约 2 分钟";
+                return double.IsNaN(qcT.Value) ? "先填体检工件的厚度；探头放在它平整的端面上、对着底面按住不动" : "探头放在工件平整的端面上、对着 " + Theme.Num(qcT.Value, "0.#") + " mm 的底面按住不动，约 2 分钟";
+            }
         }
 
-        /// <summary>导入模式没有预览：第一份体检文件不带门导进来，在它的 A 扫上按 QcGate 找体检门、补进这一组，之后几份都带这个门。</summary>
-        void QcAfterImport(CalAcq a, Dictionary<string, object> r)
-        {
-            if (!Import || a.Gate != null) return;
-            importQc = QcGate(Trace(r), UndtJson.Num(r, "t0_s"), UndtJson.Num(r, "dt_s"), UndtJson.Num(r, "full_scale", 8192), null);
-            if (importQc == null) { S.Remove(a.Group); throw new InvalidOperationException("导入的体检文件里没找到回波（主声脉冲之后都不到满刻度 5 %）"); }
-            a.Gate = importQc;
-        }
+        /// <summary>对准体检样件的底面（满窗、按名义声速 ±10 % 找、拖过的门照用，见 Aim）。导入模式 Aim 直接返回，门用 NominalGate。</summary>
+        Task AimQc(double gain) { CalBlock b = QcBlock; return Aim(b, b.Height, gain); }
+
+        double[] QcImportGate { get { CalBlock b = QcBlock; return NominalGate(b.Height, b.Side); } }
 
         internal async Task CheckLinearity()
         {
             double g = baseGain.Value;
-            if (!Import)
-            {
-                await AimQc(g, true);
-                baseGain.Value = g = await FitGain(0.6) - 12;   // 最高一档（+12 dB）落在满刻度 60 %：三档都不削波
-            }
+            await AimQc(g);
+            if (!Import) baseGain.Value = g = await FitGain(0.6) - 12;   // 最高一档（+12 dB）落在满刻度 60 %：三档都不削波
             var peaks = new List<double>();
             for (int k = 0; k < 3; k++)
             {
-                var a = new CalAcq { Group = "lin-" + k, Purpose = "lin", Gain = g + 6 * k, Gate = Import ? importQc : AimGate };
-                var r = await Acquire(a, 1, QcSpecimen, CalibSession.RefMat, "增益线性 第 " + (k + 1) + " 档");
-                QcAfterImport(a, r);
+                var r = await Acquire(new CalAcq { Group = "lin-" + k, Purpose = "lin", Gain = g + 6 * k, Gate = Import ? QcImportGate : AimGate }, 1, QcSpecimen, CalibSession.RefMat, "增益线性 第 " + (k + 1) + " 档");
                 peaks.Add(UndtJson.Num(UndtJson.Get(r, "metrics"), "peak_gate"));
-            }
-            if (Import)   // 第一份是不带门导的，没有门内峰值：求解端按门内全部收发对核对
-            {
-                LLin.Set(2, "求解时核对");
-                return;
             }
             double d1 = 20 * Math.Log10(peaks[1] / peaks[0]), d2 = 20 * Math.Log10(peaks[2] / peaks[1]);
             bool ok = Math.Abs(d1 - 6) <= 0.5 && Math.Abs(d2 - 6) <= 0.5;
@@ -1846,19 +1831,16 @@ namespace UndtSim
         {
             if (Import)
             {
-                foreach (string k in new[] { "a", "b" })
-                {
-                    var a = new CalAcq { Group = "tim-" + k, Purpose = "tim", Gain = baseGain.Value, Gate = importQc };
-                    QcAfterImport(a, await Acquire(a, 1, QcSpecimen, CalibSession.RefMat, "延迟窗对时 窗 " + k));
-                }
+                double[] ig = QcImportGate;
+                foreach (string k in new[] { "a", "b" }) await Acquire(new CalAcq { Group = "tim-" + k, Purpose = "tim", Gain = baseGain.Value, Gate = ig }, 1, QcSpecimen, CalibSession.RefMat, "延迟窗对时 窗 " + k);
                 LTim.Set(2, "求解时核对");
                 return;
             }
-            await AimQc(baseGain.Value, true);
+            await AimQc(baseGain.Value);
             baseGain.Value = await FitGain(0.5);
             double[] gate = AimGate;
             double fsHz = 50e6 / (rate.Selected + 1), s0 = Math.Max(0, Math.Floor((gate[0] - 14e-6) * fsHz) / fsHz), shift = Math.Min(10e-6, Math.Floor((gate[0] - 1e-6 - s0) * fsHz) / fsHz);
-            if (shift < 2e-6) throw new InvalidOperationException("体检回波太浅（" + Theme.Num(gate[0] * 1e6, "0.#") + " µs），两个窗的起点没法错开：在 A 扫上把门拖到更深的回波上，或把探头放到更高的试块上");
+            if (shift < 2e-6) throw new InvalidOperationException("体检回波太浅（" + Theme.Num(gate[0] * 1e6, "0.#") + " µs），两个窗的起点没法错开：换厚一点的体检样件");
             var at = new List<double>();
             for (int k = 0; k < 2; k++)
             {
@@ -1886,9 +1868,10 @@ namespace UndtSim
                 // 噪底不要回波：帧间差分（相干回波本来就抵消，削波的样点求解端不算），门放在主声脉冲之后、通常任何反射体之前的安静段；连采按需开窗
                 // shortcut: 固定 2.5–4.5 µs（钢里 7–13 mm）；真机主声脉冲拖得比 2.5 µs 长时这段削波、能用的样点少，到时按实测往后挪
                 quiet = new[] { QuietFrom, QuietFrom + 2e-6 };
+                string at = QcBlock.Id;   // 体检工件没填厚度就先拦（探头在哪只有模拟要知道）
                 await SyncScene();
                 double[] w = await WindowT(quiet[0], quiet[1], "噪底");
-                target = new Dictionary<string, object> { { "gain_analog_db", g }, { "start_s", w[0] }, { "range_s", w[1] }, { "mock", Place(MockSpecimen) } };
+                target = new Dictionary<string, object> { { "gain_analog_db", g }, { "start_s", w[0] }, { "range_s", w[1] }, { "mock", Place(at) } };
                 Scope.Clear();
                 Scope.GateFrom = quiet[0]; Scope.GateTo = quiet[1];
             }
@@ -1902,7 +1885,7 @@ namespace UndtSim
         internal async Task CheckGhost()
         {
             if (Import) { LGhost.Set(2, "鬼波（导入不查）"); return; }
-            await AimQc(baseGain.Value, true);   // 整条满窗、带着体检回波比（噪底那一窗只有噪声，相关系数本来就低）
+            await AimQc(baseGain.Value);   // 满窗、带着体检回波比（噪底那一窗只有噪声，相关系数本来就低）
             var q = Request();
             int[] a = UndtJson.Arr(await Grab.Send("preview", q), "ascan").Select(v => System.Convert.ToInt32(v)).ToArray();
             q["prf_scale"] = 0.5;

@@ -2450,14 +2450,6 @@ class UiSmokeTest
         int kw = CalibWizard.WallPeak(wall, 0, 20e-9, 15.25e-6, 13.56e-6, 0.29e-6, 8192), kw0 = CalibWizard.WallPeak(wall, 0, 20e-9, 15.25e-6, 0, 0.29e-6, 8192);
         Check(Math.Abs(kw * 20e-9 / 15.25e-6 - 1.02) < 0.002 && kw0 >= 0 && CalibWizard.WallPeak(new int[1000], 0, 20e-9, 15.25e-6, 13.56e-6, 0.29e-6, 8192) < 0,
             "认底面：台阶面和底面一样强时认出底面（比例 " + (kw * 20e-9 / 15.25e-6).ToString("F4") + "）、没回波不认");
-        // 第 ① 步体检回波（不看试块清单）：主声脉冲（0–2 µs 满刻度）不算，之后最强的当体检回波；拖过的门里有回波就照用；只有噪声不认
-        int[] qcA = new int[1000];   // t0 = 0、dt = 20 ns
-        for (int i = 0; i < 100; i++) qcA[i] = 8192;
-        qcA[400] = 3000; qcA[760] = 5000;   // 8 µs 的孔、15.2 µs 的底面
-        double[] qg = CalibWizard.QcGate(qcA, 0, 20e-9, 8192, null), qm = CalibWizard.QcGate(qcA, 0, 20e-9, 8192, new[] { 7e-6, 9e-6 });
-        Check(qg != null && Math.Abs(qg[0] - 13.7e-6) < 1e-9 && Math.Abs(qg[1] - 17.7e-6) < 1e-9 && qm != null && qm[0] == 7e-6 && qm[1] == 9e-6
-            && CalibWizard.QcGate(qcA, 0, 20e-9, 8192, new[] { 10e-6, 12e-6 }) == null && CalibWizard.QcGate(new int[1000], 0, 20e-9, 8192, null) == null,
-            "体检回波：跳过主声脉冲取最强的（底面 15.2 µs，门 13.7–17.7 µs）、拖过的门照用、门里没回波 / 只有噪声不认");
         string skip =!live ? "没有真内核" : !File.Exists(GrabClient.Exe) ? "没有 bin\\TpacGrab.exe" : CalibPython.Find() == null ? "没有 Python 标定环境（.venv / UNDT_PYTHON）" : null;
         if (skip != null) { Console.WriteLine("SKIP 标定向导端到端：" + skip); return; }
         string tmp = Path.Combine(Path.GetTempPath(), "undt_wizard_" + System.Diagnostics.Process.GetCurrentProcess().Id);
@@ -2493,8 +2485,23 @@ class UiSmokeTest
                 Check(new[] { w.LConn, w.LTgc, w.LAvg, w.LRaw, w.LTx, w.LAper }.All(l => l.State == 1) && !w.nEl.Enabled && !w.pitch.Enabled && !w.rate.Enabled && w.baseGain.Enabled,
                     "第 ① 步：连上后六盏读回灯都绿（已连接、TGC 关、检波 / 平均关、原始 RF、CTFM 单阵元发射、接收孔径），探头和采样率锁死，增益还能改：" + string.Join(" | ", new[] { w.LConn, w.LTgc, w.LAvg, w.LRaw, w.LTx, w.LAper }.Select(l => l.Text)));
                 Check(w.Primary != null && w.Primary.Text.StartsWith("采 3 档"), "连上后主按钮移到下一件事「采 3 档」：" + (w.Primary == null ? "没有" : w.Primary.Text));
+                // 体检样件第 ① 步自己选：试块库里每块 + 最后「其他工件」填厚度；厚度没填不采；填了按它的底面开延迟窗、门框在底波上
+                int other = w.qcPick.Count - 1;
+                Check(other == BlockLibrary.Load().Count(b => b.Check() == null) && w.qcPick.Item(other).StartsWith("其他工件"), "体检样件：试块库 " + other + " 块 + 「其他工件」");
+                w.qcPick.Selected = other;
+                Check(!await w.Do(w.CheckLinearity) && w.LastError.Contains("先填体检工件的厚度") && w.LayoutCheck() == null, "其他工件没填厚度：不采，说先填：" + w.LastError.Split('\n')[0]);
+                w.qcT.Text = "300"; w.qcT.Commit();
+                await Step(w.CheckLinearity, "增益线性（300 mm 体检工件）");
+                double tw = w.S.Time(300) / 0.997;   // 模拟的「真机」声速是手册的 0.997
+                Check(w.LLin.State == 1 && w.CurrentGate[0] < tw && tw < w.CurrentGate[1], "300 mm 体检工件：门框在底波（" + (tw * 1e6).ToString("F1") + " µs）上，增益线性合格：" + w.LLin.Text);
+                w.qcPick.Selected = 0;
             }
             await Step(w.CheckLinearity, "增益线性");
+            if (files == null)
+            {
+                double tq = w.S.Time(w.QcPicked.Height) / 0.997;
+                Check(w.CurrentGate[0] < tq && tq < w.CurrentGate[1], "体检门框在体检样件「" + w.qcPick.Item(0) + "」的底波（" + (tq * 1e6).ToString("F1") + " µs）上");
+            }
             await Step(w.CheckTiming, "延迟窗对时");
             await Step(w.CheckNoise, "噪底");
             if (files == null) Check(w.Scope.Trace != null && w.Scope.Trace.Length < 1000, "噪底连采按需开窗（不满窗）：" + (w.Scope.Trace == null ? 0 : w.Scope.Trace.Length) + " 点");
