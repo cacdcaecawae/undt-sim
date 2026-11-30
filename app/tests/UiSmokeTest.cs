@@ -2349,6 +2349,13 @@ class UiSmokeTest
     {
         string keep = BlockLibrary.FilePath;
         BlockLibrary.FilePath = Path.Combine(Path.GetTempPath(), "undt_blocks_" + Guid.NewGuid().ToString("N") + ".json");
+        // 工程是接触式探头：向导的探头参数和摘要用工程的（用户在工作台改成 128 阵元，向导还写 16）；楔块探头的工程不动记住的。不显示、不关窗（不写 wizard.txt）
+        var contact = new WeldSetup { HasWedge = false, Elements = 128, Pitch = 0.8, ElemWidth = 0.7, Length = 12, Freq = 5, Band = 70 };
+        using (var cw = new CalibWizard(f, null, contact))
+            Check(cw.nEl.Value == 128 && Math.Abs(cw.pitch.Value - 0.8) < 1e-9 && Math.Abs(cw.width.Value - 0.7) < 1e-9 && cw.elev.Value == 12 && cw.f0.Value == 5 && cw.summary.Text.Contains("128 阵元 · 5 MHz"),
+                "接触式工程打开向导：探头用工程的 128 阵元 / 0.8 / 0.7 / 12 mm / 5 MHz，摘要「" + cw.summary.Text + "」");
+        using (var ww = new CalibWizard(f, null, new WeldSetup { Elements = 64 }))
+            Check(ww.nEl.Value != 64, "楔块探头的工程不改向导的探头（向导只标接触式）：阵元数 " + ww.nEl.Value);
         f.OpenCalibWizard(false);
         CalibWizard w = f.Wizard;
         try

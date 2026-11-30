@@ -568,7 +568,7 @@ namespace UndtSim
         internal void OpenCalibWizard(bool modal = true)
         {
             // 「立即应用」= 绑上 + 马上算一帧（还没算过、手动模式下也算：按钮说的是立即应用）；实时模式下 Changed() 已经发了，不重发
-            var w = new CalibWizard(this, path => { if (ImportCalibration(path) == null && (fresh || manual)) ComputeNow(); });
+            var w = new CalibWizard(this, path => { if (ImportCalibration(path) == null && (fresh || manual)) ComputeNow(); }, setup);
             Wizard = w;
             w.FormClosed += (s, e) => { if (Wizard == w) Wizard = null; };
             if (modal) using (w) w.ShowDialog(this);

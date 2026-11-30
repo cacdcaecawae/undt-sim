@@ -619,7 +619,8 @@ namespace UndtSim
         internal Segmented rate;
         static readonly string[] Hardware = { "OEMPAmini", "OEMPAmax", "OEMPA1", "OEMPA2" };
         internal string DataRoot;                               // 数据文件夹（这次标定在它下面按开始时间建一个子目录；记住上次选的）
-        Label summary, dataLabel;
+        internal Label summary;
+        Label dataLabel;
         RButton editToggle;
         Control editArea, addressRow, digitalRow;
         internal OnOff logGain;
@@ -729,7 +730,7 @@ namespace UndtSim
         internal CalBlock Current { get { return S.Blocks.Count == 0 ? null : S.Blocks[Table.Selected]; } }
         string DatasetId { get { return "wizard-" + Path.GetFileName(S.Dir); } }
 
-        public CalibWizard(Form owner, Action<string> apply)
+        public CalibWizard(Form owner, Action<string> apply, WeldSetup project = null)
         {
             this.apply = apply;
             Text = "实验标定向导";
@@ -775,6 +776,8 @@ namespace UndtSim
             if (S.Blocks.Count == 0) S.Blocks.Add(new CalBlock { Id = "块1", Tag = "块1" });
             Pages[0] = Page1(); Pages[1] = Page2(); Pages[2] = Page3(); Pages[3] = Page4();
             ApplyPrefs(prefs);
+            if (project != null && !project.HasWedge) FromProject(project);
+            ReadSetup();   // 代码里改框不触发 Changed：不读进来，「probe · 16 阵元」那行摘要还是 S 的初值
             left.Controls.AddRange(Pages);
             Ring.PickedPos += k => { bgSel = k; bgMode = true; Changed(); if (connected && !Import && Missing(TargetBoxes()) == null) BeginInvoke(new Action(async () => await Do(() => AimBackground(bgSel)))); };
             live.Tick += async (s, e) => await Preview();
@@ -803,7 +806,7 @@ namespace UndtSim
             }
             base.OnFormClosing(e);
         }
-        protected override void OnFormClosed(FormClosedEventArgs e) { live.Stop(); Grab.Dispose(); base.OnFormClosed(e); }
+        protected override void OnFormClosed(FormClosedEventArgs e) { live.Stop(); Grab.Dispose(); foreach (NumBox n in AllNum()) n.Commit(); SavePrefs(); base.OnFormClosed(e); }   // 只在「修改参数」里改了、没连接就关窗：也记住
 
         // ---------------- 布局 ----------------
 
@@ -1263,6 +1266,14 @@ namespace UndtSim
             if (s("hardware") != null && Array.IndexOf(Hardware, s("hardware")) >= 0) hardware.Selected = Array.IndexOf(Hardware, s("hardware"));
             n(nEl, "n_el"); n(first, "first_element"); n(pitch, "pitch_mm"); n(width, "width_mm"); n(elev, "elevation_mm"); n(f0, "f0_mhz"); n(bw, "bw_pct");
             n(cl, "cl"); n(ct, "ct"); n(rho, "rho");
+        }
+
+        /// <summary>当前工程是接触式探头：用它的阵元数、间距、阵元宽 / 长、中心频率、带宽，盖过上次记住的——标定的就是工程里这支探头，两边各填一份会对不上
+        /// （用户在工作台改成 128 阵元，向导还是 16）。楔块探头不用：向导只标接触式，默认焊缝工程的示例探头会顶掉记住的真探头。超出框范围的照旧。</summary>
+        void FromProject(WeldSetup p)
+        {
+            Action<NumBox, double> n = (b, v) => { if (v >= b.Min && v <= b.Max) b.Value = b.Integer ? Math.Round(v) : v; };
+            n(nEl, p.Elements); n(pitch, p.Pitch); n(width, p.ElemWidth); n(elev, p.Length); n(f0, p.Freq); n(bw, p.Band);
         }
 
         void SavePrefs()
