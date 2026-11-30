@@ -474,8 +474,7 @@ namespace UndtSim
             protected override void OnPaint(System.Windows.Forms.PaintEventArgs e)
             {
                 if (View == null) { base.OnPaint(e); return; }
-                View.Paint(e.Graphics);
-                if (Overlay != null) Overlay(e.Graphics);
+                View.Paint(e.Graphics, Overlay);
             }
         }
 

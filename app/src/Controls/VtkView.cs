@@ -1,6 +1,7 @@
 // 可选 VTK 渲染（预编译的 utsim3d.dll + VTK 运行库，手动放在仓库根 ext\vtk\，不入库）：Scene3D 有它时用它画，没有时用 WPF。
 // 场景数据还是 Scene3D 那套 WPF 网格（Model3D），这里拆成顶点 / 三角形 / 颜色 / 贴图数组交给 DLL。
-// 画面走普通窗口绘制：VTK 的 OpenGL 子窗口一直藏着，只在里面渲染；每帧读回（ut3d_snapshot）成位图，三维面板在 WM_PAINT 里贴上去。
+// 画面走普通窗口绘制：VTK 的 OpenGL 子窗口一直藏着，只在里面渲染；每帧读回（ut3d_snapshot）成 BGRA，三维面板在 WM_PAINT 里和把手在内存里拼好、一次 StretchDIBits 贴上去
+// （前台 1902×796 转视角一帧 23–31 → 9 ms，贴那一步 14–18 → 0.9 ms；原来 GDI+ 先贴帧、再另画把手，转视角时把手一闪一闪）。
 // 原来直接显示 OpenGL 子窗口：显卡驱动把它当单独一层合成，和窗口其余部分不同步——拉窗边时三维跟不上、发抖，开整窗双缓冲（WS_EX_COMPOSITED）时狂闪。
 // 读回的代价（RTX 4070，含渲染）：381×513 一帧 4.1 ms，1888×693 一帧 9.8 ms；拖动中每步还要改窗口大小，1920×1040 下实测每帧 12–18 ms，所以拖分隔条
 // 的过程中不画，贴上一帧（按水平视场角摆，见 Paint），松手补画一帧；拉窗边每步照样当场画（见 Preview）。藏着的窗口照样渲染：和显示时逐像素一样（0 个像素不同，改大小后也是）。
@@ -28,6 +29,8 @@ namespace UndtSim
         [DllImport("user32")] static extern bool ShowWindow(IntPtr hwnd, int cmd);
         [DllImport("user32")] static extern bool GetClientRect(IntPtr hwnd, out Rect r);
         [StructLayout(LayoutKind.Sequential)] struct Rect { public int L, T, R, B; }
+        [DllImport("gdi32")] static extern int StretchDIBits(IntPtr hdc, int x, int y, int w, int h, int sx, int sy, int sw, int sh, IntPtr bits, ref Bmi bmi, int usage, int rop);
+        [StructLayout(LayoutKind.Sequential)] struct Bmi { public int Size, Width, Height; public short Planes, Bits; public int Compression, SizeImage, XPels, YPels, ClrUsed, ClrImportant; }
         [DllImport("utsim3d.dll")] static extern IntPtr ut3d_create(IntPtr parent, int w, int h, int samples, double[] bottom, double[] top);
         [DllImport("utsim3d.dll")] static extern IntPtr ut3d_hwnd(IntPtr v);
         [DllImport("utsim3d.dll")] static extern void ut3d_resize(IntPtr v, int w, int h);
@@ -72,8 +75,10 @@ namespace UndtSim
         readonly IntPtr gl;          // VTK 的 OpenGL 子窗口（藏着）
         readonly Control host;
         bool dirty = true;
-        byte[] rgba;
-        Bitmap frame;                // 最近一帧（面板 WM_PAINT 贴它）
+        byte[] rgba;                 // 最近一帧的 BGRA（和 frame 一样；ut3d_snapshot 失败时什么都不写）
+        Bitmap frame;                // 最近一帧（拖分隔条时按比例贴它）
+        IntPtr back;                 // 上屏用的：一帧 + 把手在这里拼好，一次 StretchDIBits 贴上去
+        Bitmap backBmp;              // 包着 back，给 GDI+ 画把手
         System.Drawing.Size size;    // 面板多大（Resize 记下，VTK 窗口在 Flush 里改成这个大小再画）
         readonly System.Drawing.Color top, bottom;            // VTK 背景渐变（上、下）：拖动中露出来的地方补它
         readonly Timer settle = new Timer { Interval = 80 };   // 拖完（整窗双缓冲关掉）补一帧原大小的
@@ -120,15 +125,25 @@ namespace UndtSim
             host.Invalidate();
         }
 
-        /// <summary>面板的 WM_PAINT：有没画的先按现在的大小画，再贴这一帧。拖动中贴上一帧（按宽度缩放、上下居中，露出来的补背景），拖完补画一帧。</summary>
-        public void Paint(Graphics g)
+        /// <summary>面板的 WM_PAINT：有没画的先按现在的大小画，再贴这一帧，overlay（探头的把手）画在上面。拖动中贴上一帧（按宽度缩放、上下居中，露出来的补背景），拖完补画一帧。</summary>
+        public void Paint(Graphics g, Action<Graphics> overlay)
         {
             Flush();
             if (frame == null) return;
-            g.CompositingMode = System.Drawing.Drawing2D.CompositingMode.SourceCopy;   // 帧是不透明的：不用混合
-            if (frame.Size == size) g.DrawImageUnscaled(frame, 0, 0);
+            if (frame.Size == size)
+            {
+                // 一帧和把手先在内存里拼好，再一次 GDI 贴上屏。原来 GDI+ DrawImageUnscaled 直接往窗口贴（1902×796 中位 14–18 ms），把手再另画一笔：
+                // 两笔之间屏幕上会露出没有把手的那一帧，转视角时把手一闪一闪（前台抓屏 327 次有 75 次红箭头不见了）
+                Marshal.Copy(rgba, 0, back, rgba.Length);
+                if (overlay != null) using (var bg = Graphics.FromImage(backBmp)) overlay(bg);
+                var bi = new Bmi { Size = 40, Width = size.Width, Height = -size.Height, Planes = 1, Bits = 32 };   // 高为负 = 行自上而下
+                IntPtr hdc = g.GetHdc();
+                try { StretchDIBits(hdc, 0, 0, size.Width, size.Height, 0, 0, size.Width, size.Height, back, ref bi, 0, 0xCC0020); }   // DIB_RGB_COLORS, SRCCOPY：同大小不缩放
+                finally { g.ReleaseHdc(hdc); }
+            }
             else
             {
+                g.CompositingMode = System.Drawing.Drawing2D.CompositingMode.SourceCopy;   // 帧是不透明的：不用混合
                 int h = (int)Math.Round(frame.Height * (double)size.Width / frame.Width), y = (size.Height - h) / 2;
                 if (y > 0)
                     using (var b = new System.Drawing.Drawing2D.LinearGradientBrush(new Rectangle(0, 0, size.Width, size.Height), top, bottom, 90f))
@@ -142,8 +157,15 @@ namespace UndtSim
                 // 左下角坐标轴在自己的视口里（utsim3d.cpp：corner SetViewport(0, 0, 0.13, 0.19)），贴着窗口左下角、不跟画面居中：单独按左下角贴，变矮时不被上下居中裁掉
                 int cw = (int)(frame.Width * 0.13), ch = (int)(frame.Height * 0.19), nw = (int)(size.Width * 0.13), nh = (int)(size.Height * 0.19);
                 g.DrawImage(frame, new Rectangle(0, size.Height - nh, nw, nh), new Rectangle(0, frame.Height - ch, cw, ch), GraphicsUnit.Pixel);
+                if (overlay != null) overlay(g);   // 只在拖分隔条时：整窗双缓冲开着，分两笔画不闪
             }
             if (dirty || frame.Size != size) settle.Start();   // 拖动中攒下的（变了大小、来了新结果）：拖完补画
+        }
+
+        void FreeBack()
+        {
+            if (backBmp != null) { backBmp.Dispose(); backBmp = null; }
+            if (back != IntPtr.Zero) { Marshal.FreeHGlobal(back); back = IntPtr.Zero; }
         }
 
         /// <summary>拖分隔条的过程中：每一步贴上一帧、不画 VTK（一帧 12–18 ms，跟不上鼠标），松手补画。
@@ -163,6 +185,9 @@ namespace UndtSim
                 if (frame != null) frame.Dispose();
                 frame = new Bitmap(s.Width, s.Height, PixelFormat.Format32bppPArgb);
                 rgba = new byte[s.Width * s.Height * 4];
+                FreeBack();
+                back = Marshal.AllocHGlobal(rgba.Length);
+                backBmp = new Bitmap(s.Width, s.Height, s.Width * 4, PixelFormat.Format32bppPArgb, back);
             }
             Renders++;
             if (ut3d_snapshot(v, rgba, s.Width, s.Height) != 0) return;
@@ -279,6 +304,7 @@ namespace UndtSim
             ut3d_destroy(v);
             v = IntPtr.Zero;
             if (frame != null) { frame.Dispose(); frame = null; }
+            FreeBack();
         }
     }
 }
