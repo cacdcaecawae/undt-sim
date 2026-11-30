@@ -216,8 +216,28 @@ static class GrabTests
         Check(r1[0] == "confirmed" && r1[1].StartsWith("抽查 8 / 256") && r1[2] == "0", "抽到的都一致 = confirmed（没抽到的不算读不回），说明写抽查：" + r1[1]);
         Check(r2[0] == "mismatch" && r2[2] == "255", "抽到的最后一个 cycle 不符 = mismatch、点名它：" + r2[1]);
         Check(r3[0] == "unsupported" && r3[1].StartsWith("56 / 256"), "整份读时读不回的照旧 unsupported：" + r3[1]);
-        var sg = (Dictionary<string, object>)rb.GetMethod("Gain").Invoke(null, new object[] { spot.Select(c => (double?)40.5).ToArray(), spot.Select(c => (double?)0.0).ToArray(), 40.3, 0.0, "readback", 256 });
+        var sg = (Dictionary<string, object>)rb.GetMethod("Gain").Invoke(null, new object[] { spot.Select(c => (double?)40.5).ToArray(), spot.Select(c => (double?)0.0).ToArray(), 40.3, 0.0, "readback", 256, null });
         Check((string)sg["state"] == "confirmed" && ((string)sg["note"]).StartsWith("抽查 8 / 256"), "增益抽查 8 个 cycle：confirmed，说明写抽查：" + sg["note"]);
+        sg = (Dictionary<string, object>)rb.GetMethod("Gain").Invoke(null, new object[] { spot.Select(c => (double?)(c == 255 ? 41.0 : 40.0)).ToArray(), spot.Select(c => (double?)0.0).ToArray(), 40.0, 0.0, "readback", 256, spot });
+        Check((string)sg["state"] == "mismatch" && ((string)sg["note"]).Contains("cycle 255 读回") && !((string)sg["note"]).Contains("cycle 7"), "增益抽查不符：报真的 cycle 号 255（以前报成抽到的第 7 个）：" + sg["note"]);
+        // 合成 A 扫门里用到的是每一对「门 + 它挪的采样数」那一段：挪出原始门的外侧收发对削波也算门内削波（以前只查原始门，GPT 审查 2026-11-30）
+        {
+            Type gs = a.GetType("TpacGrab.GateStats", true), gf = a.GetType("TpacGrab.GrabFrame", true);
+            object plane = a.GetType("TpacGrab.SumSpec", true).GetMethod("Parse").Invoke(null, new object[] { D("kind", "plane", "z_m", 0.01, "c_mps", 5900.0) });
+            const int nn = 16, ns = 400;
+            Func<object, double> clipGate = spec =>
+            {
+                var data = new short[nn * nn * ns];
+                data[(15 * nn + 0) * ns + 135] = 8191;   // 发 0 收 15（最远的一对，平面 10 mm、0.8 mm 间距挪 28 个采样）：原始门 [100, 120] 外，挪过的门 [128, 148] 里
+                object f = Activator.CreateInstance(gf);
+                foreach (var kv in new Dictionary<string, object> { { "N", nn }, { "Shots", nn }, { "Samples", ns }, { "T0", 0.0 }, { "Dt", 20e-9 }, { "Data", data } }) gf.GetField(kv.Key).SetValue(f, kv.Value);
+                object st = Activator.CreateInstance(gs, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, new object[] { new[] { new[] { 100 * 20e-9, 120 * 20e-9 } }, 0, spec, 0.8e-3, 2.25e6, 0.7 }, null);
+                gs.GetMethod("Add").Invoke(st, new object[] { f, null });
+                return Convert.ToDouble(((Dictionary<string, object>)gs.GetMethod("Metrics").Invoke(st, null))["clip_gate"]);
+            };
+            double withSum = clipGate(plane), raw = clipGate(null);
+            Check(withSum > 0 && raw == 0, "合成 A 扫门里挪进来的外侧收发对削波算门内削波（clip_gate " + withSum + "）；不做合成 A 扫照旧只查原始门（" + raw + "）");
+        }
         Type t = a.GetType("TpacGrab.PwSetup", true);
         object s = Activator.CreateInstance(t);
         Action<string, object> set = (k, v) => t.GetField(k).SetValue(s, v);

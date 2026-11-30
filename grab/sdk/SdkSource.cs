@@ -157,7 +157,15 @@ namespace TpacGrab.Sdk
             lock (gate)
             {
                 if (session == null || cfg == null || written == null) throw new InvalidOperationException("还没连接 / 配置");
-                return ReadChecks(written, false);   // status 是明着要核对：整份读
+                Dictionary<string, object> r = ReadChecks(written, false);   // status 是明着要核对：整份读
+                if (Readback.Mismatch(r) != null)
+                {
+                    // 整份核对查出不符：之前抽查的「合格」作废、关发射，下一次采集重写设置、整份核对通过才开发射
+                    // （以前 status 只回结果：发射开着、设置没变时照旧带着旧的合格结果采，抽查没抽到坏的那个 cycle 也放行，GPT 审查 2026-11-30）
+                    checkedFull = null; runningChecks = null;
+                    try { StopLocked(); } catch (Exception e) { Trace.WriteLine("TpacGrab：读回不符后关发射 " + e.Message); }
+                }
+                return r;
             }
         }
 
@@ -265,7 +273,7 @@ namespace TpacGrab.Sdk
                     r["high_voltage_v"] = Item(st, okV ? (object)volts : null, volt, volt == null ? "没设电压：只记读回值" : "设的 " + volt + " V，读回差不过 1 V");
 
                     r["gain"] = Readback.Gain(cs.Select(c => c < m && okG[c] ? (double?)ga[c] : null).ToArray(),
-                        cs.Select(c => c < m && okG[c] ? (double?)gd[c] : null).ToArray(), p.GainAnalog, p.GainDigital, "readback", n);
+                        cs.Select(c => c < m && okG[c] ? (double?)gd[c] : null).ToArray(), p.GainAnalog, p.GainDigital, "readback", n, cs);
                     return r;
                 }
                 finally { foreach (acsInt a in tx.Concat(rx)) if (a != null) a.Dispose(); }

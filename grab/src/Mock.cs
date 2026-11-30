@@ -308,12 +308,13 @@ namespace TpacGrab
                 for (int tx = 0; tx < n; tx++)
                 {
                     int src = (tx * n + rx) * nt, dst = (rx * n + tx) * points;
+                    int[] walls = dWall == null ? null : new[] { dWall[tx][0], dWall[tx][1], dWall[rx][0], dWall[rx][1] };   // 这一对的四个侧壁延时：不在每个样点上新建（128 × 128 × 4095 个数组）
                     for (int i = 0; i < points; i++)
                     {
                         int k = i0 + i;
                         double v = k >= 0 && k < nt ? full[src + k] : 0;      // 内核窗外：没有回波，补 0
-                        if (dWall != null)
-                            foreach (int d in new[] { dWall[tx][0], dWall[tx][1], dWall[rx][0], dWall[rx][1] })
+                        if (walls != null)
+                            foreach (int d in walls)
                                 if (k - d >= 0 && k - d < nt) v += 0.158 * full[src + k - d];
                         if (dGhost >= 0 && k - dGhost >= 0 && k - dGhost < nt) v += 0.1 * full[src + k - dGhost];
                         s[dst + i] = (float)v;

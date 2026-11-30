@@ -182,10 +182,11 @@ namespace TpacGrab
         /// 各 cycle 读回彼此不同 = mismatch（拒采）；全部读回、彼此相同 = confirmed，value 是读回值——和设的差一点（设备按步进量化）时记录、文件头记读回值；
         /// 有 cycle 读不回 = unsupported（只能记设的值，source = setup_file）。
         /// </summary>
-        public static Dictionary<string, object> Gain(double?[] a, double?[] d, double wantA, double wantD, string source, int total = 0)
+        public static Dictionary<string, object> Gain(double?[] a, double?[] d, double wantA, double wantD, string source, int total = 0, int[] cycles = null)
         {
             int first = -1, bad = -1, unread = 0;
             total = Math.Max(total, a.Length);
+            Func<int, int> no = c => cycles != null ? cycles[c] : c;   // 抽查时 a[c] 是第 cycles[c] 个 cycle：报错写真的 cycle 号（以前抽到的 cycle 255 报成「cycle 7」）
             for (int c = 0; c < a.Length; c++)
             {
                 if (a[c] == null || d[c] == null) { unread++; continue; }
@@ -196,7 +197,7 @@ namespace TpacGrab
             Func<int, object> val = c => new Dictionary<string, object> { { "analog_db", a[c] }, { "digital_db", d[c] } };
             var want = new Dictionary<string, object> { { "analog_db", wantA }, { "digital_db", wantD } };
             if (bad >= 0)
-                return Item("mismatch", val(bad), want, source, "cycle " + first + " 读回 " + db(a[first], d[first]) + "，cycle " + bad + " 读回 " + db(a[bad], d[bad]) + "：各 cycle 的增益不一样（value 是 cycle " + bad + " 的）");
+                return Item("mismatch", val(bad), want, source, "cycle " + no(first) + " 读回 " + db(a[first], d[first]) + "，cycle " + no(bad) + " 读回 " + db(a[bad], d[bad]) + "：各 cycle 的增益不一样（value 是 cycle " + no(bad) + " 的）");
             if (first < 0 || unread > 0) return Item("unsupported", null, want, "setup_file", unread + " / " + a.Length + " 个 cycle 读不回增益：记设的值");
             return Item("confirmed", val(first), want, source, Scope(a.Length, total) + " 读回 " + db(a[first], d[first])
                 + (a[first] != wantA || d[first] != wantD ? "，和设的 " + db(wantA, wantD) + " 不同（设备量化）：记录读回值" : ""));
@@ -450,7 +451,13 @@ namespace TpacGrab
                 double[] s = sum[g];
                 long c = 0;
                 for (int p = 0; p < pairs; p++)
+                {
                     for (int i = 0, o = p * samples + k0[g], q = p * nw; i < nw; i++) { short v = d[o + i]; s[q + i] += v; if (Math.Abs((int)v) >= lim) c++; }
+                    // 合成 A 扫门里用到的是每一对「门 + 它挪的采样数」那一段：挪出原始门的那部分也查削波（以前只查原始门，浅平面配宽孔径时
+                    // 外侧收发对晚到原始门外、削波了没人查，增益线性照样合格，GPT 审查 2026-11-30）
+                    if (shift != null)
+                        for (int i = Math.Max(k1[g] + 1, k0[g] + shift[p]), e = Math.Min(samples - 1, k1[g] + shift[p]), o = p * samples; i <= e; i++) if (Math.Abs((int)d[o + i]) >= lim) c++;
+                }
                 clip[g] += c;
             }
             for (int i = 0; i < d.Length; i++) if (Math.Abs((int)d[i]) >= lim) clipAny++;
