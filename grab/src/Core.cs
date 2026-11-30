@@ -182,9 +182,10 @@ namespace TpacGrab
         /// 各 cycle 读回彼此不同 = mismatch（拒采）；全部读回、彼此相同 = confirmed，value 是读回值——和设的差一点（设备按步进量化）时记录、文件头记读回值；
         /// 有 cycle 读不回 = unsupported（只能记设的值，source = setup_file）。
         /// </summary>
-        public static Dictionary<string, object> Gain(double?[] a, double?[] d, double wantA, double wantD, string source)
+        public static Dictionary<string, object> Gain(double?[] a, double?[] d, double wantA, double wantD, string source, int total = 0)
         {
             int first = -1, bad = -1, unread = 0;
+            total = Math.Max(total, a.Length);
             for (int c = 0; c < a.Length; c++)
             {
                 if (a[c] == null || d[c] == null) { unread++; continue; }
@@ -197,9 +198,37 @@ namespace TpacGrab
             if (bad >= 0)
                 return Item("mismatch", val(bad), want, source, "cycle " + first + " 读回 " + db(a[first], d[first]) + "，cycle " + bad + " 读回 " + db(a[bad], d[bad]) + "：各 cycle 的增益不一样（value 是 cycle " + bad + " 的）");
             if (first < 0 || unread > 0) return Item("unsupported", null, want, "setup_file", unread + " / " + a.Length + " 个 cycle 读不回增益：记设的值");
-            return Item("confirmed", val(first), want, source, "全部 " + a.Length + " 个 cycle 读回 " + db(a[first], d[first])
+            return Item("confirmed", val(first), want, source, Scope(a.Length, total) + " 读回 " + db(a[first], d[first])
                 + (a[first] != wantA || d[first] != wantD ? "，和设的 " + db(wantA, wantD) + " 不同（设备量化）：记录读回值" : ""));
         }
+
+        /// <summary>
+        /// 改了增益 / 窗 / PRF 之后只抽查这几个 cycle（第一个、最后一个、中间均匀的，共 k 个；n ≤ k 时全部）。整份逐 cycle 读回 256 个 cycle 约 12.3 s
+        /// （td-test-2，2026-11-30，改一次增益要等 16–22 s）；用户原来的软件（TPAC\software 的 PwCapture.ReadBack）只读 cycle 数、FMC 和各 cycle 的窗。
+        /// 配置后第一次写、换发法时仍然全部核对（SdkSource.Write）。shortcut: 没抽到的 cycle 写坏了查不出来，要严格时 status 会整份读一遍
+        /// </summary>
+        public static int[] Spot(int n, int k = 8)
+        {
+            return n <= k ? Enumerable.Range(0, n).ToArray() : Enumerable.Range(0, k).Select(i => (int)Math.Round(i * (n - 1.0) / (k - 1))).Distinct().ToArray();
+        }
+
+        /// <summary>逐 cycle 汇总，只看 cs 里的 cycle（没抽到的不算读不回）：有不符 = mismatch（at = 第一个不符的 cycle），有读不回的 = unsupported，都读回且一致 = confirmed。</summary>
+        public static string Tri(int[] cs, int n, Func<int, bool?> ok, out string where, out int at)
+        {
+            int bad = -1, unread = 0;
+            foreach (int c in cs)
+            {
+                bool? v = ok(c);
+                if (v == false) { if (bad < 0) bad = c; }
+                else if (v == null) unread++;
+            }
+            at = bad >= 0 ? bad : cs.Length > 0 ? cs[0] : 0;
+            where = bad >= 0 ? "cycle " + bad + " 不符" : unread > 0 ? unread + " / " + cs.Length + " 个 cycle 读不回" : Scope(cs.Length, n) + " 读回一致";
+            return bad >= 0 ? "mismatch" : unread > 0 ? "unsupported" : "confirmed";
+        }
+
+        /// <summary>说明里写查了几个 cycle：全部，或者抽查。</summary>
+        public static string Scope(int k, int n) { return k < n ? "抽查 " + k + " / " + n + " 个 cycle（改了增益 / 窗 / PRF；配置后第一次写全部核对过）" : "全部 " + n + " 个 cycle"; }
 
         /// <summary>关发射没读回确认（真机、mock 同一句话）：确认关掉之前不再开发射，stop 每次都重试硬件，空闲定时器也每秒重试。</summary>
         public static IOException OffUnconfirmed(Exception e)

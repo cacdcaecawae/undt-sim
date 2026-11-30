@@ -17,7 +17,8 @@
 //             已经配置过时先关发射再换（换 25 MHz 就这样）；失败后算没配置。每个 cycle 要收的阵元数超过设备的 aperture 时报错。
 //   status    → {connected, configured, simulated, hardware, serial, fs_hz, max_points, locked, checks, emission_off_pending}。checks（没配置时 null）：
 //             tgc_off、averaging_off、raw_rf、tx_plan、rx_aperture、window、high_voltage_v、gain 各一个 {state: confirmed|mismatch|unsupported, value, expected,
-//             source: readback|setup_file|mock, note}（见 Readback），逐 cycle 的项查全部 cycle。有 mismatch 时 preview / grab 拒采，error 里点名
+//             source: readback|setup_file|mock, note}（见 Readback），status 逐 cycle 的项查全部 cycle（preview / grab 开发射前：配置后第一次写、
+//             换发法时也查全部，之后只改增益 / 窗 / PRF 每项抽查 8 个 cycle，note 写「抽查 k / n」，记录的 config.checks 就是这份）。有 mismatch 时 preview / grab 拒采，error 里点名
 //             （源在开发射前查；这里对每一帧再查一道）。gain：value / expected = {analog_db, digital_db}；各 cycle 读回不同 = mismatch，
 //             都相同但和设的不同（设备量化）= confirmed、记录读回值（preview / grab 回的 gain_analog_db / gain_digital_db 也是它）。
 //             emission_off_pending = 关发射还没确认（见 stop）。

@@ -206,6 +206,18 @@ static class GrabTests
         };
         double amp = mid(true), left = mid(false);
         Check(Math.Abs(amp - 100) < 10 && left < 10, "合成 A 扫带通：直流 500 + 0.2 MHz 400 只剩 " + left.ToString("0.0") + "（< 10），2.25 MHz 的 100 留下 " + amp.ToString("0.0"));
+        // 改了增益 / 窗之后读回只抽查几个 cycle（Readback.Spot，真机 SdkSource 用；整份 256 个约 12.3 s）：抽头尾 + 中间；没抽到的不算读不回；抽到的不符照样 mismatch；说明写「抽查」
+        Type rb = a.GetType("TpacGrab.Readback", true);
+        var spot = (int[])rb.GetMethod("Spot").Invoke(null, new object[] { 256, 8 });
+        Check(spot.Length == 8 && spot[0] == 0 && spot[7] == 255 && spot.Distinct().Count() == 8 && ((int[])rb.GetMethod("Spot").Invoke(null, new object[] { 5, 8 })).SequenceEqual(new[] { 0, 1, 2, 3, 4 }),
+            "读回抽查：256 个 cycle 抽 8 个（含头尾）、5 个就全查：" + string.Join(",", spot));
+        Func<int[], Func<int, bool?>, string[]> tri = (cs, ok) => { var x = new object[] { cs, 256, ok, null, 0 }; string st = (string)rb.GetMethod("Tri").Invoke(null, x); return new[] { st, (string)x[3], x[4].ToString() }; };
+        string[] r1 = tri(spot, c => true), r2 = tri(spot, c => c == 255 ? false : (bool?)true), r3 = tri(Enumerable.Range(0, 256).ToArray(), c => c < 200 ? true : (bool?)null);
+        Check(r1[0] == "confirmed" && r1[1].StartsWith("抽查 8 / 256") && r1[2] == "0", "抽到的都一致 = confirmed（没抽到的不算读不回），说明写抽查：" + r1[1]);
+        Check(r2[0] == "mismatch" && r2[2] == "255", "抽到的最后一个 cycle 不符 = mismatch、点名它：" + r2[1]);
+        Check(r3[0] == "unsupported" && r3[1].StartsWith("56 / 256"), "整份读时读不回的照旧 unsupported：" + r3[1]);
+        var sg = (Dictionary<string, object>)rb.GetMethod("Gain").Invoke(null, new object[] { spot.Select(c => (double?)40.5).ToArray(), spot.Select(c => (double?)0.0).ToArray(), 40.3, 0.0, "readback", 256 });
+        Check((string)sg["state"] == "confirmed" && ((string)sg["note"]).StartsWith("抽查 8 / 256"), "增益抽查 8 个 cycle：confirmed，说明写抽查：" + sg["note"]);
         Type t = a.GetType("TpacGrab.PwSetup", true);
         object s = Activator.CreateInstance(t);
         Action<string, object> set = (k, v) => t.GetField(k).SetValue(s, v);

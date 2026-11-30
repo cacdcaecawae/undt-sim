@@ -195,7 +195,9 @@
   延迟窗按设备最大点数自动算；连上后锁死非增益参数；**削波只在门内判**（门外后方的台阶面 / 底波削波正常）；声速标定前「到时差 < 1 %」只是提示灯，不拦下一步；
   观测由登记的采集按通用规则生成（`CalibSession.BuildObservations`）。关向导、结束进程前先让 `TpacGrab` 自己退出（发 quit，真机要关发射），不留僵尸进程。
   `TpacGrab` 的安全和数据规矩：关发射要读回 `IsPulserEnabled()` 确认了才回成功；没确认时 `stop` 回 ok:false、`status.emission_off_pending` 为真，之后每次 `stop` 和空闲定时器（每秒）都重试，
-  确认前 preview / grab 不开发射。发射按请求的 `tx_plan`（缺省单阵元全矩阵；CTFM 一组 ≤ 64 个），读回检查项 `tx_plan` 逐 cycle 核对发射阵元和延时 0。增益逐 cycle 读回（检查项 `gain`）：各 cycle 不一样就拦采集，一样但量化了按读回值记。下发设置每次一个新文件（`tpacgrab_setup_<pid>_<guid>.txt`），SDK 读完就删。
+  确认前 preview / grab 不开发射。发射按请求的 `tx_plan`（缺省单阵元全矩阵；CTFM 一组 ≤ 64 个），读回检查项 `tx_plan` 逐 cycle 核对发射阵元和延时 0。增益逐 cycle 读回（检查项 `gain`）：各 cycle 不一样就拦采集，一样但量化了按读回值记。
+  逐 cycle 的读回只在配置后第一次写、换发法时、`status` 查全部 cycle；同一配置、同一发法只改增益 / 窗 / PRF 时每项抽查 8 个 cycle（头尾 + 中间，`Readback.Spot`，note 写「抽查 k / n」），抽到不符照样拦、下一次写再整份查：
+  整份 256 个 cycle 约 12.3 s，改一次增益要等 16–22 s；用户原来的软件（`TPAC\software` 的 `PwCapture.ReadBack`）只读 cycle 数、FMC 和各 cycle 的窗（改后多快没实测）。下发设置每次一个新文件（`tpacgrab_setup_<pid>_<guid>.txt`），SDK 读完就删。
   门内指标流式算（每个门一份累加和；帧间相关、抖动、噪底第二遍读已经存盘的帧），重复的门只算一次：64 阵元 × 4095 点 × 32 帧单个满宽门，采集时多占的内存 1424 → 734 MB（mock 实测，剩下的是待回收的每帧数组）。
   导入的文件头没写 `tcg_on_rf` / `averaging_count` 就记成「不知道」（读回状态 unsupported、来源 file_header_missing），不当成关 / 1；写了不是 0 / 1 照样拒收。PaStudio 转换（`python -m undt.pastudio to-npy`）只原样搬源文件写了的项。
 - 无参启动（窗口最大化）在同一个窗口里先到两步启动页（`StartView`）：首页只有「+ 新建工程」「打开工程…」和同宽的最近工程卡片；「新建工程」进第 2 步选工件类型（对接焊缝 / 平板试块 / 圆柱锻件），

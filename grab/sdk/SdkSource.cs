@@ -1,6 +1,7 @@
 // 真机采集源（bin\TpacGrabSdk.dll，TpacGrab.exe 非 --mock 时运行时加载）：DeviceSession（STA 会话线程）+ PwCapture（FMC 拼帧）包成 IGrabSource。
 // 强制接触式 CTFM：设置文件由 PwSetup.Text() 生成（发法按请求的 tx_plan，默认单阵元全矩阵；Rectification=Signed、GateCount=0，不写 DAC / TGC）。
-// 每次写设置：写 → 读回帧形状（不开发射）→ 整份读回检查（ReadChecks，逐 cycle 查全部 cycle）→ 有 mismatch 就关掉、报错，不开发射 → 开发射。
+// 每次写设置：写 → 读回帧形状（不开发射）→ 读回检查（ReadChecks：配置后第一次写、换发法时逐 cycle 查全部 cycle，之后只改了增益 / 窗 / PRF 时每项抽查 8 个 cycle，
+// 见 Readback.Spot）→ 有 mismatch 就关掉、报错，不开发射（下一次写再整份查）→ 开发射。
 // 同一组设置连着取帧时发射一直开着（预览）；设置变了先停再写；5 s 没人取帧自己关发射。等帧时每 0.1 s 看一次取消，取消了先关发射。
 // 关发射没读回确认（offPending）时不再开发射：每次 preview / grab 先重试关、还不行就拒采；stop 每次都碰硬件；空闲定时器每秒重试，确认了才清。
 // 没实测（本机没有真机；EmuMon 模拟的 PA1 不支持 FMC）：这个文件里除了照搬 PaStudio 调用顺序的部分，ReadChecks 的各项读回
@@ -31,6 +32,7 @@ namespace TpacGrab.Sdk
         Dictionary<string, object> runningChecks;   // 开发射前那次读回检查：帧上带着，进记录的 config
         double gainAnalog, gainDigital;
         bool gainReadback;
+        PwSetup checkedFull;         // 上一次整份读回（全部 cycle）且没有不符的那份设置：之后同一配置、同一发法只改增益 / 窗 / PRF 就只抽查
         // 关发射还没读回确认。原来只看 capture.Running：PwCapture.Stop 先清 armed 再关，关失败一次以后 Running 就是 false，
         // 第二次 stop 不碰硬件就回成功、空闲定时器也停了，发射可能一直开着到断开。现在关失败就记着：不再开发射，stop / 空闲定时器每次都重试硬件
         volatile bool offPending;
@@ -93,6 +95,7 @@ namespace TpacGrab.Sdk
                 if (max > 0 && c.FirstElement + c.NEl > max) throw new ArgumentException("子孔径 " + c.FirstElement + "–" + (c.FirstElement + c.NEl - 1) + " 超出探头（设备报 " + max + " 个阵元）");
                 StopLocked();
                 cfg = c;
+                checkedFull = null;   // 新配置：第一次写整份读回
                 try
                 {
                     Write(Setup(new GrabShot { GainAnalog = 20, Range = 20e-6 }), false);
@@ -122,8 +125,12 @@ namespace TpacGrab.Sdk
                 // 每次下载一个新文件名、SDK 读完就删（两个 TpacGrab 进程不再共用一个设置文件）
                 PwSetup.Download(SdkLoader.DataDir, text, file => capture.Start(session, file, setup, true, false).GetAwaiter().GetResult());
                 written = setup;
-                // 增益逐 cycle 读回（ReadChecks 的 gain 项）：各 cycle 不同 = mismatch 拒采；一致时记读回值（量化后的），读不回记设的
-                runningChecks = ReadChecks(setup);
+                // 增益逐 cycle 读回（ReadChecks 的 gain 项）：各 cycle 不同 = mismatch 拒采；一致时记读回值（量化后的），读不回记设的。
+                // 同一配置、同一发法只改了增益 / 窗 / PRF（Setup 里随请求变的只有这几样）：每项抽查 8 个 cycle，不再整份读 256 个（约 12.3 s）
+                bool spot = checkedFull != null && checkedFull.TxFirst == setup.TxFirst && checkedFull.TxCount == setup.TxCount && checkedFull.TfmStep == setup.TfmStep;
+                runningChecks = ReadChecks(setup, spot);
+                string bad = Readback.Mismatch(runningChecks);
+                checkedFull = bad != null ? null : spot ? checkedFull : setup;   // 有不符：下一次写整份查
                 var g = (Dictionary<string, object>)runningChecks["gain"];
                 var gv = g["value"] as Dictionary<string, object>;
                 gainReadback = (string)g["state"] == "confirmed";
@@ -132,7 +139,6 @@ namespace TpacGrab.Sdk
                 if (gainReadback && (Math.Abs(gainAnalog - setup.GainAnalog) > 0.5 || Math.Abs(gainDigital - setup.GainDigital) > 0.5))
                     Trace.WriteLine("TpacGrab：设备读回的增益 " + gainAnalog + " + " + gainDigital + " dB 和设置的 " + setup.GainAnalog + " + " + setup.GainDigital + " dB 不同，文件头记读回值");
                 if (!pulse) { capture.Stop(session).GetAwaiter().GetResult(); return; }
-                string bad = Readback.Mismatch(runningChecks);
                 if (bad != null) throw new InvalidOperationException("设备读回和设置不符，不开发射：" + bad);
                 capture.Pulse(session).GetAwaiter().GetResult();
                 runningText = text;
@@ -151,23 +157,8 @@ namespace TpacGrab.Sdk
             lock (gate)
             {
                 if (session == null || cfg == null || written == null) throw new InvalidOperationException("还没连接 / 配置");
-                return ReadChecks(written);
+                return ReadChecks(written, false);   // status 是明着要核对：整份读
             }
-        }
-
-        // 逐 cycle 汇总：有不符 = mismatch（at = 第一个不符的 cycle），有读不回的 = unsupported，全部读回且一致 = confirmed
-        static string Tri(int n, Func<int, bool?> ok, out string where, out int at)
-        {
-            int bad = -1, unread = 0;
-            for (int c = 0; c < n; c++)
-            {
-                bool? v = ok(c);
-                if (v == false) { if (bad < 0) bad = c; }
-                else if (v == null) unread++;
-            }
-            at = Math.Max(bad, 0);
-            where = bad >= 0 ? "cycle " + bad + " 不符" : unread > 0 ? unread + " / " + n + " 个 cycle 读不回" : "全部 " + n + " 个 cycle 读回一致";
-            return bad >= 0 ? "mismatch" : unread > 0 ? "unsupported" : "confirmed";
         }
 
         // 读不回的只能靠设置文件保证
@@ -177,12 +168,13 @@ namespace TpacGrab.Sdk
         }
 
         /// <summary>
-        /// 整份读回检查（status 和每次开发射前）：逐 cycle 查全部 cycle。指针式 Get 的目标在委托里声明，值在 Unlock 之后才有效（指南 5.2）：
-        /// 先在锁里全读，出了 using 再比。读不回的一律 unsupported，绝不当成一致。
+        /// 读回检查（status 和每次开发射前）：spot = false 逐 cycle 查全部 cycle，true 每项只查 Readback.Spot 那几个 cycle（cycle 数、FMC、平均、高压照旧读）。
+        /// 指针式 Get 的目标在委托里声明，值在 Unlock 之后才有效（指南 5.2）：先在锁里全读，出了 using 再比。读不回的一律 unsupported，绝不当成一致。
         /// </summary>
-        unsafe Dictionary<string, object> ReadChecks(PwSetup p)
+        unsafe Dictionary<string, object> ReadChecks(PwSetup p, bool spot)
         {
             int n = p.CycleCount, cpa = p.CyclesPerAngle, ap = session.Info.ApertureCount, tc = p.TxCount;
+            int[] cs = spot ? Readback.Spot(n) : Enumerable.Range(0, n).ToArray();
             double dt = 1 / p.SampleRate;
             double? volt = cfg.VoltageV;
             return session.Run(d =>
@@ -215,8 +207,9 @@ namespace TpacGrab.Sdk
                     fixed (int* pn = points, pf = factor)
                     {
                         using (session.Lock())
-                            for (int c = 0; c < m; c++)
+                            foreach (int c in cs)
                             {
+                                if (c >= m) continue;
                                 okD[c] = d.GetEnableDAC(c, pd + c);
                                 okR[c] = d.GetAscanRectification(c, pr + c);
                                 okA[c] = d.GetAscanRange(c, pg + c, pc + c, pn + c, pf + c) & d.GetAscanStart(c, ps + c);
@@ -233,37 +226,37 @@ namespace TpacGrab.Sdk
                     string st, where;
                     int at;
 
-                    st = Tri(n, c => c >= m || !okD[c] ? (bool?)null : !dac[c], out where, out at);
+                    st = Readback.Tri(cs, n, c => c >= m || !okD[c] ? (bool?)null : !dac[c], out where, out at);
                     r["tgc_off"] = Item(st, st == "unsupported" ? null : (object)(st == "mismatch"), false, "value = 有没有 cycle 的 DAC（TGC）开着；" + where + "；设置文件不写 DAC / TGC");
 
                     r["averaging_off"] = Readback.Item(avg ? "mismatch" : "confirmed", avg, false, "readback", "value = 驱动的 IsAveragingEnabled（SWO 的状态，不是逐 cycle 的读回）；设置文件不写平均");
 
-                    st = Tri(n, c => c >= m || !okR[c] || !okA[c] ? (bool?)null : rect[c] == csEnumRectification.csSigned && comp[c] == csEnumCompressionType.csDecimation, out where, out at);
+                    st = Readback.Tri(cs, n, c => c >= m || !okR[c] || !okA[c] ? (bool?)null : rect[c] == csEnumRectification.csSigned && comp[c] == csEnumCompressionType.csDecimation, out where, out at);
                     r["raw_rf"] = Item(st, at < m && okR[at] && okA[at] ? new Dictionary<string, object> { { "rectification", rect[at].ToString() }, { "compression", comp[at].ToString() } } : null,
                         new Dictionary<string, object> { { "rectification", "csSigned" }, { "compression", "csDecimation" } }, "每个 cycle：不取包络、抽点不压缩；" + where + (st == "mismatch" ? "（value 是这个 cycle 的）" : ""));
 
                     // tx_plan：每个 cycle 发的阵元 = 第 c / cpa 次发射的组（探头上的绝对号，顺序不论），读得回延时的 cycle 延时都要是 0。
                     // 延时读回的单位没实测（推测同 GetAscanStart 是 s）：设的是 0，0 在哪个单位都是 0，所以只按 1e-9 判是不是 0；读不回延时只核对阵元，不降成 unsupported
                     Func<int, double[]> delays = c => okL[c] ? Enumerable.Range(0, tc).Select(j => (double)dl[c * tc + j]).ToArray() : null;
-                    int noDelay = Enumerable.Range(0, m).Count(c => !okL[c]);
-                    st = Tri(n, c => c >= m || txl[c] == null ? (bool?)null
+                    int read = cs.Count(c => c < m), noDelay = cs.Count(c => c < m && !okL[c]);
+                    st = Readback.Tri(cs, n, c => c >= m || txl[c] == null ? (bool?)null
                         : txl[c].OrderBy(x => x).SequenceEqual(p.TxElements(c / cpa)) && (!okL[c] || Enumerable.Range(0, tc).All(j => Math.Abs(dl[c * tc + j]) <= 1e-9)), out where, out at);
                     if (okF && okC && !(fmc && cycles == n)) { st = "mismatch"; where = "FMC " + (fmc ? "开着" : "关着") + "、" + cycles + " 个 cycle（要开着、" + n + " 个）"; }
                     else if ((!okF || !okC) && st == "confirmed") { st = "unsupported"; where = "FMC 开关 / cycle 数读不回"; }
                     r["tx_plan"] = Item(st, Readback.Tx(okF ? (object)fmc : null, okC ? (object)cycles : null, at, at < m ? txl[at] : null, at < m ? delays(at) : null),
                         Readback.Tx(true, n, at, p.TxElements(at / cpa), new double[tc]),
                         "FMC 开着、cycle 数对、每个 cycle 发这一次的 " + tc + " 个阵元（探头上的绝对号，tx_first " + p.TxFirst + "、步进 " + p.TfmStep + "）、延时 0；" + where
-                        + (noDelay > 0 ? "；" + noDelay + " / " + m + " 个 cycle 的发射延时读不回，只核对了阵元" : "") + "（value 是 cycle " + at + " 的）");
+                        + (noDelay > 0 ? "；" + noDelay + " / " + read + " 个 cycle 的发射延时读不回，只核对了阵元" : "") + "（value 是 cycle " + at + " 的）");
 
                     int off = p.ElementOffset;
                     Func<int, int[]> rxWant = c => { int g0, g1; p.GroupRange(c % cpa, out g0, out g1); return Enumerable.Range(off + g0, g1 - g0 + 1).ToArray(); };
-                    st = Tri(n, c => c >= m || rxl[c] == null ? (bool?)null : rxl[c].OrderBy(x => x).SequenceEqual(rxWant(c)), out where, out at);
+                    st = Readback.Tri(cs, n, c => c >= m || rxl[c] == null ? (bool?)null : rxl[c].OrderBy(x => x).SequenceEqual(rxWant(c)), out where, out at);
                     if (ap > 0 && p.RxGroup > ap) { st = "mismatch"; where = "每个 cycle 要收 " + p.RxGroup + " 个阵元，设备一次最多收 " + ap + " 个（ApertureCount）"; }
                     Func<int[], object> span = l => l == null || l.Length == 0 ? null : new Dictionary<string, object> { { "count", l.Length }, { "first", l.Min() }, { "last", l.Max() }, { "aperture_max", ap } };
                     r["rx_aperture"] = Item(st, at < m ? span(rxl[at]) : null, span(rxWant(at)), "每个 cycle 收的阵元（探头上的绝对号）和设备的 ApertureCount；" + where + (st == "mismatch" ? "（value 是这个 cycle 的）" : ""));
 
                     // 点数含两头 = Points + 1；起点、范围、点数差不过 1 个采样，PointFactor 是设置文件写的 2 × point_factor（整数，要相等）
-                    st = Tri(n, c => c >= m || !okA[c] ? (bool?)null
+                    st = Readback.Tri(cs, n, c => c >= m || !okA[c] ? (bool?)null
                         : Math.Abs(start[c] - p.Start) <= dt * 1.000001 && Math.Abs(range[c] - p.Range) <= dt * 1.000001 && Math.Abs(points[c] - (p.Points + 1)) <= 1 && factor[c] == 2 * p.PointFactor, out where, out at);
                     r["window"] = Item(st, at < m && okA[at] ? Readback.Window(start[at], range[at], points[at], factor[at]) : null, Readback.Window(p.Start, p.Range, p.Points + 1, 2 * p.PointFactor),
                         "每个 cycle 的 A 扫起点、范围、点数、PointFactor；差不过 1 个采样（" + (dt * 1e6).ToString("0.###") + " µs）；" + where + (st == "mismatch" ? "（value 是这个 cycle 的）" : ""));
@@ -271,8 +264,8 @@ namespace TpacGrab.Sdk
                     st = !okV ? "unsupported" : volt == null || Math.Abs(volts - volt.Value) <= 1 ? "confirmed" : "mismatch";
                     r["high_voltage_v"] = Item(st, okV ? (object)volts : null, volt, volt == null ? "没设电压：只记读回值" : "设的 " + volt + " V，读回差不过 1 V");
 
-                    r["gain"] = Readback.Gain(Enumerable.Range(0, n).Select(c => c < m && okG[c] ? (double?)ga[c] : null).ToArray(),
-                        Enumerable.Range(0, n).Select(c => c < m && okG[c] ? (double?)gd[c] : null).ToArray(), p.GainAnalog, p.GainDigital, "readback");
+                    r["gain"] = Readback.Gain(cs.Select(c => c < m && okG[c] ? (double?)ga[c] : null).ToArray(),
+                        cs.Select(c => c < m && okG[c] ? (double?)gd[c] : null).ToArray(), p.GainAnalog, p.GainDigital, "readback", n);
                     return r;
                 }
                 finally { foreach (acsInt a in tx.Concat(rx)) if (a != null) a.Dispose(); }
