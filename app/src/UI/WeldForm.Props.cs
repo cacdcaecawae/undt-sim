@@ -410,7 +410,7 @@ namespace UndtSim
             CalibrationProfile cp = s.Cal;
             Head("散射与回波");
             // 绑了标定档案：散斑强度是档案的连续 η_eff（不吸附回无 / 低 / 中 / 高四档），噪底是档案的等效 RF 噪声，都不可改；楔块混响不加（档案没标定混响）
-            if (cp != null) Plain("晶粒 η_eff", cp.EtaUsed != null ? Np(cp.EtaUsed.Value) + " /m" : "无", () => "η_eff " + Status(cp.EtaStatus)
+            if (cp != null) Plain("晶粒 η_eff", cp.EtaUsed != null ? Np(cp.EtaUsed.Value) + " /m" : "无", () => "η_eff " + Status(cp.EtaStatus) + (cp.EtaStatus == "apparent_only" ? "，不入材料库" : "")
                 + (cp.EtaCi != null && cp.EtaCi.Length == 2 ? "，" + Np(cp.EtaCi[0]) + " ~ " + Np(cp.EtaCi[1]) + " /m" : "") + (cp.EtaUpper != null ? "，近似单侧上界 " + Np(cp.EtaUpper.Value) + " /m" : "")
                 + "；只对材料批次「" + cp.Batch + "」、" + cp.EtaMode + " 波、" + cp.EtaView + " 读法有意义" + (cp.EtaUsed == null ? "；没有点估计，仿真不加晶粒散斑" : "；仿真直接用这个连续值"));
             else speckleDrop = Drop("晶粒散斑", WeldSetup.SpeckleNames, s.Speckle, i => s.Speckle = i);
