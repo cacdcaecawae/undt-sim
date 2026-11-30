@@ -160,6 +160,10 @@ namespace UndtSim
         public double WedgeFront = 4, WedgeBack = 3;                    // 前端距（楔块入射点 → 前壁）、后端距（阵列面后端 → 后壁），mm
         public double X = -30, Y = 220;                                 // 阵列中心 x、沿焊缝 y（mm）
         public double A0 = 35, A1 = 75, AStep = 1, Focus = 15, Angle = 60;   // 扇扫角度范围、聚焦深度（mm，沿主声线）、选中的 A 扫角度
+        // TFM / 多视图的发法：1 / 1 = 单阵元全矩阵；CTFM = 每次一组 TxCount 个相邻阵元同时发（延时 0）、往后挪 TxStep 个，每次全收（同用户采集软件 PwSetup.Tfm）。
+        // S 扫、声场照旧按相控阵聚焦法则 / 名义发射（内核 v5 只让 TFM、多视图用分组）。旧工程没这两个键 = 1 / 1，结果不变
+        public int TxCount = 1, TxStep = 1;
+        [ScriptIgnore] public bool Ctfm { get { return TxCount > 1 || TxStep > 1; } }
         public List<WeldFlaw> Flaws = DefaultFlaws(19.05, 30, 2, 1.5);
         // 绑定的真机标定档案：.undtcal.json 原始 UTF-8 字节的 Base64 快照 + 它的 SHA-256（现场不用再找原文件，不受 JSON 重排影响）；没绑为空。
         // MinReader：打开这个工程至少要几版的读取器（标定工程 = 3）；读取器版本低于它就拒收，不静默按名义模型打开
@@ -375,6 +379,7 @@ namespace UndtSim
             if (WedgeShape < 0 || WedgeShape >= ShapeNames.Length || WedgeMat < 0 || WedgeMat >= WedgeKeys.Length) return "WedgeShape / WedgeMat 超出范围（楔块外形、材料）";
             if (FusionMask > AllViews || SingleView < -1 || SingleView >= ViewNames.Length) return "多视图选择超出 21 个互易视图范围";
             if (Elements < 1 || Elements > 128) return "阵元数要在 1 ~ 128 之间（Elements = " + Elements + "）";
+            if (TxCount < 1 || TxCount > 64 || TxStep < 1) return "CTFM 一组 1 ~ 64 个、间隔 ≥ 1（TxCount = " + TxCount + "，TxStep = " + TxStep + "）";
             foreach (FieldInfo f in typeof(WeldSetup).GetFields().Where(k => k.FieldType == typeof(double)))
                 if (!Finite((double)f.GetValue(this))) return f.Name + " 不能是 NaN / 无穷大";
             for (int k = 0; k < Flaws.Count; k++)
@@ -413,6 +418,7 @@ namespace UndtSim
             if (MinX > MaxX) return new Problem(B, -1, IsWeld ? "探头放不下：楔块比焊趾到钢板边还宽" : "探头放不下：比工件这个截面还宽");
             if (Elements * Pitch > 120) return new Problem(B, -1, "阵列太长");
             if (ElemWidth > Pitch) return new Problem(B, -1, "阵元宽度不能大于间距");
+            if (Ctfm && TxCount > Elements) return new Problem(B, -1, "CTFM 一组 " + TxCount + " 个比探头的 " + Elements + " 个阵元多");
             double[] g = Area;
             if (!(g[0] < g[1] && g[2] >= 0 && g[2] < g[3] && g[3] <= 2 * T + 1e-9)) return new Problem(A, -1, "成像范围：x 起点要小于终点，z 在 0 ~ 2T 之间、起点小于终点");
             if (!(g[4] >= 0.05 && g[4] <= 5)) return new Problem(A, -1, "成像网格步长要在 0.05 ~ 5 mm 之间");
@@ -453,6 +459,8 @@ namespace UndtSim
                 int k = p.WedgePreset(WedgeKeys, WedgeCl);
                 if (k >= 0) WedgeMat = k;   // 预设里没有这种楔块：留着，Block 写原因
             }
+            // TFM 发法跟着档案盲测考过的走（现场单阵元标、CTFM 考，回放就该是那个 CTFM）：当前的考过就留着；档案一个都没考过就不动（照算、标未验证）
+            if (p.TxPlans.Length > 0 && !p.TxPlans.Any(t => t[0] == TxCount && t[1] == TxStep)) { TxCount = p.TxPlans[0][0]; TxStep = p.TxPlans[0][1]; }
             X = ClampX(X);
         }
 
@@ -600,6 +608,7 @@ namespace UndtSim
                 q.Job.probe.miller_pursey = Cal.MillerPursey ? 1 : 0;
             }
             else if (Noise) q.SnrDb = SnrDb;
+            if (Ctfm && (mode == "tfm" || mode == "multiview_tfm")) { q.TxCount = TxCount; q.TxStep = TxStep; }
             return q;
         }
 
@@ -639,7 +648,7 @@ namespace UndtSim
         public string ReferenceKey(string mode)
         {
             UndtRequest q = ReferenceJob(mode);
-            return q.Mode + " " + q.Part + " " + q.Wedge + " " + Fields(q.Job) + " " + Fields(q.Flaws[0]);
+            return q.Mode + " " + q.Part + " " + q.Wedge + " " + Fields(q.Job) + " " + Fields(q.Flaws[0]) + " tx " + q.TxCount + "/" + q.TxStep;   // 参考孔按同样的发法算
         }
 
         static string Fields(object o)

@@ -130,6 +130,13 @@ namespace UndtSim
         public IntPtr f_hz, re, im;       // 调 create 时才钉住；内核返回前拷走，之后不再碰
         public double interp_delay_s;
     }
+
+    // CTFM 发射分组（undt_tx_plan_v5，16 字节：struct_size 0、first 4、count 8、step 12）：第 a 次从 first + a·step 号阵元起、count 个同时发（延时 0），每次全收
+    [StructLayout(LayoutKind.Sequential)]
+    struct UndtTxPlan
+    {
+        public int struct_size, first, count, step;
+    }
 #pragma warning restore 0649, 0169
 
     /// <summary>内核里不可变的标定复谱句柄（undt_spectrum_create_v4 建、release_v4 放）。按 SafeHandle 传给 compute_v4 时封送层自动加引用计数，
@@ -157,6 +164,14 @@ namespace UndtSim
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern int undt_spectrum_create_v4(ref UndtSpectrumDesc desc, out UndtSpectrum handle);
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern void undt_spectrum_release_v4(IntPtr handle);
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern int undt_compute_v4(IntPtr ctx, ref UndtJob job, int amplitudeMode, UndtSpectrum spectrum, out UndtResultNative res);
+        // CTFM 增量入口（v5，undt_api.h；ABI 3 / 4 一字节不变）：名义模式复谱传 NULL（SafeHandle 不能是 null，另起一个 IntPtr 的声明）
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern int undt_compute_v5(IntPtr ctx, ref UndtJob job, int amplitudeMode, UndtSpectrum spectrum, ref UndtTxPlan tx, out UndtResultNative res);
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl, EntryPoint = "undt_compute_v5")] public static extern int undt_compute_v5_nominal(IntPtr ctx, ref UndtJob job, int amplitudeMode, IntPtr spectrum, ref UndtTxPlan tx, out UndtResultNative res);
+        public static bool HasV5()
+        {
+            try { Marshal.Prelink(typeof(UndtNative).GetMethod("undt_compute_v5")); return true; }
+            catch (Exception ex) when (ex is DllNotFoundException || ex is EntryPointNotFoundException || ex is BadImageFormatException) { return false; }
+        }
         /// <summary>undt.dll 有没有 ABI 4 的三个标定入口（Marshal.Prelink 解析入口，不调）。没有就不许跑标定模式，绝不退回名义高斯谱。
         /// 用 Prelink 不用 GetModuleHandle + GetProcAddress：DllImport 先按 exe 目录的全路径载 undt.dll，那里有一份时它和预先载进来的同名模块
         /// （UNDT_DLL）是两个模块，按名字查到的不一定是调用真正绑上的那个（实测：查到 v4、调用时 EntryPointNotFound）。</summary>
@@ -195,6 +210,8 @@ namespace UndtSim
         public double SnrDb = double.NaN;         // 开了电子噪声：后台按参考孔的 fmc_peak 换成 noise_rms（SPEC §7）
         public double Cl, Ct, Rho;                // 工件声速（m/s）、密度覆盖材料预设（标定档案 material 节的）；0 = 用预设
         public CalibrationState Cal;              // 绑了标定档案：走 undt_compute_v4 标定模式（复谱句柄、档案的衰减 / η_eff 覆盖预设）；null = 名义（v3）
+        public int TxCount = 1, TxStep = 1;       // CTFM 发射分组（只给 TFM / 多视图）：1 / 1 = 单阵元全矩阵，走 v3 / v4；别的走 v5
+        public bool Ctfm { get { return TxCount > 1 || TxStep > 1; } }
     }
 
     /// <summary>一次焊缝仿真的结果：图像（nz 行 × nx 列，行优先；NaN = 没数据）、峰值、所选角度的 A 扫和它的声线深度 ↔ 时刻表。长度单位 m，时间 s。</summary>
@@ -222,8 +239,10 @@ namespace UndtSim
         public double FmcMs, TotalMs;      // 内核里算 FMC 的时间（命中缓存为 0）、内核总耗时
         public double RoundMs;             // 界面这边量的整次调用时间
         public double CalRef = double.NaN; // 标定模式算的：0 dB = 档案里冻结的实测参考幅值（参考增益下的线性 RF 计数，不算虚拟 Φ2 孔）；名义模式 NaN
-        public float[] Fmc;                // 原始 FMC（含混响、噪声）：FmcEl × FmcEl × FmcNt，(发, 收, 时刻) 行优先（同 Python simulate_fmc），第 k 点时刻 T0 + k / Fs；
+        public float[] Fmc;                // 原始 FMC（含混响、噪声）：FmcTx × FmcEl × FmcNt，(发, 收, 时刻) 行优先（同 Python simulate_fmc），第 k 点时刻 T0 + k / Fs；
         public int FmcEl, FmcNt;           //   声场模式、参考孔没有（null）。float 存：64 阵元、n_t ≈ 2000 一帧约 32 MB（估算），double 要翻倍
+        public int FmcTx;                  // 发射次数：单阵元全矩阵 = FmcEl；CTFM = (FmcEl − 一组) / 间隔 + 1（第 a 次从 a·间隔号阵元起）
+        public int TxCount = 1, TxStep = 1;   // 这一帧的发法（原始 FMC 页按它写「发射 a：阵元 …」）
         static readonly string[] Kinds = { "envelope", "rf", "field_cw", "field_rf" };
 
         public static UndtResult Fail(string error) { return new UndtResult { Error = error }; }
@@ -272,25 +291,27 @@ namespace UndtSim
                 r.Views = new float[o.n_views][];
                 for (int k = 0; k < o.n_views; k++) { r.Views[k] = new float[np]; Marshal.Copy(new IntPtr(o.view_images.ToInt64() + 4L * k * np), r.Views[k], 0, np); }
             }
+            r.TxCount = q.TxCount; r.TxStep = q.TxStep;
             if (keepFmc && o.fmc != IntPtr.Zero && o.n_el > 0 && o.n_t > 0)
             {
-                int ne = o.n_el, nt = o.n_t;
-                r.Fmc = new float[(long)ne * ne * nt];
+                int ne = o.n_el, nt = o.n_t, ns = q.Ctfm ? CalibSession.Shots(ne, q.TxCount, q.TxStep) : ne;   // v5 的 fmc 是 发射次数 × n_el × n_t，次数由调用方按公式推
+                r.Fmc = new float[(long)ns * ne * nt];
                 var row = new double[nt];   // 一道一道拷：不整块拷成 double 再转（64 阵元要多占 80 MB）
-                for (int k = 0; k < ne * ne; k++)
+                for (int k = 0; k < ns * ne; k++)
                 {
                     Marshal.Copy(new IntPtr(o.fmc.ToInt64() + 8L * k * nt), row, 0, nt);
                     for (int i = 0; i < nt; i++) r.Fmc[(long)k * nt + i] = (float)row[i];
                 }
-                r.FmcEl = ne; r.FmcNt = nt;
+                r.FmcEl = ne; r.FmcNt = nt; r.FmcTx = ns;
             }
             return r;
         }
 
-        /// <summary>发 tx、收 rx（都从 0 起）那一道原始 FMC（拷一份，FmcNt 点）；没有 FMC 或越界返回 null。</summary>
+        /// <summary>第 tx 次发射、收 rx（都从 0 起）那一道原始 FMC（拷一份，FmcNt 点）；没有 FMC 或越界返回 null。单阵元全矩阵 tx 就是发射阵元。</summary>
         public float[] FmcTrace(int tx, int rx)
         {
-            if (Fmc == null || tx < 0 || rx < 0 || tx >= FmcEl || rx >= FmcEl) return null;
+            int ns = FmcTx > 0 ? FmcTx : FmcEl;   // 离线拼的结果（测试）没填 FmcTx：按全矩阵
+            if (Fmc == null || tx < 0 || rx < 0 || tx >= ns || rx >= FmcEl) return null;
             var a = new float[FmcNt];
             Array.Copy(Fmc, ((long)tx * FmcEl + rx) * FmcNt, a, 0, FmcNt);
             return a;
@@ -382,6 +403,9 @@ namespace UndtSim
         /// <summary>undt.dll 有 ABI 4 的标定入口（查一次）。Check() 不看它：名义模式照样能用旧 dll。</summary>
         public static bool V4 { get { if (v4 < 0) v4 = UndtNative.HasV4() ? 1 : 0; return v4 == 1; } }
         public const string NoV4 = "undt.dll 没有标定入口（ABI 4）：标定模式不能算（不会退回名义高斯谱）";
+        static int v5 = -1;
+        public static bool V5 { get { if (v5 < 0) v5 = UndtNative.HasV5() ? 1 : 0; return v5 == 1; } }
+        public const string NoV5 = "undt.dll 没有 CTFM 入口（v5）：CTFM 发法算不了（不会悄悄按单阵元全矩阵算）";
 
         UndtSpectrum spectrum;             // 当前档案的复谱句柄：档案不变就一直复用（连续重算、GPU 都用这一个），换档案才重建；只在 io 锁里碰
         CalibrationProfile spectrumOf;
@@ -507,7 +531,16 @@ namespace UndtSim
                     job.cancel = cancel;
                     UndtResultNative o;
                     IntPtr c0 = reference ? refCtx : ctx;
-                    int rc = spec != null ? UndtNative.undt_compute_v4(c0, ref job, UndtNative.AmpCalibrated, spec, out o) : UndtNative.undt_compute(c0, ref job, out o);
+                    int rc;
+                    if (q.Ctfm)
+                    {
+                        // CTFM：没有 v5 入口就不算（不悄悄按单阵元全矩阵出一张图冒充）
+                        if (!V5) return UndtResult.Fail(NoV5);
+                        var tx = new UndtTxPlan { struct_size = Marshal.SizeOf(typeof(UndtTxPlan)), first = 0, count = q.TxCount, step = q.TxStep };
+                        rc = spec != null ? UndtNative.undt_compute_v5(c0, ref job, UndtNative.AmpCalibrated, spec, ref tx, out o)
+                                          : UndtNative.undt_compute_v5_nominal(c0, ref job, UndtNative.AmpLegacy, IntPtr.Zero, ref tx, out o);
+                    }
+                    else rc = spec != null ? UndtNative.undt_compute_v4(c0, ref job, UndtNative.AmpCalibrated, spec, out o) : UndtNative.undt_compute(c0, ref job, out o);
                     if (!reference) Backend = UndtNative.Utf8(UndtNative.undt_backend_info(ctx));
                     UndtResult r = UndtResult.From(rc, ref o, q, !reference);
                     if (spec != null) r.CalRef = cal.Profile.Amplitude;

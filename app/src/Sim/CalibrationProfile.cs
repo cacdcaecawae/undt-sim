@@ -89,6 +89,7 @@ namespace UndtSim
         public string ScopeMode, ImagingKind, ImagingView, Interval;
         public double[] PathM, AnglesDeg, ScopeBand, FlawSize;       // path_m：工件内往返声程（Python undtcal._paths）；FlawSize：实测过的孔径范围 [最小, 最大]（m），没有为 null
         public string[] FlawTypes;
+        public int[][] TxPlans = { new[] { 1, 1 } };   // 通过了留出盲测的 TFM 发法 (count, step)；单阵元全矩阵 = (1, 1)
         public readonly List<Result> Results = new List<Result>(), FitResults = new List<Result>();
         public double FitTol, HoleTol, BgTol;                        // 解盲前定下的门限（dB）
         public double? RemountSd;                                    // 拟合集重耦合散差（dB）；没有重耦合观测为 null（门限落在下限上）
@@ -652,9 +653,25 @@ namespace UndtSim
                 }
             }
 
-            var se = Group(d, "scope_evidence", Required["scope_evidence"], errs);
+            var se = Group(d, "scope_evidence", Required["scope_evidence"], errs, new[] { "tx_plans" });
             if (se != null)
             {
+                // 通过了留出盲测的发射方式 (count, step)，单阵元全矩阵 = (1, 1)；没有这一项的档案发布时还没有 CTFM，盲测只可能是单阵元全矩阵
+                TxPlans = new[] { new[] { 1, 1 } };
+                if (se.ContainsKey("tx_plans"))
+                {
+                    object[] tp = A(UndtJson.Get(se, "tx_plans"));
+                    var plans = new List<int[]>();
+                    if (tp == null) errs.Add("scope_evidence.tx_plans：要是数组");
+                    else foreach (object o in tp)
+                    {
+                        var e = O(o);
+                        if (e == null || e.Count != 2 || !(UndtJson.Get(e, "count") is int) || !(UndtJson.Get(e, "step") is int) || (int)e["count"] < 1 || (int)e["step"] < 1)
+                        { errs.Add("scope_evidence.tx_plans：每项要是 {count ≥ 1, step ≥ 1} 两个整数"); continue; }
+                        plans.Add(new[] { (int)e["count"], (int)e["step"] });
+                    }
+                    TxPlans = plans.ToArray();
+                }
                 ScopeMode = Str(se, "scope_evidence", "mode", errs, "L", "T");
                 ScopeBand = Nums(se, "scope_evidence", "band_hz", errs, 2);
                 PathM = Nums(se, "scope_evidence", "path_m", errs, 2);
@@ -931,6 +948,14 @@ namespace UndtSim
             {
                 c.Unverified = true;
                 note(1, "未验证：档案只标了" + (p.ScopeMode == "L" ? "纵波（L）" : "横波（T）") + "，当前主波型是" + (wave == "L" ? "纵波" : "横波") + "（衰减、η_eff、噪底都没有这个波型的验证）", WeldSetup.StageProbe, -1);
+            }
+            // TFM / 多视图的发法要是盲测考过的：单阵元标的系统谱按分组相加预测 CTFM，阵元一致性、多阵元同时打时高压掉不掉只有 CTFM 盲测看得出
+            if ((mode == "tfm" || mode == "multiview_tfm") && !p.TxPlans.Any(tx => tx[0] == s.TxCount && tx[1] == s.TxStep))
+            {
+                c.Unverified = true;
+                Func<int, int, string> plan = (n, k) => n == 1 && k == 1 ? "单阵元全矩阵" : "CTFM 一组 " + n + " 个、间隔 " + k;
+                note(1, "未验证：TFM 发法「" + plan(s.TxCount, s.TxStep) + "」没在留出盲测里考过（档案考过："
+                    + (p.TxPlans.Length == 0 ? "无" : string.Join("、", p.TxPlans.Select(tx => plan(tx[0], tx[1])))) + "）", WeldSetup.StageProbe, -1);
             }
             string types = string.Join("、", p.FlawTypes.Select(TypeName));
             for (int k = 0; k < s.Flaws.Count; k++)

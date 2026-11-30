@@ -279,6 +279,16 @@ namespace UndtSim
             NumBox f0 = Row("中心频率", "MHz", s.Freq, 0.2, 20, v => s.Freq = v, -1, false, locked);
             NumBox bw = Row("带宽", "%", s.Band, 10, 150, v => s.Band = v, -1, false, locked ?? (Func<string>)(() => fsText ?? "采样率：内核按探头频带自动选，算完一帧后这里写实际值"));
             if (cp != null) f0.Parent.Enabled = bw.Parent.Enabled = false;
+            // TFM / 多视图的发法（S 扫、声场照旧按聚焦法则）：CTFM 默认 32 个一组、间隔 1（用户采集软件真机那次：128 阵元 97 次发射）
+            // 低频设置用下拉（88 px）：分段要 128 px，和「TFM 发法 ⓘ」挤在一行差 14 px
+            Drop("TFM 发法", new[] { "单阵元", "CTFM" }, s.Ctfm ? 1 : 0, i => Restructure(() => { s.TxCount = i == 1 ? Math.Min(32, s.Elements) : 1; s.TxStep = 1; }, false),
+                () => "只用于 TFM、多视图（S 扫、声场照旧按相控阵聚焦法则）。单阵元：每次一个阵元发、全部收（全矩阵）。CTFM：每次一组相邻阵元同时发（延时 0），"
+                    + "往后挪「间隔」个再发，每次全部收；成像把每组当成孔径中心的一个点源（近场会散焦）。参考孔按同样的发法算");
+            if (s.Ctfm)
+            {
+                Row("一组", "个", s.TxCount, 1, 64, v => s.TxCount = (int)v, -1, true);
+                Row("间隔", "个", s.TxStep, 1, 64, v => s.TxStep = (int)v, -1, true);
+            }
             Head("楔块");
             // 接触式：扇扫换成对称 −45° ~ 45°、A 扫 0°；换回有楔块恢复 35° ~ 75°、60°
             wedgeSeg = Seg("类型", new[] { "有楔块", "接触式" }, s.HasWedge ? 0 : 1, i => Restructure(() => s.SetWedge(i == 0), false));   // 组名已经是「楔块」

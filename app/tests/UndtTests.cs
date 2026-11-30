@@ -45,6 +45,8 @@ static class UndtTests
         Blanks();
         Polygons();
         FmcTraces();
+        Ctfm();
+        Archive();
         Calibration();
         BlockLib();
         Live();
@@ -91,6 +93,8 @@ static class UndtTests
         Check(at(typeof(UndtFlaw), "vertices") == 16 && at(typeof(UndtFlaw), "x") == 24 && at(typeof(UndtFlaw), "step") == 104, "flaw 字段偏移");
         Check(size(typeof(UndtSpectrumDesc)) == 48 && at(typeof(UndtSpectrumDesc), "f_hz") == 16 && at(typeof(UndtSpectrumDesc), "re") == 24 && at(typeof(UndtSpectrumDesc), "im") == 32
             && at(typeof(UndtSpectrumDesc), "interp_delay_s") == 40, "ABI 4 复谱描述 48 字节：f_hz 16、re 24、im 32、interp_delay_s 40");
+        Check(size(typeof(UndtTxPlan)) == 16 && at(typeof(UndtTxPlan), "first") == 4 && at(typeof(UndtTxPlan), "count") == 8 && at(typeof(UndtTxPlan), "step") == 12,
+            "ABI 5 发射计划 16 字节：first 4、count 8、step 12（undt_api.h、C++ static_assert、Python ctypes 同一组数）");
         Check(at(typeof(UndtResultNative), "image") == 40 && at(typeof(UndtResultNative), "envelope_peak") == 56 && at(typeof(UndtResultNative), "n_in_section") == 152
             && at(typeof(UndtResultNative), "ray_t") == 248 && at(typeof(UndtResultNative), "fs") == 272 && at(typeof(UndtResultNative), "fmc") == 288
             && at(typeof(UndtResultNative), "total_ms") == 312 && at(typeof(UndtResultNative), "error") == 320, "result 字段偏移");
@@ -582,6 +586,67 @@ static class UndtTests
         Check(ReferenceEquals(r.Fuse(0).Fmc, r.Fmc), "Fuse 换图不拷 FMC");
     }
 
+    // CTFM（离线）：发射次数、按发射取道、作业只给 TFM / 多视图带分组、参考孔按同样的发法、旧工程没这两个键 = 单阵元
+    static void Ctfm()
+    {
+        Check(CalibSession.Shots(128, 32, 1) == 97 && CalibSession.Shots(16, 4, 2) == 7 && CalibSession.Shots(16, 1, 1) == 16
+            && CalibSession.Shots(16, 32, 1) == 0 && CalibSession.Shots(128, 65, 1) == 0 && CalibSession.Shots(16, 4, 0) == 0,
+            "CTFM 发射次数 (N − 一组) / 间隔 + 1：128 阵元 32 / 1 = 97（用户采集软件真机那次），一组比探头多、超过 64、间隔 0 给 0");
+        var r = new UndtResult { Fmc = Enumerable.Range(0, 3 * 4 * 2).Select(i => (float)i).ToArray(), FmcEl = 4, FmcNt = 2, FmcTx = 3, TxCount = 2, TxStep = 1, Views = new float[0][] };
+        Check(r.FmcTrace(2, 3).SequenceEqual(new float[] { 22, 23 }) && r.FmcTrace(3, 0) == null && r.FmcTrace(0, 4) == null, "CTFM 原始 FMC：按（第几次发射, 收）取道，发射次数之外给 null");
+        var s = WeldSetup.New("weld");
+        s.TxCount = 32; s.TxStep = 1;
+        Check(s.Check() != null && s.Check().Contains("CTFM"), "CTFM 一组 32 个比 16 阵元多：参数不合理、标红：" + s.Check());
+        s.TxCount = 8; s.TxStep = 2;
+        UndtRequest t = s.Job("tfm"), m = s.Job("multiview_tfm"), ss = s.Job("sscan");
+        Check(s.Check() == null && t.Ctfm && t.TxCount == 8 && t.TxStep == 2 && m.Ctfm && !ss.Ctfm, "CTFM 只给 TFM、多视图（S 扫照旧按聚焦法则）");
+        string k1 = s.ReferenceKey("tfm");
+        s.TxCount = 1; s.TxStep = 1;
+        Check(k1 != s.ReferenceKey("tfm") && k1.EndsWith("tx 8/2"), "参考孔按同样的发法算：发法进参考值的缓存键");
+        string json = UndtJson.Write(WeldSetup.New("weld"));
+        Check(json.Contains("\"TxCount\":1") && !json.Contains("Ctfm"), "工程文件存发法（TxCount / TxStep），不存算出来的属性");
+        var old = UndtJson.Read<WeldSetup>(json.Replace("\"TxCount\":1,", "").Replace("\"TxStep\":1,", ""));
+        Check(old.TxCount == 1 && old.TxStep == 1 && !old.Ctfm, "旧工程没有发法的键：单阵元全矩阵，结果不变");
+    }
+
+    // 向导的数据目录（离线）：作废 / 重采换下来的一组文件挪进 superseded\（不删），SHA256SUMS.txt 只列清单引用的；记住的设置合进去写、只改给的键
+    static void Archive()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "undt_archive_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var S = new CalibSession { Dir = dir };
+            Func<string, Dictionary<string, object>> grab = name =>
+            {
+                File.WriteAllBytes(Path.Combine(dir, name + ".npy"), Encoding.UTF8.GetBytes(name));
+                File.WriteAllText(Path.Combine(dir, name + ".txt"), "head " + name);
+                return new Dictionary<string, object> { { "records", new object[] { new Dictionary<string, object> { { "path", name + ".npy" } } } } };
+            };
+            S.Add(grab("g_b1_000"), new CalAcq { Group = "g", Purpose = "hole" }, "s", CalibSession.RefMat);
+            S.Add(grab("g_b2_000"), new CalAcq { Group = "g", Purpose = "hole" }, "s", CalibSession.RefMat);   // 重采：替换
+            string sup = Path.Combine(dir, CalibSession.Superseded);
+            Check(File.Exists(Path.Combine(sup, "g_b1_000.npy")) && File.Exists(Path.Combine(sup, "g_b1_000.txt")) && !File.Exists(Path.Combine(dir, "g_b1_000.npy"))
+                && File.Exists(Path.Combine(dir, "g_b2_000.npy")) && S.Records.Count == 1, "重采换下来的批次挪进 superseded\\（.npy + .txt），新批次留在数据目录、清单只引用它");
+            File.WriteAllText(Path.Combine(dir, "x.undtcal.json"), "{}");
+            S.WriteChecksums(new[] { Path.Combine(dir, "x.undtcal.json"), null });
+            string[] sums = File.ReadAllLines(Path.Combine(dir, "SHA256SUMS.txt"));
+            Check(sums.Length == 3 && sums.Any(l => l == CalibSession.Sha256File(Path.Combine(dir, "g_b2_000.npy")) + "  g_b2_000.npy") && sums.Any(l => l.EndsWith("  x.undtcal.json")) && !sums.Any(l => l.Contains("b1")),
+                "SHA256SUMS.txt：清单引用的记录（.npy + .txt）+ 给的 json，sha256sum 格式，不含 superseded：" + string.Join(" | ", sums));
+        }
+        finally { Directory.Delete(dir, true); }
+        string keep = WizardPrefs.FilePath;
+        WizardPrefs.FilePath = Path.Combine(Path.GetTempPath(), "undt_prefs_" + Guid.NewGuid().ToString("N") + ".txt");
+        try
+        {
+            WizardPrefs.Save(new Dictionary<string, string> { { "n_el", "128" }, { "data_dir", "F:\\标定数据" } });
+            WizardPrefs.Save(new Dictionary<string, string> { { "n_el", "64" } });
+            Dictionary<string, string> p = WizardPrefs.Load();
+            Check(p["n_el"] == "64" && p["data_dir"] == "F:\\标定数据", "向导设置合进去写：只改给的键，别的（数据文件夹）留着");
+        }
+        finally { if (File.Exists(WizardPrefs.FilePath)) File.Delete(WizardPrefs.FilePath); WizardPrefs.FilePath = keep; }
+    }
+
     static readonly string Golden = Path.Combine(Root, "contracts", "calibration", "golden", "minimal.undtcal.json");
 
     static Dictionary<string, object> G(object d, string k) { return (Dictionary<string, object>)UndtJson.Get(d, k); }
@@ -745,6 +810,15 @@ static class UndtTests
             "acquisition.first_element、amplitude_reference.attenuation（Schema 可选）照收");
         CalibrationProfile.Parse(Derive(d => Sys(d, "acquisition")["gain"] = 1.0), out why);
         Check(why != null && why.Contains("Schema 里没有这个字段"), "acquisition 里 Schema 没有的字段照样拒收：" + why);
+        // scope_evidence.tx_plans（Schema 可选，Python 发布时写盲测考过的发法）照收；没有这一项 = 只考过单阵元全矩阵；坏的一项拒收
+        Func<object, Dictionary<string, object>> txPlanJ = n => new Dictionary<string, object> { { "count", n }, { "step", 1 } };
+        CalibrationProfile txProf = Profile(Derive(d => G(d, "scope_evidence")["tx_plans"] = new object[] { txPlanJ(2) }));
+        Check(txProf != null && txProf.TxPlans.Length == 1 && txProf.TxPlans[0][0] == 2 && txProf.TxPlans[0][1] == 1 && Profile(Derive(d => { })).TxPlans.Single().SequenceEqual(new[] { 1, 1 }),
+            "scope_evidence.tx_plans 照收；旧档案没有这一项 = 只考过单阵元全矩阵");
+        CalibrationProfile.Parse(Derive(d => G(d, "scope_evidence")["tx_plans"] = new object[] { txPlanJ(0) }), out why);
+        string txWhy;
+        CalibrationProfile.Parse(Derive(d => G(d, "scope_evidence")["tx_plans"] = new object[] { txPlanJ(1.5) }), out txWhy);
+        Check(why != null && why.Contains("tx_plans") && txWhy != null && txWhy.Contains("tx_plans"), "tx_plans 里 count 0、1.5 拒收：" + why + " / " + txWhy);
         // 节 SHA-256 按契约重算（#12）：规范化写法和 Python undtcal._canonical 逐字节一致（这串期望值是 Python 算的：-0、科学计数、次正规数、
         // 大整数、转义、非 ASCII 键），黄金档案两节对得上；改 material 的密度 7850 → 7800、留旧哈希的档案拒收
         const string vec = "{\"b\":[1,-0,7850.0,1e-05,0.0001,1.5e16,1e16,1234567890123456.0,0.1,2.675,-3.4e-310,5e-324,1.7976931348623157e308,123456789012345678,-0.0,100.0,1e22,0.001,12345.678e-3],"
@@ -853,6 +927,18 @@ static class UndtTests
         s.Focus += 5; s.A0 += 5; s.AutoGrid = false;
         Check(CalibrationResolver.Resolve(s, "tfm").Quantitative && s.Check() == null, "改聚焦深度、扇扫范围、成像范围：不影响标定");
         s.Focus -= 5; s.A0 -= 5; s.AutoGrid = true;
+        // TFM 发法：档案（没有 tx_plans）只考过单阵元全矩阵，换成 CTFM 就「未验证」、消息指回探头；S 扫照旧按聚焦法则，不看发法
+        s.TxCount = 2; s.TxStep = 1;
+        c = CalibrationResolver.Resolve(s, "tfm");
+        Check(c.Unverified && c.Notes.Any(n => n.Stage == WeldSetup.StageProbe && n.Text.Contains("CTFM 一组 2 个、间隔 1") && n.Text.Contains("档案考过：单阵元全矩阵")),
+            "CTFM 没在盲测里考过：未验证：" + string.Join(" | ", c.Notes.Select(n => n.Text)));
+        s.TxCount = 1;
+        Check(CalibrationResolver.Resolve(s, "tfm").Quantitative, "换回单阵元全矩阵：又定量");
+        // 绑档案时 TFM 发法跟着它盲测考过的走：只考过 CTFM 2 / 1 的 → 切到 2 / 1、定量；再绑回只考过单阵元的 → 切回 1 / 1
+        s.Bind(txProf);
+        Check(s.TxCount == 2 && s.TxStep == 1 && CalibrationResolver.Resolve(s, "tfm").Quantitative, "绑只考过 CTFM 的档案：发法切到 CTFM 2 / 1、定量");
+        s.Bind(p);
+        Check(s.TxCount == 1 && s.TxStep == 1 && CalibrationResolver.Resolve(s, "tfm").Quantitative, "绑回只考过单阵元的档案：切回单阵元、定量");
 
         // 研究用档案：体检不合格、目标件和参考试块不同批，各出一条说明，不拦计算
         var sr = WeldSetup.NewBlank("plate");

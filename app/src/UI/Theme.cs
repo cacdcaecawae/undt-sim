@@ -308,7 +308,8 @@ namespace UndtSim
         protected override void OnPaint(PaintEventArgs e)
         {
             if (plain) { Theme.FillRound(e.Graphics, this, ClientRectangle, Theme.CtlRadius, BackColor, Color.Empty); return; }
-            Color edge = !Box.Enabled ? Theme.Border : Box.Focused || Typing ? Theme.Accent : hover ? Theme.EdgeHover : Theme.Edge;
+            var num = Box as NumBox;
+            Color edge = !Box.Enabled ? Theme.Border : Box.Focused || Typing ? Theme.Accent : num != null && double.IsNaN(num.Value) ? Theme.Red : hover ? Theme.EdgeHover : Theme.Edge;   // 空着（必填的实物尺寸）描红
             Theme.FillRound(e.Graphics, this, ClientRectangle, Theme.CtlRadius, Box.Enabled ? Theme.Panel : Theme.Back, edge);
         }
     }

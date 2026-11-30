@@ -227,6 +227,43 @@ namespace UndtSim
         }
     }
 
+    /// <summary>向导记住的上次填的（%LocalAppData%\UndtSim\wizard.txt，测试换临时文件）：数据文件夹、探头、名义材料、设备地址。一行一个「键=值」。
+    /// 采样率、增益不记（每次按这一次的回波定）。</summary>
+    static class WizardPrefs
+    {
+        internal static string FilePath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "UndtSim", "wizard.txt");
+        internal static string DefaultRoot { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "UndtSim", "calib"); } }
+
+        internal static Dictionary<string, string> Load()
+        {
+            var d = new Dictionary<string, string>();
+            try
+            {
+                if (File.Exists(FilePath))
+                    foreach (string line in File.ReadAllLines(FilePath, Encoding.UTF8))
+                    {
+                        int k = line.IndexOf('=');
+                        if (k > 0) d[line.Substring(0, k)] = line.Substring(k + 1);
+                    }
+            }
+            catch (IOException) { } catch (UnauthorizedAccessException) { }
+            return d;
+        }
+
+        /// <summary>合进已有的再写（只改给的键）；写不进去不影响标定。</summary>
+        internal static void Save(Dictionary<string, string> set)
+        {
+            Dictionary<string, string> d = Load();
+            foreach (var kv in set) d[kv.Key] = kv.Value;
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(FilePath));
+                File.WriteAllLines(FilePath, d.Select(kv => kv.Key + "=" + kv.Value), new UTF8Encoding(false));
+            }
+            catch (IOException) { } catch (UnauthorizedAccessException) { }
+        }
+    }
+
     /// <summary>一次采集（一个采集组）：干什么用的、在哪块上、第几次耦合 / 第几个位置、增益、验收用的门。观测在写清单时由它们生成。
     /// Snap / Roi / Key 是采集那一刻冻结的（#5）：之后改试块表、目标件参数、换采集源都不会把旧 RF 改记成别的几何或仪器——依赖变了这组就作废、要重采。</summary>
     sealed class CalAcq
@@ -239,6 +276,7 @@ namespace UndtSim
         public double Gain, Peak;            // Peak：门内平均帧峰值（计数），重耦合极差用
         public string Key = "", Material = CalibSession.RefMat;
         public string[] Files = new string[0];   // 这一批写的 .npy（相对数据集目录）
+        public int[] Tx;                     // CTFM 发射分组 {一组几个, 间隔}；null = 单阵元全矩阵（只有留出盲测可以用 CTFM：考的是现场真用的发法）
         /// <summary>验收用的门（s），原样写进对应观测：第 0 个是主特征；台阶面 / 底波那组有台阶面时 [台阶面, 底面]。</summary>
         public List<double[]> Gates = new List<double[]>();
         public double[] Gate { get { return Gates.Count > 0 ? Gates[0] : null; } set { Gates.Clear(); if (value != null) Gates.Add(value); } }
@@ -270,12 +308,16 @@ namespace UndtSim
         public readonly List<object> Records = new List<object>(), Groups = new List<object>();
         public readonly List<CalAcq> Acqs = new List<CalAcq>();
         public const string RefMat = "ref", TargetMat = "target";
-        // 目标件：厚度、声轴到侧壁、母材背景框的深度范围、留出缺陷（Block 的字段），mm
-        public double TargetT = 120, TargetSide = 40, RoiZ0 = 40, RoiZ1 = 80;
-        public readonly CalBlock Holdout = new CalBlock { Id = "留出孔", Kind = "fbh", Depth = 100, Dia = 2 };
+        // 目标件：厚度、声轴到侧壁、母材背景框的深度范围、留出缺陷（Block 的字段），mm。描述实物的不给编的默认值：NaN = 还没填，向导里描红、不让采
+        public double TargetT = double.NaN, TargetSide = double.NaN, RoiZ0 = double.NaN, RoiZ1 = double.NaN;
+        public readonly CalBlock Holdout = new CalBlock { Id = "留出孔", Kind = "fbh", Depth = double.NaN, Dia = double.NaN };
         List<object> obs;
 
         public double Time(double depthMm) { return 2 * depthMm / 1e3 / Cl; }
+
+        /// <summary>CTFM 一帧发几次：第 a 次从 a·step 号阵元起连发 count 个，孔径挪出探头就停（同用户采集软件 PwSetup.Shots；128 阵元、32 个一组、间隔 1 = 97 次）。
+        /// 参数不成立（一组比探头多、超过设备一次 64 个、间隔 &lt; 1）返回 0。</summary>
+        public static int Shots(int nEl, int count, int step) { return count < 1 || count > 64 || count > nEl || step < 1 ? 0 : (nEl - count) / step + 1; }
 
         /// <summary>母材背景框要的到时范围（s，#2）：框横向盖住整个孔径（±A/2，A = (N − 1)·间距）、深 z0 ~ z1，接触式直线声程。最早 = 正下方 2·z0/c；
         /// 最晚 = 孔径一头的阵元到另一头最深的角来回 2·√(A² + z1²)/c —— 不是正下方的 2·z1/c（64 阵元 0.6 mm、框深 10–20 mm：14.50 µs 对 6.78 µs，
@@ -318,11 +360,50 @@ namespace UndtSim
                     try { if (File.Exists(x)) File.Delete(x); } catch (IOException) { } catch (UnauthorizedAccessException) { }
         }
 
+        /// <summary>这一组退出数据集（重采换下来的、参数改了作废的）：清单不再引用它，文件挪进 superseded\ 留着（不删：原始 RF 归档要全）。</summary>
         public void Remove(string group)
         {
+            foreach (CalAcq a in Acqs.Where(q => q.Group == group))
+                foreach (string f in a.Files)
+                    foreach (string x in new[] { f, Path.ChangeExtension(f, ".txt") })
+                        try
+                        {
+                            string src = Path.Combine(Dir, x), dst = Path.Combine(Dir, Superseded, Path.GetFileName(x));
+                            if (!File.Exists(src) || File.Exists(dst)) continue;   // 批次号不重，dst 不会已经有；有就别覆盖
+                            Directory.CreateDirectory(Path.GetDirectoryName(dst));
+                            File.Move(src, dst);
+                        }
+                        catch (IOException) { } catch (UnauthorizedAccessException) { }
             Groups.RemoveAll(g => (string)((Dictionary<string, object>)g)["group_id"] == group);
             Records.RemoveAll(r => (string)((Dictionary<string, object>)r)["group_id"] == group);
             Acqs.RemoveAll(q => q.Group == group);
+        }
+
+        public const string Superseded = "superseded";
+
+        /// <summary>归档清单：数据目录里清单引用的每个文件（记录的 .npy + .txt 文件头）和 extra（清单、快照、盲测报告、档案）的 SHA-256，
+        /// 按 sha256sum 的格式（「哈希  相对路径」）原子写出 SHA256SUMS.txt。.npy 用采集程序写盘时记的 sha256（几 GB 不再读一遍），没记的现算。</summary>
+        public void WriteChecksums(IEnumerable<string> extra)
+        {
+            var lines = new List<string>();
+            Action<string, string> add = (rel, sha) => { if (File.Exists(Path.Combine(Dir, rel))) lines.Add((sha ?? Sha256File(Path.Combine(Dir, rel))) + "  " + rel.Replace('\\', '/')); };
+            foreach (object r in Records)
+            {
+                string p = UndtJson.Str(r, "path");
+                if (p == null) continue;
+                add(p, UndtJson.Str(r, "sha256"));
+                add(Path.ChangeExtension(p, ".txt"), null);
+            }
+            foreach (string f in extra) if (f != null) add(f.StartsWith(Dir, StringComparison.OrdinalIgnoreCase) ? f.Substring(Dir.Length).TrimStart('\\', '/') : f, null);
+            string path = Path.Combine(Dir, "SHA256SUMS.txt"), tmp = path + ".tmp";
+            File.WriteAllText(tmp, string.Join("\n", lines) + "\n", new UTF8Encoding(false));
+            if (File.Exists(path)) File.Replace(tmp, path, null); else File.Move(tmp, path);
+        }
+
+        public static string Sha256File(string path)
+        {
+            using (var h = System.Security.Cryptography.SHA256.Create()) using (FileStream s = File.OpenRead(path))
+                return string.Concat(h.ComputeHash(s).Select(b => b.ToString("x2")));
         }
 
         public int Count(string purpose, CalBlock b = null) { return Acqs.Count(q => q.Purpose == purpose && (b == null || q.Block == b)); }

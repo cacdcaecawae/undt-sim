@@ -120,7 +120,8 @@ namespace UndtSim
             var rx = new Field(RxBox) { Width = Theme.Px(48), Margin = new Padding(0, 0, Theme.Px(16), 0) };
             SameSwitch.Margin = new Padding(0, Theme.Px(4), Theme.Px(6), 0);
             elCount.Margin = new Padding(Theme.Px(18), Theme.Px(5), 0, 0);
-            bar.Controls.AddRange(new Control[] { lbl("发 tx"), tx, lbl("收 rx"), rx, SameSwitch, lbl("rx = tx"), elCount });
+            txLabel = lbl("发 tx");
+            bar.Controls.AddRange(new Control[] { txLabel, tx, lbl("收 rx"), rx, SameSwitch, lbl("rx = tx"), elCount });
             TxBox.ValueChanged += (s, e) => { if (SameSwitch.On) RxBox.Value = TxBox.Value; ShowFmc(); };
             RxBox.ValueChanged += (s, e) => ShowFmc();
             SameSwitch.Changed += () => { rx.Enabled = !SameSwitch.On; if (SameSwitch.On) RxBox.Value = TxBox.Value; ShowFmc(); };
@@ -130,19 +131,26 @@ namespace UndtSim
             return page;
         }
 
-        /// <summary>原始 FMC 页换成这一帧（null = 清空）。阵元数变了把发 / 收夹回 1 ~ N（没越界不动框：正在打字的不被新帧冲掉）。</summary>
+        Label txLabel;
+
+        /// <summary>原始 FMC 页换成这一帧（null = 清空）。阵元数变了把发 / 收夹回 1 ~ N（没越界不动框：正在打字的不被新帧冲掉）。
+        /// CTFM 的帧按发射次数浏览（「发射 a」= 第 a 组，阵元 (a − 1)·间隔 + 1 起的一组），没有「rx = tx」（发射序号不是阵元号）。</summary>
         public void SetFmc(UndtResult r, bool stale)
         {
             fmcSrc = r != null && r.Fmc != null ? r : null;
             Fmc.Stale = stale;
             if (fmcSrc != null)
             {
-                int n = fmcSrc.FmcEl;
-                TxBox.Max = RxBox.Max = n;
-                if (TxBox.Value > n) TxBox.Value = n;
+                int n = fmcSrc.FmcEl, ns = fmcSrc.FmcTx > 0 ? fmcSrc.FmcTx : n;
+                bool ctfm = fmcSrc.TxCount > 1 || fmcSrc.TxStep > 1;
+                if (ctfm && SameSwitch.On) SameSwitch.Flip();
+                SameSwitch.Enabled = !ctfm;
+                txLabel.Text = ctfm ? "发射" : "发 tx";
+                TxBox.Max = ns; RxBox.Max = n;
+                if (TxBox.Value > ns) TxBox.Value = ns;
                 if (RxBox.Value > n) RxBox.Value = n;
                 if (SameSwitch.On && RxBox.Value != TxBox.Value) RxBox.Value = TxBox.Value;
-                elCount.Text = "共 " + n + " 阵元";
+                elCount.Text = ctfm ? "共 " + ns + " 次发射（每次 " + fmcSrc.TxCount + " 个、间隔 " + fmcSrc.TxStep + "）· " + n + " 阵元收" : "共 " + n + " 阵元";
             }
             ShowFmc();
         }

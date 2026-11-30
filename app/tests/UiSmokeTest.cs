@@ -66,6 +66,7 @@ class UiSmokeTest
         WeldForm.LayoutPath = Path.Combine(Path.GetTempPath(), "undt_layout_" + Guid.NewGuid().ToString("N") + ".txt");
         // 试块库也写临时文件：标定向导那段按「块25 / 块50 / 块75」认采集组（尺寸就是 F13-5/25/3 ~ 75/3）；试块库自己的测试（WeldBlocks）另用一个没有文件的库
         BlockLibrary.FilePath = Path.Combine(Path.GetTempPath(), "undt_blocks_" + Guid.NewGuid().ToString("N") + ".json");
+        WizardPrefs.FilePath = Path.Combine(Path.GetTempPath(), "undt_wizard_" + Guid.NewGuid().ToString("N") + ".txt");   // 向导记住的探头、数据文件夹
         BlockLibrary.Save(new[] { 25.0, 50, 75 }.Select(z => new LibBlock { Name = "块" + z, Material = "04Cr13Ni5Mo", D = 50, C = z + 20, Dia = 3, B = z, CbDia = 15, CbDepth = 5, Use = true }).ToList());
         string legacy = Path.Combine(root, "app", "tests", "data", "weld_legacy.utweld");
         Launches(legacy);
@@ -2389,6 +2390,19 @@ class UiSmokeTest
                     double cx = (x0 + x1 + 1) / 2.0, cy = (y0 + y1 + 1) / 2.0;
                     Check(x1 >= 0 && Math.Abs(cx - 24) <= 1 && Math.Abs(cy - 24) <= 1, "直径 " + d + " 的圆点里「" + mk + "」居中：墨迹中心 (" + cx + ", " + cy + ")，圆心 (24, 24)");
                 }
+        // 找峰范围里两个差不多高的回波（到时差灯变橙、请人拖门）：主峰 1000、紧挨着的副瓣 −800 不算，远处 900 算；范围外的不算；只有噪声（主峰 < 5 % 满刻度）不算
+        int[] echo = new int[200];
+        echo[50] = 1000; echo[52] = -800; echo[120] = 900;
+        int[] quiet = new int[200];
+        quiet[50] = 300; quiet[120] = 290;
+        Check(CalibWizard.TwoPeaks(echo, 0, 199, 50, 10, 8192) && !CalibWizard.TwoPeaks(echo, 0, 100, 50, 10, 8192) && !CalibWizard.TwoPeaks(quiet, 0, 199, 50, 10, 8192),
+            "两个差不多高的回波：认得出、副瓣和范围外的不算、只有噪声不报");
+        // 认底面：台阶面（预测 13.56 µs）、底面（15.25 µs）都削波、实测都晚 2 %；「范围里最强的」会锁到台阶面，按两处一起对位置要认出底面
+        int[] wall = new int[1000];   // t0 = 0、dt = 20 ns
+        for (int i = -3; i <= 3; i++) { wall[(int)Math.Round(13.56e-6 * 1.02 / 20e-9) + i] = 8192; wall[(int)Math.Round(15.25e-6 * 1.02 / 20e-9) + i] = 8192; }
+        int kw = CalibWizard.WallPeak(wall, 0, 20e-9, 15.25e-6, 13.56e-6, 0.29e-6, 8192), kw0 = CalibWizard.WallPeak(wall, 0, 20e-9, 15.25e-6, 0, 0.29e-6, 8192);
+        Check(Math.Abs(kw * 20e-9 / 15.25e-6 - 1.02) < 0.002 && kw0 >= 0 && CalibWizard.WallPeak(new int[1000], 0, 20e-9, 15.25e-6, 13.56e-6, 0.29e-6, 8192) < 0,
+            "认底面：台阶面和底面一样强时认出底面（比例 " + (kw * 20e-9 / 15.25e-6).ToString("F4") + "）、没回波不认");
         string skip =!live ? "没有真内核" : !File.Exists(GrabClient.Exe) ? "没有 bin\\TpacGrab.exe" : CalibPython.Find() == null ? "没有 Python 标定环境（.venv / UNDT_PYTHON）" : null;
         if (skip != null) { Console.WriteLine("SKIP 标定向导端到端：" + skip); return; }
         string tmp = Path.Combine(Path.GetTempPath(), "undt_wizard_" + System.Diagnostics.Process.GetCurrentProcess().Id);
@@ -2412,6 +2426,10 @@ class UiSmokeTest
             if (files != null) w.PickFiles = what => files.Dequeue();
             w.rate.Selected = 1;                                   // 25 MHz：点数少，Python 求解快
             w.noiseFrames.Value = 8; w.holeFrames.Value = 2; w.bgN.Value = 3; w.bgFrames.Value = 4; w.holdFrames.Value = 4;
+            string root = Path.Combine(tmp, "标定数据");
+            if (files == null) w.SetDataRoot(root);                // 选数据文件夹：这次的子目录建在它下面，记住（下一个向导默认就是它）
+            else Check(w.DataRoot == root, "数据文件夹记住了上次选的：" + w.DataRoot);
+            Check(w.S.Dir.StartsWith(root + "\\"), "这次标定的数据目录在选的文件夹下：" + w.S.Dir);
             Check(w.LayoutCheck() == null, "向导第 ① 步（没连接）排版：" + w.LayoutCheck());
             Check(w.Primary != null && w.Primary.Text == "连接并锁定", "没连接时唯一的主按钮是「连接并锁定」：" + (w.Primary == null ? "没有" : w.Primary.Text));
             await Step(w.Connect, "连接");
@@ -2424,6 +2442,7 @@ class UiSmokeTest
             await Step(w.CheckLinearity, "增益线性");
             await Step(w.CheckTiming, "延迟窗对时");
             await Step(w.CheckNoise, "噪底");
+            if (files == null) Check(w.Scope.Trace != null && w.Scope.Trace.Length < 1000, "噪底连采按需开窗（不满窗）：" + (w.Scope.Trace == null ? 0 : w.Scope.Trace.Length) + " 点");
             await Step(w.CheckGhost, "PRF 鬼波");
             if (files == null)
             {
@@ -2442,9 +2461,30 @@ class UiSmokeTest
                 {
                     if (m > 0) await Step(w.NextMount, "下一次耦合");
                     if (m == 0) await Step(w.AutoGain, "自动增益");
+                    double[] dragged = null;
+                    if (files == null && k == 1 && m == 0)
+                    {
+                        // 在 A 扫上拖门（起点往后挪 0.1 µs）：这次对准、采集、写清单都用拖过的门
+                        double[] g0 = (double[])w.CurrentGate.Clone();
+                        w.Scope.MoveGate(g0[0] + 1e-7, g0[1]);
+                        dragged = new[] { g0[0] + 1e-7, g0[1] };
+                        Check(Math.Abs(w.CurrentGate[0] - dragged[0]) < 1e-12 && Math.Abs(w.CurrentGate[1] - dragged[1]) < 1e-12, "拖门：对准用的门跟着改");
+                    }
                     await Step(w.GrabHole, w.S.Blocks[k].Id + " 孔");
+                    if (dragged != null)
+                    {
+                        double[] got = w.S.Acqs.Single(q => q.Group == CalibWizard.GroupOf(w.S.Blocks[1], "hole", 0)).Gate;
+                        Check(Math.Abs(got[0] - dragged[0]) < 1e-12 && Math.Abs(got[1] - dragged[1]) < 1e-12, "拖过的门：重新对准、采集都照用，写进这组的门：" + (got[0] * 1e6).ToString("F2") + "–" + (got[1] * 1e6).ToString("F2") + " µs");
+                    }
                     if (files == null && k == 0 && m == 0)
                     {
+                        // 单帧采集满窗（设备一条 A 扫的点数用完）；先按块25 的底面定了到时比例（模拟「真机」声速 0.997 倍、链路延时 0.3 µs → 约 1.02）
+                        double sk = w.ScaleOf(w.S.Blocks[0]);
+                        Check(w.Scope.Trace != null && w.Scope.Trace.Length == 4095 && sk > 1.0 && sk < 1.05, "块25 孔：满窗 " + (w.Scope.Trace == null ? 0 : w.Scope.Trace.Length) + " 点；对准孔之前按底面定的到时比例 " + sk.ToString("F4"));
+                        // 记录满窗，A 扫只显示要看的那段（门、底面、护栏线都在里面），不把它们挤在满窗的头上
+                        double[] shown = w.Scope.Shown;
+                        Check(shown[0] <= w.Scope.GateFrom && shown[1] >= w.Scope.Guard && shown[1] - shown[0] < 40e-6,
+                            "块25 孔：A 扫显示 " + (shown[0] * 1e6).ToString("F1") + "–" + (shown[1] * 1e6).ToString("F1") + " µs（门和护栏线都在里面，不是整条满窗）");
                         // 护栏线：块25 的侧壁距 25 mm → 最早侧壁波比孔的回波晚 (√(25² + 4·25²) − 25)/c ≈ 5.2 µs；门收在它之前
                         Check(!double.IsNaN(w.Scope.Guard) && w.Scope.GateTo < w.Scope.Guard && Math.Abs((w.Scope.Guard - w.Scope.GateFrom) * 1e6 - (1.5 - 0.3 + 5.24)) < 0.3 && w.LClip.State == 1,
                             "第 ② 步：时间门在橙色护栏线（最早侧壁波）之前，门内不削波：门 " + (w.Scope.GateFrom * 1e6).ToString("F2") + "–" + (w.Scope.GateTo * 1e6).ToString("F2") + " µs，护栏线 " + (w.Scope.Guard * 1e6).ToString("F2") + " µs");
@@ -2476,17 +2516,21 @@ class UiSmokeTest
                 Check(!w.S.Acqs.Any(q => q.Block == w.S.Blocks[2]), "#5 改回原值也不复活：要重采");
                 await Step(w.GrabHole, "块75 孔（重采）");
                 await Step(w.GrabPlane, "块75 台阶面 / 底波（重采）");
-                // 删了中间一行再加：默认名不和剩下的行（名字或固定标识）重名，不会顶掉别的行的采集组
-                var r4 = new CalBlock { Id = w.NewRowName() }; r4.Tag = r4.Id; w.S.Blocks.Add(r4);
-                var r5 = new CalBlock { Id = w.NewRowName() }; r5.Tag = r5.Id; w.S.Blocks.Add(r5);
-                w.S.Blocks.Remove(r4);
-                string fresh = w.NewRowName();
-                Check(r4.Id == "块4" && r5.Id == "块5" && fresh != "块5" && !w.S.Blocks.Any(o => o.Id == fresh || o.Tag == fresh), "#12 删中间一行再加：默认名 " + fresh + "（不和剩下的 " + r5.Id + " 重名）");
-                w.S.Blocks.Remove(r5);
+                // 作废、重采换下来的批次不删：挪进 superseded\（原始 RF 归档要全），清单只引用新的那批
+                string sup = Path.Combine(w.S.Dir, CalibSession.Superseded);
+                CalAcq h75 = w.S.Acqs.Single(q => q.Group == CalibWizard.GroupOf(w.S.Blocks[2], "hole", 0));
+                Check(Directory.Exists(sup) && Directory.GetFiles(sup, "块75-hole-m0_*.npy").Length >= 1 && Directory.GetFiles(sup, "块75-hole-m0_*.txt").Length >= 1
+                    && h75.Files.All(x => File.Exists(Path.Combine(w.S.Dir, x))) && !h75.Files.Any(x => File.Exists(Path.Combine(sup, Path.GetFileName(x)))),
+                    "作废的块75 那批挪进 superseded\\（.npy + .txt），重采的新批次在数据目录里：" + (Directory.Exists(sup) ? Directory.GetFiles(sup).Length : 0) + " 个文件");
             }
             w.Go(2);                                                // 到时差只是提示灯：不管它什么颜色，下一步都能走
             Check(w.Steps.Current == 2, "到时差提示灯不拦下一步（声速还没标）：" + w.LArrive.Text);
             w.Batch.Selected = 1;                                   // 不同批：独立标定目标件
+            // 目标件的实物尺寸不给编的默认值：空着、描红，不填不让采，数据量也不估
+            Check(double.IsNaN(w.tgtT.Value) && w.tgtT.Text == "" && double.IsNaN(w.roi0.Value) && !await w.Do(w.GrabTargetBackwall) && w.LastError.Contains("先填") && w.LastError.Contains("厚度")
+                && w.S.Count("tgt-bw") == 0 && w.Est.Text.StartsWith("填好"), "第 ③ 步：目标件厚度、侧壁距、背景框空着，点采集说「先填…」、不采：" + w.LastError.Split('\n')[0] + " / " + w.Est.Text);
+            foreach (var kv in new[] { Tuple.Create(w.tgtT, "120"), Tuple.Create(w.tgtSide, "40"), Tuple.Create(w.roi0, "40"), Tuple.Create(w.roi1, "80") }) { kv.Item1.Text = kv.Item2; kv.Item1.Commit(); }
+            Check(w.S.TargetT == 120 && w.S.RoiZ1 == 80 && w.Est.Text.StartsWith("本步约") && w.Est.Text.Contains("数据盘剩"), "填好后：读进数据集，底栏估出这一步的数据量和数据盘余量：" + w.Est.Text);
             for (int m = 0; m < 3; m++)
             {
                 if (m > 0) await Step(w.NextBwMount, "下一次耦合（目标件底波）");
@@ -2511,7 +2555,15 @@ class UiSmokeTest
             }
             if (shots) Shot(w, Path.Combine(bin, "ui_calib_step3.png"));
             w.Go(3);
-            await Step(w.GrabHoldout, "留出缺陷");
+            Check(double.IsNaN(w.holdDepth.Value) && !await w.Do(w.GrabHoldout) && w.LastError.Contains("留出缺陷深度"), "第 ④ 步：留出缺陷的深度、孔径空着，不采：" + w.LastError.Split('\n')[0]);
+            w.holdDepth.Text = "100"; w.holdDepth.Commit(); w.holdDia.Text = "2"; w.holdDia.Commit();
+            // 留出缺陷用 CTFM 考（16 阵元：一组 4 个、间隔 2 = 7 次发射）：单阵元标出来的按分组相加去预测
+            w.holdTx.Selected = 1; w.txCount.Text = "4"; w.txCount.Commit(); w.txStep.Text = "2"; w.txStep.Commit();
+            await Step(w.GrabHoldout, "留出缺陷（CTFM）");
+            CalAcq ho = w.S.Acqs.Single(q => q.Group == "hold-m0");
+            object hrec = w.S.Records.First(x => UndtJson.Str(x, "group_id") == "hold-m0"), map = UndtJson.Get(hrec, "tx_rx_map");
+            Check(ho.Tx != null && ho.Tx[0] == 4 && ho.Tx[1] == 2 && UndtJson.Str(map, "kind") == "ctfm_group" && UndtJson.Num(map, "tx_count") == 4 && UndtJson.Num(map, "step") == 2,
+                "留出缺陷按 CTFM 采：采集组记发法，记录的 tx_rx_map 是 ctfm_group 4 / 2：" + UndtJson.Write(map));
             // #15 没有 Python：清单照样先原子写出，原因里写清单在哪
             string py = Environment.GetEnvironmentVariable("UNDT_PYTHON");
             Environment.SetEnvironmentVariable("UNDT_PYTHON", Path.Combine(tmp, "没有这个 python.exe"));
@@ -2534,6 +2586,15 @@ class UiSmokeTest
                 "向导：宽 = min(1360, 主窗口 − 48)（大屏不铺满），四步进度条：" + (w == null ? 0 : w.Width) + " / 主窗口 " + f.Width);
             var sw = System.Diagnostics.Stopwatch.StartNew();
             await Run(null, true);
+            {
+                // 归档：数据目录就是这次标定的全部；SHA256SUMS.txt 列出清单引用的每个记录（.npy + .txt）和清单、快照、盲测报告、档案
+                string sums = Path.Combine(w.S.Dir, "SHA256SUMS.txt");
+                string[] sl = File.Exists(sums) ? File.ReadAllLines(sums) : new string[0];
+                string npy = sl.FirstOrDefault(l => l.EndsWith(".npy"));
+                Check(sl.Length == 2 * w.S.Records.Count + 4 && sl.Any(l => l.EndsWith(".undtset.json")) && sl.Any(l => l.EndsWith(".undtcal.json")) && sl.Any(l => l.EndsWith("validation.json"))
+                    && npy != null && Sha(Path.Combine(w.S.Dir, npy.Substring(66))) == npy.Substring(0, 64) && !sl.Any(l => l.Contains(CalibSession.Superseded)),
+                    "归档校验 SHA256SUMS.txt：" + sl.Length + " 行（" + w.S.Records.Count + " 条记录 × 2 + 4 个 json），抽查的 .npy 哈希对得上，不含 superseded");
+            }
             object id = UndtJson.Get(w.Doc, "identity"), se = UndtJson.Get(w.Doc, "scope_evidence"), mat = UndtJson.Get(w.Doc, "material"), sys = UndtJson.Get(w.Doc, "system");
             object hold = UndtJson.Arr(se, "results")[0], refRow = UndtJson.Arr(se, "fit_results").First(x => UndtJson.Str(x, "observation_id").EndsWith("块25-hole-m0-r"));
             double herr = UndtJson.Num(hold, "error_db"), cL = UndtJson.Num(UndtJson.Get(UndtJson.Get(mat, "velocity"), "L"), "value_used");
@@ -2609,8 +2670,21 @@ class UiSmokeTest
             fr = f.frames;
             Set("位置 z", "25");
             UndtResult r = await WeldFrame(f, "tfm", fr);
+            double ctfm = r == null ? double.NaN : 20 * Math.Log10(r.PeakValue / r.CalRef);
+            // 0 dB 标尺 = 档案的实测参考幅值，那是单阵元全矩阵 TFM 采的：按单阵元回放参考孔应在 0 dB 附近。
+            // 「立即应用」把发法切到了档案考过的 CTFM：同一个孔每次发射几个阵元相加，TFM 峰值比单阵元的实测参考高（模拟 4 个一组、间隔 2 约 +4 dB）
+            int tc = f.setup.TxCount, ts = f.setup.TxStep;
+            f.setup.TxCount = f.setup.TxStep = 1;
+            fr = f.frames;
+            f.Changed();
+            r = await WeldFrame(f, "tfm", fr);
             double self = r == null ? double.NaN : 20 * Math.Log10(r.PeakValue / r.CalRef);
-            Check(r != null && r.CalRef == cp.Amplitude && Math.Abs(self) < 1.5 && f.stateBar.Readout.StartsWith("峰值（实测参考孔） "), "应用后回放参考孔：0 dB 标尺是档案的实测参考幅值，峰值在 0 dB 附近：" + self.ToString("F2") + " dB / " + f.stateBar.Readout);
+            Check(r != null && r.CalRef == cp.Amplitude && Math.Abs(self) < 1.5 && f.stateBar.Readout.StartsWith("峰值（实测参考孔） "), "应用后按单阵元回放参考孔：0 dB 标尺是档案的实测参考幅值，峰值在 0 dB 附近：" + self.ToString("F2") + " dB / " + f.stateBar.Readout);
+            Check(tc > 1 && ctfm > self + 1, "按档案考过的 CTFM（一组 " + tc + " 个、间隔 " + ts + "）回放同一个孔：比单阵元高 " + (ctfm - self).ToString("F2") + " dB");
+            f.setup.TxCount = tc; f.setup.TxStep = ts;
+            fr = f.frames;
+            f.Changed();
+            r = await WeldFrame(f, "tfm", fr);
             Check(!f.drawer.Messages.Items.Any(m => m.Text.StartsWith("外推")), "参考孔在验证域里：没有外推消息：" + string.Join(" | ", f.drawer.Messages.Items.Select(m => m.Text)));
             fr = f.frames;
             Set("直径", "1");                                       // 比实测过的最小孔（Φ2 留出孔）还小：照算，琥珀外推
@@ -2665,6 +2739,7 @@ class UiSmokeTest
             w.MockChecks = new System.Collections.Generic.Dictionary<string, object> { { "averaging_off", "unsupported" } };
             w.Source.Selected = 0; w.Source.Selected = 1;           // 换一下来源：断开重连
             w.tgtT.Text = "300"; w.tgtT.Commit(); w.holdDepth.Text = "50"; w.holdDepth.Commit();   // 留出孔 50 → 底面 300 mm：一个窗 50 MHz 装不下、25 MHz 装得下
+            w.roi0.Text = "40"; w.roi0.Commit(); w.roi1.Text = "80"; w.roi1.Commit();
             Check(w.rate.Selected == 0, "测试前提：50 MHz");
             await Step(w.Connect, "连接（预检）");
             Check(w.Connected && w.rate.Selected == 1 && w.LAvg.State == 2 && w.LTgc.State == 1, "#2 连接前预检：最深的窗 50 MHz 装不下 → 先改 25 MHz；#1 设备不能读回的项橙灯、照样能连：" + w.LAvg.Text);

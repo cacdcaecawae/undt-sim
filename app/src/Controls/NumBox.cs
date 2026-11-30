@@ -22,14 +22,17 @@ namespace UndtSim
             Value = v;
         }
 
+        /// <summary>NaN = 空着（向导里描述实物的尺寸不给编的默认值，没填外壳描红边）。</summary>
         internal double Value
         {
             get { return val; }
-            set { val = value; Text = value.ToString("G6", Inv); }
+            set { val = value; Text = Shown(value); }
         }
 
+        static string Shown(double v) { return double.IsNaN(v) ? "" : v.ToString("G6", Inv); }
+
         /// <summary>打了字还没回车/离开（外壳描蓝边提示）。</summary>
-        internal bool Typing { get { return Text != val.ToString("G6", Inv); } }
+        internal bool Typing { get { return Text != Shown(val); } }
 
         internal void Commit()
         {
