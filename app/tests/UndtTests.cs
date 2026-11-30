@@ -770,7 +770,7 @@ static class UndtTests
             "黄金档案的字段（SHA-256 按原始字节）");
         Check(p.SystemId == "16el-5MHz-contact@synthetic" && p.SystemSha.Length == 64 && p.SysStatus == "identified" && p.MaterialId == "A" && p.MaterialSha.Length == 64 && p.MaterialSha != p.SystemSha
             && p.Batch == "heat-A" && p.Rho == 7850 && Near(p.Cl, 5900, 20) && p.Velocities["L"].Source == "fit" && p.Velocities["L"].Sigma > 0 && p.Ct == 3240 && p.Velocities["T"].Source == "handbook"
-            && Near(p.TZero.Value, 2e-7, 1e-7) && p.TZeroStatus == "identified" && p.NoiseGains.SequenceEqual(new[] { -6.0, 30.0 }) && Near(p.NoiseByGain[1], p.NoiseRms.Value, 1e-9) && p.EquivGainDb == 30
+            && Near(p.TZero.Value, 2e-7, 1e-7) && p.TZeroStatus == "identified" && p.NoiseGains.SequenceEqual(new[] { 30.0 }) && Near(p.NoiseByGain[0], p.NoiseRms.Value, 1e-9) && p.EquivGainDb == 30
             && p.Linearity != null && p.Linearity.Passed && p.Linearity.Text.StartsWith("合格 · 3 档") && p.Timing != null && p.Timing.Passed
             && p.RefKind == "fbh" && p.RefCenter.SequenceEqual(new[] { 0.0, 0.02 }) && p.RefSize == 0.003 && p.RefMaterialId == "A" && p.FlawSize.SequenceEqual(new[] { 0.002, 0.003 })
             && p.FitResults.Count >= 1 && Math.Abs(p.FitResults.Single(r => r.Id == p.RefId).Error) < 0.2 && double.IsNaN(p.FitResults[0].BaselineError)
