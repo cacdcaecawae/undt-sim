@@ -158,6 +158,7 @@ static class GrabTests
                 Time("Linearity", Linearity);
                 Time("Timing", Timing);
                 Time("Sum", Sum);
+                Time("FieldNoise", FieldNoise);
                 Time("Noise", Noise);
                 Time("Ghost", Ghost);
                 Time("Errors", Errors);
@@ -1007,6 +1008,28 @@ static class GrabTests
         Check(!Ok(r) && Err(r).Contains("z_m"), "sum 深度为负：拒收（" + Err(r) + "）");
         q["sum"] = D("kind", "cone", "z_m", 0.07, "c_mps", Cl);
         Check(!Ok(Rq(q)), "sum 的 kind 不认识：拒收");
+    }
+
+    // 真机上有的两样（td-test-2）：各道相位一致的低频干扰 + 每个通道的 ADC 零点。单道里看得见零点；合成 A 扫带通后照样在孔的到时上、回波前那段干净
+    // （不带通时这两样和回波一样按道数涨，F13-380 的孔只有「噪声」的 1.7 倍）。老场景不给这两个键：逐位不变（上面各项照旧过）
+    static void FieldNoise()
+    {
+        Dictionary<string, object> s = Scene();
+        var truth = (Dictionary<string, object>)s["truth"];
+        truth["common_mode_rms"] = 0.5; truth["dc_offset"] = 300.0;
+        Check(Ok(Rq(s)), "场景加低频干扰、ADC 零点：收下");
+        Dictionary<string, object> q = Shot("preview", 40);
+        q["sum"] = D("kind", "point", "z_m", 0.05, "c_mps", Cl);
+        Dictionary<string, object> r = Rq(q);
+        Rq(Scene());
+        if (!Ok(r)) { Check(false, "preview（低频干扰）：" + Err(r)); return; }
+        int[] a = ((object[])r["ascan"]).Select(v => Convert.ToInt32(v)).ToArray(), sum = ((object[])r["ascan_sum"]).Select(v => Convert.ToInt32(v)).ToArray();
+        double t0 = N(r, "t0_s"), dt = N(r, "dt_s");
+        int kf = (int)((TFbh - t0) / dt), before = (int)((TFbh - 4e-6 - t0) / dt);
+        int peak = Enumerable.Range(kf - 50, 100).Max(k => Math.Abs(sum[k])), quiet = Enumerable.Range(before - 50, 100).Max(k => Math.Abs(sum[k]));
+        double mean = a.Take(before).Average();
+        Check(Math.Abs(mean) > 100, "单道里看得见 ADC 零点（回波前均值 " + mean.ToString("0") + " 计数）");
+        Check(peak > 10 * quiet, "合成 A 扫带通后：孔 " + peak + "、回波前 4 µs " + quiet + "（低频干扰和零点滤掉了）");
     }
 
     // 原地重复帧差分估的噪声 rms ≈ noise_input_rms·10^(G/20)（ADC 噪声、量化只占百分之一二）

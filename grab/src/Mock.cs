@@ -4,6 +4,8 @@
 // 场景（真谱、材料、试块）可编程：scene 请求或 --scene 文件，不给时用 DefaultScene；
 // 场景的 checks（{键: "mismatch"|"unsupported"}）强制读回检查的状态，向导和测试拿它演拒采；shot.mock.frame_time_s 模拟设备出帧的节拍（测取消用）。
 // 场景的 device 模拟设备故障：fail_off（接下来几次关发射失败）、gain_step_db / gain_cycle_delta_db（增益读回量化 / 某个 cycle 不一样）。
+// 现场条件（td-test-2 上真遇到、以前 mock 没有，测试测不出来）：truth.common_mode_rms（各道相位一致的低频干扰，输入端）、truth.dc_offset（每个通道的 ADC 零点）；
+// 侧壁按每个阵元自己离墙多远算到时（宽孔径时边上的阵元早得多）。
 // 关发射的状态机同真机（SdkSource）：关不掉记 offPending，不再开发射，stop / 空闲定时器重试。
 using System;
 using System.Collections.Generic;
@@ -283,13 +285,20 @@ namespace TpacGrab
                 Marshal.Copy(o.fmc, full, 0, full.Length);
             }
             finally { hf.Free(); }
-            // 侧壁演示：整份确定性 FMC 晚 Δt = (√(z² + 4e²) − z)/c 再叠一份、−10 dB（只为护栏线有东西可看，不是侧壁模型）；鬼波：晚 20 µs / prf 倍数、−20 dB
-            int dSide = -1, dGhost = -1;
+            // 侧壁（只为到时，不是侧壁模型）：试块轴两边 ±e 各一面墙，每个阵元一条腿经墙（镜像）：这一对的确定性迹线晚 Δ = (镜像声程 − 直达声程)/c 再叠一份、各 −16 dB。
+            // 按每个阵元自己离墙多远算——以前整份 FMC 一律晚中心声轴的 (√(z² + 4e²) − z)/c，宽孔径时边上的阵元其实早得多
+            // （td-test-2：128 阵元 0.8 mm 放在 Φ125 上，380 mm 深的孔：中心 3.4 µs、最外的阵元 1.2 µs），测试测不出护栏线太乐观。鬼波：晚 20 µs / prf 倍数、−20 dB
+            int dGhost = -1;
+            int[][] dWall = null;   // [阵元][墙 +e / −e] 晚几个采样
             object e_m = Json.Get(sp, "sidewall_e_m");
             if (e_m != null)
             {
-                double e = Json.Num(sp, "sidewall_e_m"), zf = flaws.Length > 0 ? flaws[0].z : T;
-                dSide = (int)Math.Round((Math.Sqrt(zf * zf + 4 * e * e) - zf) / part.cl * fs);
+                double e = Json.Num(sp, "sidewall_e_m"), zf = flaws.Length > 0 ? flaws[0].z : T, xf = flaws.Length > 0 ? flaws[0].x : 0;
+                dWall = Enumerable.Range(0, cfg.NEl).Select(el =>
+                {
+                    double xe = x + (el - (cfg.NEl - 1) / 2.0) * cfg.Pitch, direct = Math.Sqrt((xe - xf) * (xe - xf) + zf * zf);
+                    return new[] { 2 * e - xf, -2 * e - xf }.Select(m => (int)Math.Round((Math.Sqrt((m - xe) * (m - xe) + zf * zf) - direct) / part.cl * fs)).ToArray();
+                }).ToArray();
             }
             object gh = Json.Get(Json.Get(scene, "truth"), "ghost");
             if (gh is bool && (bool)gh) dGhost = (int)Math.Round(20e-6 / prf * fs);
@@ -303,7 +312,9 @@ namespace TpacGrab
                     {
                         int k = i0 + i;
                         double v = k >= 0 && k < nt ? full[src + k] : 0;      // 内核窗外：没有回波，补 0
-                        if (dSide >= 0 && k - dSide >= 0 && k - dSide < nt) v += 0.316 * full[src + k - dSide];
+                        if (dWall != null)
+                            foreach (int d in new[] { dWall[tx][0], dWall[tx][1], dWall[rx][0], dWall[rx][1] })
+                                if (k - d >= 0 && k - d < nt) v += 0.158 * full[src + k - d];
                         if (dGhost >= 0 && k - dGhost >= 0 && k - dGhost < nt) v += 0.1 * full[src + k - dGhost];
                         s[dst + i] = (float)v;
                     }
@@ -362,6 +373,13 @@ namespace TpacGrab
             double coupling = Math.Pow(10, Truth("coupling_sd_db", 0) * Gauss(new Random(mh)) / 20);   // 同一次耦合（mount）原地重复帧相同
             double scale = Math.Pow(10, (G + Truth("gain_step_error_db", 0) * G / 6) / 20) * coupling;
             double sigma = Math.Sqrt(Math.Pow(Truth("noise_input_rms", 0) * Math.Pow(10, G / 20), 2) + Math.Pow(Truth("adc_noise_rms", 0), 2));
+            // 真机上有、以前 mock 没有的两样（td-test-2，2026-11-30）：各道都有、相位一致、跟着触发走的低频干扰（输入端，随增益涨；0.2 + 0.37 MHz 两个正弦，rms = common_mode_rms），
+            // 和每个接收通道一个 ADC 零点（计数，增益后）。单道里不显眼，全部收发对相加后和回波一样按道数涨——合成 A 扫不带通时 F13-380 的孔只有「噪声」的 1.7 倍。默认 0：老场景逐位不变
+            double cmr = Truth("common_mode_rms", 0) * Math.Pow(10, G / 20), dc = Truth("dc_offset", 0);
+            var crng = new Random(seed * 104729 + 17);
+            double p1 = 2 * Math.PI * crng.NextDouble(), p2 = 2 * Math.PI * crng.NextDouble();
+            double[] cm = cmr > 0 ? Enumerable.Range(0, points).Select(i => { double t = (k0 + i) / fs; return cmr * (Math.Sin(2 * Math.PI * 0.2e6 * t + p1) + Math.Sin(2 * Math.PI * 0.37e6 * t + p2)); }).ToArray() : null;
+            double[] zero = dc != 0 ? Enumerable.Range(0, n).Select(r => dc * (1 + 0.5 * Gauss(crng))).ToArray() : null;
             for (int m = 0; m < frames; m++)
             {
                 // 设备出帧的节拍：分成 ≤ 50 ms 的小段睡，每段看一次取消（同真机等帧时的 0.1 s）
@@ -378,12 +396,14 @@ namespace TpacGrab
                 {
                     // 噪声按（接收、发射）每行加一次：一组同时发也只有一次接收噪声（单阵元时 shots = n，和原来逐位相同）
                     var rng = new Random(unchecked(seed * 1000003 + (int)no * 8191 + rx));
+                    double z0 = zero == null ? 0 : zero[rx];
                     for (int i = rx * shots * points, e = i + shots * points; i < e; i += 2)
                     {
                         // Box–Muller 一次出两个
                         double u = Math.Sqrt(-2 * Math.Log(1 - rng.NextDouble())) * sigma, a = 2 * Math.PI * rng.NextDouble();
-                        data[i] = Count(det[i] * scale + u * Math.Cos(a));
-                        if (i + 1 < e) data[i + 1] = Count(det[i + 1] * scale + u * Math.Sin(a));
+                        int j = i % points;
+                        data[i] = Count(det[i] * scale + u * Math.Cos(a) + (cm == null ? 0 : cm[j]) + z0);
+                        if (i + 1 < e) data[i + 1] = Count(det[i + 1] * scale + u * Math.Sin(a) + (cm == null ? 0 : cm[(i + 1) % points]) + z0);   // 点数是奇数时下一个样点在下一行开头
                     }
                 });
                 sink(new GrabFrame
