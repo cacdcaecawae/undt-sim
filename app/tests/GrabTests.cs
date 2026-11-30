@@ -157,6 +157,7 @@ static class GrabTests
                 Time("Reconfigure", Reconfigure);
                 Time("Linearity", Linearity);
                 Time("Timing", Timing);
+                Time("Sum", Sum);
                 Time("Noise", Noise);
                 Time("Ghost", Ghost);
                 Time("Errors", Errors);
@@ -970,6 +971,33 @@ static class GrabTests
         double t2 = PeakTime(10e-6, 30e-6);
         Check(Math.Abs(Math.Abs(t2 - t0) * Fs - 3) < 0.01, "对时偏 3 采样的场景：差 " + ((t2 - t0) * Fs).ToString("0.##") + " 采样");
         Rq(Scene());
+    }
+
+    // 合成 A 扫：sum 按孔（点）/ 底面（平面）对齐相加 ÷ 发射次数，回波在正下方来回的到时上、比单道高一个数量级（16 阵元对齐后约 16 倍）；
+    // 不给 sum 没有 ascan_sum；sum 写错拒收
+    static void Sum()
+    {
+        Func<object, int[]> arr = o => ((object[])o).Select(v => Convert.ToInt32(v)).ToArray();
+        Dictionary<string, object> q = Shot("preview", 40);
+        Dictionary<string, object> r = Rq(q);
+        Check(Ok(r) && !r.ContainsKey("ascan_sum"), "不给 sum：没有 ascan_sum");
+        foreach (var c in new[] { new { kind = "point", z = 0.05, t = TFbh }, new { kind = "plane", z = 0.07, t = 2 * 0.07 / Cl + 3e-7 } })
+        {
+            q["sum"] = D("kind", c.kind, "z_m", c.z, "c_mps", Cl);
+            r = Rq(q);
+            if (!Ok(r)) { Check(false, "preview + sum（" + c.kind + "）：" + Err(r)); continue; }
+            int[] s = arr(r["ascan_sum"]), a = arr(r["ascan"]);
+            double t0 = N(r, "t0_s"), dt = N(r, "dt_s");
+            int k0 = (int)((c.t - 1e-6 - t0) / dt), k1 = (int)((c.t + 1e-6 - t0) / dt), ks = k0, ka = k0;
+            for (int k = k0; k <= k1; k++) { if (Math.Abs(s[k]) > Math.Abs(s[ks])) ks = k; if (Math.Abs(a[k]) > Math.Abs(a[ka])) ka = k; }
+            Check(s.Length == a.Length && Math.Abs(t0 + ks * dt - c.t) < 0.3e-6 && Math.Abs(s[ks]) > 8 * Math.Abs(a[ka]),
+                "合成 A 扫（" + c.kind + "，深 " + c.z * 1e3 + " mm）：峰在 " + ((t0 + ks * dt) * 1e6).ToString("0.00") + " µs（预计 " + (c.t * 1e6).ToString("0.00") + "），峰 " + s[ks] + "，单道 " + a[ka]);
+        }
+        q["sum"] = D("kind", "plane", "z_m", -0.07, "c_mps", Cl);
+        r = Rq(q);
+        Check(!Ok(r) && Err(r).Contains("z_m"), "sum 深度为负：拒收（" + Err(r) + "）");
+        q["sum"] = D("kind", "cone", "z_m", 0.07, "c_mps", Cl);
+        Check(!Ok(Rq(q)), "sum 的 kind 不认识：拒收");
     }
 
     // 原地重复帧差分估的噪声 rms ≈ noise_input_rms·10^(G/20)（ADC 噪声、量化只占百分之一二）

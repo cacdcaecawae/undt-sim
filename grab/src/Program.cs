@@ -25,12 +25,15 @@
 //             value / expected = {fmc, cycles, cycle, tx_elements, delays_s}，cycle = 第一个不符的 cycle（都符时 0），tx_elements / delays_s 是那个 cycle 的。
 //   window   {t_s:[起, 止], margin_s=4e-6, point_factor?} → {start_s, range_s, points, fs_hz, fits, suggest_point_factor}。不碰设备，连接前就能用：
 //             point_factor 不给时用已配置的，再没有就 1；没连接时按 4095 点。
-//   preview   {gain_analog_db, gain_digital_db=0, start_s, range_s, prf_scale=1, element=n_el/2, tx_plan?, gate_s?, gates_s?, mock?}
-//             → {t0_s, dt_s, full_scale, ascan, element, gain_analog_db, gain_digital_db, gain_readback, peak_gate, clip_gate, clip_any,
+//   preview   {gain_analog_db, gain_digital_db=0, start_s, range_s, prf_scale=1, element=n_el/2, tx_plan?, sum?, gate_s?, gates_s?, mock?}
+//             → {t0_s, dt_s, full_scale, ascan, ascan_sum?, element, gain_analog_db, gain_digital_db, gain_readback, peak_gate, clip_gate, clip_any,
 //                rms_gate, peak_gate_by_gate, clip_gate_by_gate, rms_gate_by_gate, seq}（单帧，by_gate 按门的顺序）
 //             tx_plan = {first=0, count=1, step=1}（CTFM，同 PaStudio）：第 a 次发射 = 子孔径里 first + a·step … first + a·step + count − 1 号阵元同时发、延时 0、脉宽同前，
 //             每次都收整个子孔径（> 64 个阵元时同单阵元：每次两个 cycle 各收一半）；发射次数 = (n_el − first − count) // step + 1；count ≤ 64（且不超过设备的 aperture）。
 //             不给 = 单阵元全矩阵，行为和文件同原来。ascan = element 收、组中心离它最近的那次发射（单阵元时 = 自发自收）。
+//             sum = {kind: plane | point, z_m, x_m=0, c_mps}（可省）：响应多一条 ascan_sum = 全部发收对按这个回波（平底面 / 探头正中下方 x_m 的一个点）的几何
+//             对齐后相加、÷ 发射次数（平均帧；时间轴 = 正下方来回的到时；见 SumSpec）。单道回波太弱时看它：Φ160 × 420 底波单道 3 倍噪声、对齐相加 75 倍。
+//             只影响 ascan_sum，不影响门内指标、存盘。
 //   grab      preview 的字段 + {frames=32, dir, name, batch?} → {t0_s, dt_s, full_scale, ascan, element, gain_analog_db, gain_digital_db, gain_readback,
 //             records, metrics, metrics_by_gate, batch}。文件 <name>_<batch>_<NNN>.npy + .txt（batch 不给时生成：时间 + 计数）；先写 .part 再改名，
 //             从不覆盖（同名已有就报错）；半路失败 / 取消时删掉这一批写过的。接不接受这一批由客户端定，不要的它自己删。
@@ -488,7 +491,7 @@ namespace TpacGrab
                 if (name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0) throw new ArgumentException("name 不能含路径分隔符或文件名非法字符");
                 batch = Batch(q);
             }
-            var st = new GateStats(Json.Gates(q), el);
+            var st = new GateStats(Json.Gates(q), el, SumSpec.Parse(Json.Get(q, "sum")), cfg.Pitch);
             shot.ThrowIfCancelled();   // cancel 之前就排着的：不碰设备
             if (grab) Directory.CreateDirectory(dir);
             var records = new List<object>();
@@ -513,6 +516,7 @@ namespace TpacGrab
                     { "t0_s", f0.T0 }, { "dt_s", f0.Dt }, { "full_scale", f0.FullScale }, { "ascan", st.Ascan() }, { "element", el },
                     { "gain_analog_db", f0.GainAnalog }, { "gain_digital_db", f0.GainDigital }, { "gain_readback", f0.GainReadback },
                 };
+                if (st.HasSum) r["ascan_sum"] = st.AscanSum();
                 if (grab) { r["records"] = records; r["metrics"] = m; r["metrics_by_gate"] = by; r["batch"] = batch; }
                 else
                 {

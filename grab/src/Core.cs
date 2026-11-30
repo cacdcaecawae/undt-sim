@@ -70,6 +70,38 @@ namespace TpacGrab
         }
     }
 
+    /// <summary>
+    /// 合成 A 扫（preview / grab 的 sum）：全部发收对按一个回波的几何对齐后相加——kind = plane 是深 z_m 的平底面（镜面反射，按发收间距），
+    /// point 是探头正中下方 x_m、深 z_m 的一个点（孔）；c_mps 是名义声速（差 3 % 时对齐只差最大声程差的 3 %：128 阵元 0.8 mm、420 mm 深约 0.03 µs）。
+    /// 单道自发自收太弱时看回波、找峰用它：td-test-2 上 Φ160 × 420 的底波单道只有噪声的 3 倍，对齐相加 75 倍（2026-11-30 实测）。
+    /// 阵元 x 以子孔径正中为 0，一组同时发的按组中心算。
+    /// </summary>
+    public sealed class SumSpec
+    {
+        public double Z, X, C;
+        public bool Plane;
+
+        /// <summary>没给 = null（不算合成 A 扫）；只认 kind / z_m / x_m / c_mps。</summary>
+        public static SumSpec Parse(object v)
+        {
+            if (v == null) return null;
+            var d = v as Dictionary<string, object>;
+            string kind = d == null ? null : Json.Str(d, "kind");
+            if (d == null || d.Keys.Any(k => k != "kind" && k != "z_m" && k != "x_m" && k != "c_mps") || kind != "plane" && kind != "point")
+                throw new ArgumentException("sum 要是 {kind: plane | point, z_m, x_m = 0, c_mps}");
+            var s = new SumSpec { Plane = kind == "plane", Z = Json.Num(d, "z_m", double.NaN), X = Json.Num(d, "x_m", 0), C = Json.Num(d, "c_mps", double.NaN) };
+            if (!(s.Z > 0 && s.Z < 10 && Math.Abs(s.X) < 10 && s.C > 100 && s.C < 20000)) throw new ArgumentException("sum：z_m 要在 (0, 10) m、|x_m| < 10 m、c_mps 在 100–20000");
+            return s;
+        }
+
+        /// <summary>发射点 xs、接收点 xr 这一对比正下方一来一回（2z / c）晚到多少秒（≥ 0）。</summary>
+        public double Delay(double xs, double xr)
+        {
+            double t = Plane ? 2 * Math.Sqrt(Z * Z + (xs - xr) * (xs - xr) / 4) : Math.Sqrt(Z * Z + (xs - X) * (xs - X)) + Math.Sqrt(Z * Z + (xr - X) * (xr - X));
+            return (t - 2 * Z) / C;
+        }
+    }
+
     /// <summary>一帧 FMC：Data 按 [接收][发射][采样]（C 顺序，PaStudio 的布局）：N 个接收阵元（整个子孔径）× Shots 次发射（Tx 的发法）。</summary>
     public sealed class GrabFrame
     {
@@ -302,9 +334,15 @@ namespace TpacGrab
         double fullScale;
         long clipAny, total;
         double[] self;                       // element 收、离它最近的那次发射（单阵元时 = 自发自收）那一道，逐帧累加（整个窗）
+        readonly SumSpec sumSpec;            // 有：全部发收对按它对齐相加，逐帧累加进 syn（合成 A 扫）
+        readonly double pitch;
+        double[] syn;
+        int[] shift;                         // 每个发收对（按 Data 的顺序）往前挪几个采样再加
         public GrabFrame First;
 
-        public GateStats(double[][] gates, int element) { this.gates = gates; this.element = element; }
+        public GateStats(double[][] gates, int element, SumSpec sum = null, double pitch = 0) { this.gates = gates; this.element = element; sumSpec = sum; this.pitch = pitch; }
+
+        public bool HasSum { get { return sumSpec != null; } }
 
         /// <summary>file：这一帧落盘的 .npy（可以还没写，第二遍才读）；只有单帧的 preview 给 null。</summary>
         public void Add(GrabFrame f, string file)
@@ -330,6 +368,15 @@ namespace TpacGrab
                     if (of[i] == i) sum[i] = new double[n * shots * (k1[i] - k0[i] + 1)];
                 }
                 self = new double[samples];
+                if (sumSpec != null)
+                {
+                    syn = new double[samples];
+                    shift = new int[n * shots];
+                    Func<double, double> x = e => (e - (n - 1) / 2.0) * pitch;
+                    for (int r = 0; r < n; r++)
+                        for (int a = 0; a < shots; a++)
+                            shift[r * shots + a] = (int)Math.Round(sumSpec.Delay(x(f.Tx.FirstOf(a) + (f.Tx.Count - 1) / 2.0), x(r)) / f.Dt);
+                }
             }
             else if (f.N != n || f.Shots != shots || !f.Tx.Same(First.Tx) || f.Samples != samples || f.T0 != First.T0 || f.Dt != First.Dt || f.GainAnalog != First.GainAnalog || f.GainDigital != First.GainDigital)
                 throw new InvalidOperationException("帧的形状、发法、采集窗或增益中途变了（一次 grab / import 的帧要同一组设置）");
@@ -350,6 +397,9 @@ namespace TpacGrab
             total += d.Length;
             int e0 = f.Index(f.Tx.ShotOf(element, shots), element, 0);
             for (int i = 0; i < samples; i++) self[i] += d[e0 + i];
+            if (syn != null)
+                for (int p = 0; p < pairs; p++)
+                    for (int i = 0, o = p * samples + shift[p], m = samples - shift[p]; i < m; i++) syn[i] += d[o + i];
             files.Add(file);
             frames++;
         }
@@ -357,6 +407,9 @@ namespace TpacGrab
         static string Us(double t) { return (t * 1e6).ToString("0.##", CultureInfo.InvariantCulture); }
 
         public int[] Ascan() { return self.Select(v => (int)Math.Round(v / frames)).ToArray(); }
+
+        /// <summary>合成 A 扫（平均帧）÷ 发射次数：全矩阵时各道不相关的噪声还是单道那么大，对齐了的回波按道数涨；时间轴是正下方来回的到时。</summary>
+        public int[] AscanSum() { return syn.Select(v => (int)Math.Round(v / ((double)frames * shots))).ToArray(); }
 
         /// <summary>grab / import 的 metrics：第一个门（没给门时整个窗）的指标 + clip_any（整帧）。</summary>
         public Dictionary<string, object> Metrics()

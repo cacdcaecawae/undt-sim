@@ -153,7 +153,14 @@ namespace UndtSim
         double grabT, from0, to0;
         public WizardScope() { SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true); BackColor = Theme.Panel; }
         internal int[] Trace { get { return trace; } }
-        public void Set(int[] a, double start, double step, double fullScale) { trace = a; t0 = start; dt = step; full = fullScale; Invalidate(); }
+        /// <summary>画的是合成 A 扫（全部发收对对齐相加）：不是哪一道的 ADC 计数，满刻度 % 没有意义，纵轴按这条的峰值缩放（峰在 80 %），不画 20–80 % 和削波线。</summary>
+        internal bool Synth { get; private set; }
+        public void Set(int[] a, double start, double step, double fullScale, bool synth = false)
+        {
+            trace = a; t0 = start; dt = step; Synth = synth;
+            full = synth ? Math.Max(1, a.Length == 0 ? 0 : a.Max(v => Math.Abs((double)v))) / 0.8 : fullScale;
+            Invalidate();
+        }
         public void Clear() { trace = null; GateFrom = GateTo = Guard = double.NaN; Extra.Clear(); Draggable = false; Invalidate(); }
         Rectangle Plot { get { return Rectangle.FromLTRB(Theme.Px(44), Theme.Px(34), Width - Theme.Px(2), Height - Theme.Px(30)); } }
         double T1 { get { return trace == null ? t0 : t0 + (trace.Length - 1) * dt; } }
@@ -233,16 +240,21 @@ namespace UndtSim
             TextRenderer.DrawText(g, Caption, Theme.Small, new Rectangle(tw + Theme.Px(10), 0, Math.Max(0, Width - tw - gw - Theme.Px(24)), head.Height), Theme.Muted, one | TextFormatFlags.EndEllipsis);
             float mid = p.Top + p.Height / 2f;
             Func<double, float> y = v => mid - (float)(v / full) * p.Height / 2f;
-            using (var safe = new SolidBrush(Color.FromArgb(28, Theme.Green)))
-            {
-                g.FillRectangle(safe, p.Left, y(0.8 * full), p.Width, y(0.2 * full) - y(0.8 * full));
-                g.FillRectangle(safe, p.Left, y(-0.2 * full), p.Width, y(-0.8 * full) - y(-0.2 * full));
-            }
-            using (var red = new Pen(Theme.Red, 1)) { g.DrawLine(red, p.Left, y(0.98 * full), p.Right, y(0.98 * full)); g.DrawLine(red, p.Left, y(-0.98 * full), p.Right, y(-0.98 * full)); }
             using (var ax = new Pen(Theme.Grid, 1)) g.DrawLine(ax, p.Left, mid, p.Right, mid);
-            TextRenderer.DrawText(g, "+98 %", Theme.Tick, new Point(Theme.Px(4), (int)y(0.98 * full) - Theme.Tick.Height / 2), Theme.Red, TextFormatFlags.NoPadding);
-            TextRenderer.DrawText(g, "80 %", Theme.Tick, new Point(Theme.Px(10), (int)y(0.8 * full) - Theme.Tick.Height / 2), Theme.Muted, TextFormatFlags.NoPadding);
-            TextRenderer.DrawText(g, "20 %", Theme.Tick, new Point(Theme.Px(10), (int)y(0.2 * full) - Theme.Tick.Height / 2), Theme.Muted, TextFormatFlags.NoPadding);
+            if (Synth && trace != null)
+                TextRenderer.DrawText(g, "全部发收对对齐相加 · 按峰值缩放", Theme.Tick, new Point(p.Left + Theme.Px(6), p.Top + Theme.Px(4)), Theme.Muted, TextFormatFlags.NoPadding);
+            else
+            {
+                using (var safe = new SolidBrush(Color.FromArgb(28, Theme.Green)))
+                {
+                    g.FillRectangle(safe, p.Left, y(0.8 * full), p.Width, y(0.2 * full) - y(0.8 * full));
+                    g.FillRectangle(safe, p.Left, y(-0.2 * full), p.Width, y(-0.8 * full) - y(-0.2 * full));
+                }
+                using (var red = new Pen(Theme.Red, 1)) { g.DrawLine(red, p.Left, y(0.98 * full), p.Right, y(0.98 * full)); g.DrawLine(red, p.Left, y(-0.98 * full), p.Right, y(-0.98 * full)); }
+                TextRenderer.DrawText(g, "+98 %", Theme.Tick, new Point(Theme.Px(4), (int)y(0.98 * full) - Theme.Tick.Height / 2), Theme.Red, TextFormatFlags.NoPadding);
+                TextRenderer.DrawText(g, "80 %", Theme.Tick, new Point(Theme.Px(10), (int)y(0.8 * full) - Theme.Tick.Height / 2), Theme.Muted, TextFormatFlags.NoPadding);
+                TextRenderer.DrawText(g, "20 %", Theme.Tick, new Point(Theme.Px(10), (int)y(0.2 * full) - Theme.Tick.Height / 2), Theme.Muted, TextFormatFlags.NoPadding);
+            }
             if (trace == null || trace.Length < 2)
             {
                 TextRenderer.DrawText(g, "实时 A 扫（连接后显示）", Theme.Body, p, Theme.Muted, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
@@ -662,7 +674,7 @@ namespace UndtSim
         readonly Dictionary<CalBlock, int> mounts = new Dictionary<CalBlock, int>();
         readonly Dictionary<object, double> scales = new Dictionary<object, double>();      // 试块（CalBlock）/ 目标件（"target"）按自己的底面定的到时比例；NaN = 定不出来
         readonly Dictionary<string, double[]> manualGates = new Dictionary<string, double[]>();   // A 扫上拖过的门：按回波（试块几何 + 深度）记，之后对准同一个回波照用
-        readonly Dictionary<string, double[]> manualWindows = new Dictionary<string, double[]>(); // 自己设的采集窗 [起点, 范围]（s）：同上按回波记；没设就用按试块算的建议窗
+        internal readonly Dictionary<string, double[]> manualWindows = new Dictionary<string, double[]>(); // 自己设的采集窗 [起点, 范围]（s）：同上按回波记；没设就用按试块算的建议窗
         internal readonly NumBox winFrom = new NumBox(double.NaN) { Min = 0, Max = 20000 }, winLen = new NumBox(double.NaN) { Min = 0.1, Max = 1000 };   // 起点、范围（µs），同 PaStudio 的「A 扫起点 / 范围」
         internal readonly Label winInfo = Text2("", Theme.Muted, Theme.Small);
         readonly RButton winApply = new RButton { Text = "应用" }, winSuggest = new RButton { Text = "按试块建议" };
@@ -1582,24 +1594,29 @@ namespace UndtSim
             string key = EchoKey(b, depthMm);
             double[] sug = await WindowT(tp, S.Time(double.IsNaN(zTo) ? depthMm : zTo) * kk, "深度 " + Theme.Num(depthMm, "0.#") + "–" + Theme.Num(double.IsNaN(zTo) ? depthMm : zTo, "0.#") + " mm 的回波"), mine;
             double[] w = manualWindows.TryGetValue(key, out mine) ? mine : sug;   // 自己设过这个回波的窗就用自己的
-            target = new Dictionary<string, object> { { "gain_analog_db", gain }, { "start_s", w[0] }, { "range_s", w[1] }, { "mock", Place(specimen ?? b.Id, 0, 0, mount) }, { "_sug", sug } };
+            bool plane = atWall || b != null && b.Step > 0 && Math.Abs(depthMm - b.Step) < 1e-6;   // 底面、台阶面按平面对齐，孔按一个点
+            target = new Dictionary<string, object> { { "gain_analog_db", gain }, { "start_s", w[0] }, { "range_s", w[1] }, { "mock", Place(specimen ?? b.Id, 0, 0, mount) }, { "sum", SumAt(depthMm, plane) }, { "_sug", sug } };
             if (b == null && page == 3 && holdTx.Selected == 1) target["tx_plan"] = TxPlan();
             Phase("对准 " + Theme.Num(depthMm, "0.#") + " mm 的回波 · 预览一帧");
             var r = await Grab.Send("preview", Request());   // _ 开头的是向导自己的记号，不发给采集程序
-            int[] a = UndtJson.Arr(r, "ascan").Select(v => Convert.ToInt32(v)).ToArray();
-            double t0 = UndtJson.Num(r, "t0_s"), dt = UndtJson.Num(r, "dt_s"), fsc = UndtJson.Num(r, "full_scale", 8192), pulse = 1 / (S.Bw * S.F0);
+            int[] a = Echo(r);   // 合成 A 扫：单道在深、粗晶的工件上只比噪声高一点（Φ160 × 420 底波 3 倍），对齐相加 75 倍
+            double t0 = UndtJson.Num(r, "t0_s"), dt = UndtJson.Num(r, "dt_s"), floor = EchoFloor(r, a), pulse = 1 / (S.Bw * S.F0);
             double tol = atWall ? Math.Max(1e-6, 0.1 * tp) : double.IsNaN(k) ? Math.Max(1e-6, 0.03 * tp) : Math.Max(3 * pulse, 0.005 * tp);
             double[] manual;
             bool hand = manualGates.TryGetValue(key, out manual);
             double lo = hand ? manual[0] : tp - tol, hi = hand ? manual[1] : tp + tol;
-            int k0 = Math.Max(0, (int)Math.Ceiling((lo - t0) / dt)), k1 = Math.Min(a.Length - 1, (int)((hi - t0) / dt)), km = k0;
+            int k0 = Math.Max(0, (int)Math.Ceiling((lo - t0) / dt)), k1 = Math.Min(a.Length - 1, (int)((hi - t0) / dt)), km = k0 <= k1 ? k0 : -1;   // -1：找峰范围不在采集窗里（窗自己改过）
             for (int i = k0; i <= k1; i++) if (Math.Abs(a[i]) > Math.Abs(a[km])) km = i;
             double tStep = b != null && b.Step > 0 && b.Step < wall ? S.Time(b.Step) : 0;
-            int kw = atWall && !hand ? WallPeak(a, t0, dt, tp, tStep, pulse, fsc) : -1;
+            int kw = atWall && !hand ? WallPeak(a, t0, dt, tp, tStep, pulse, floor) : -1;
             if (kw >= 0) km = kw;
-            bool amb = !hand && !(kw >= 0 && tStep > 0) && TwoPeaks(a, k0, k1, km, (int)Math.Ceiling(2 * pulse / dt), fsc);   // 台阶面已经按位置认开了，不算「两个差不多高」
-            double te = t0 + km * dt, side = S.SideDelay(depthMm, double.IsNaN(sideMm) ? (b == null ? 0 : b.Side) : sideMm);
-            if (atWall && a.Length > 0 && Math.Abs(a[km]) > 0.05 * fsc) KeepScale(b, te / tp);   // 对准底面本身：顺手记下到时比例
+            // 找峰范围里只有噪声：门放在预测到时、照样画出来让人看，这一次不做（不调增益去追噪声：td-test-2 上就这样把增益加到 55 dB、量了噪声的线性）；
+            // 人在 A 扫上把门拖到回波上（手动门）之后不再查。窗里有削波时回波被削平、噪声被放大，比值不可信：不下这个结论，交给门内削波的验收
+            double peakX = km < 0 ? 0 : Math.Abs(a[km]);
+            bool none = !hand && (km < 0 || peakX <= floor && !(UndtJson.Num(r, "clip_any", 0) > 0));
+            bool amb = !hand && km >= 0 && !(kw >= 0 && tStep > 0) && TwoPeaks(a, k0, k1, km, (int)Math.Ceiling(2 * pulse / dt), floor);   // 台阶面已经按位置认开了，不算「两个差不多高」
+            double te = none || km < 0 ? tp : t0 + km * dt, side = S.SideDelay(depthMm, double.IsNaN(sideMm) ? (b == null ? 0 : b.Side) : sideMm);
+            if (atWall && !none) KeepScale(b, te / tp);   // 对准底面本身：顺手记下到时比例
             Scope.Clear();
             Scope.Guard = double.IsInfinity(side) ? double.NaN : te - 0.3e-6 + side;   // 先画护栏线：门放不下时也看得到为什么
             double[] gate = hand ? (double[])manual.Clone() : new[] { te - 1.5e-6, GateEnd(te, side) };
@@ -1610,6 +1627,9 @@ namespace UndtSim
             Show(r);   // A 扫画整个采集窗：窗是自己选的（或按试块建议的），看到的就是采下来的
             if (gate[0] < w[0] || gate[1] > w[0] + w[1]) Say("采集窗（" + Us(w[0]) + " – " + Us(w[0] + w[1]) + " µs）没盖住门（" + Us(gate[0]) + " – " + Us(gate[1]) + " µs）：放宽 A 扫下面的采集窗，或点「按试块建议」", Theme.Orange);
             if (amb) Say("预测到时附近有两个差不多高的回波：在右边 A 扫上把门拖到要的那个上（拖过的门之后照用）", Theme.Orange);
+            if (none)
+                throw new InvalidOperationException("预测到时（" + Us(tp) + " µs）附近没找到回波：" + (km < 0 ? "它不在采集窗里" : Synth(r) ? "合成 A 扫里最高只有噪声的 " + Theme.Num(6 * peakX / Math.Max(1e-9, floor), "0.0") + " 倍（要 > 6 倍）" : "门内不到满刻度 5 %")
+                    + "。查耦合、探头位置、采集窗；A 扫上看得到回波就把门拖到它上面再点");
         }
 
         double[] AimGate { get { return target == null ? null : (double[])target["gate_s"]; } }
@@ -1617,17 +1637,17 @@ namespace UndtSim
         internal double ScaleOf(CalBlock b) { return Known(b); }
 
         /// <summary>找峰范围 [k0, k1] 里除了主峰 km，离它 skip 个采样（两个脉冲长：同一个回波的副瓣不算）以外还有没有差不多高（≥ 70 %）的；
-        /// 主峰本身不到满刻度 5 %（只有噪声）不算。</summary>
-        internal static bool TwoPeaks(int[] a, int k0, int k1, int km, int skip, double fullScale)
+        /// 主峰本身不过 floor（只有噪声，见 EchoFloor）不算。</summary>
+        internal static bool TwoPeaks(int[] a, int k0, int k1, int km, int skip, double floor)
         {
-            if (a.Length == 0 || Math.Abs(a[km]) <= 0.05 * fullScale) return false;
+            if (a.Length == 0 || Math.Abs(a[km]) <= floor) return false;
             int second = 0;
             for (int i = k0; i <= k1; i++) if (Math.Abs(i - km) > skip) second = Math.Max(second, Math.Abs(a[i]));
             return second >= 0.7 * Math.Abs(a[km]);
         }
 
         /// <summary>拖过的门按「哪个回波」记：试块的固定标识 + 几何（改了尺寸就不认）+ 深度；目标件按厚度、侧壁距、留出缺陷几何。</summary>
-        string EchoKey(CalBlock b, double depthMm)
+        internal string EchoKey(CalBlock b, double depthMm)
         {
             return (b != null ? b.Name + "|" + b.Geometry : "target|" + N(S.TargetT) + "|" + N(S.TargetSide) + "|" + S.Holdout.Geometry) + "|" + N(depthMm);
         }
@@ -1657,10 +1677,10 @@ namespace UndtSim
             double tp = S.Time(h);
             double[] w = await WindowT(tp, tp, "底面 " + Theme.Num(h, "0.#") + " mm");
             Phase("看 " + Theme.Num(h, "0.#") + " mm 底面定到时比例 · 预览一帧");
-            var r = await Grab.Send("preview", new Dictionary<string, object> { { "gain_analog_db", b != null ? loGain.Value : tgtGain.Value }, { "start_s", w[0] }, { "range_s", w[1] }, { "mock", Place(specimen ?? b.Id, 0, 0, mount) } });
-            int[] a = UndtJson.Arr(r, "ascan").Select(v => Convert.ToInt32(v)).ToArray();
-            double t0 = UndtJson.Num(r, "t0_s"), dt = UndtJson.Num(r, "dt_s"), fsc = UndtJson.Num(r, "full_scale", 8192);
-            int km = WallPeak(a, t0, dt, tp, b != null && b.Step > 0 ? S.Time(b.Step) : 0, 1 / (S.Bw * S.F0), fsc);
+            var r = await Grab.Send("preview", new Dictionary<string, object> { { "gain_analog_db", b != null ? loGain.Value : tgtGain.Value }, { "start_s", w[0] }, { "range_s", w[1] }, { "mock", Place(specimen ?? b.Id, 0, 0, mount) }, { "sum", SumAt(h, true) } });
+            int[] a = Echo(r);
+            double t0 = UndtJson.Num(r, "t0_s"), dt = UndtJson.Num(r, "dt_s");
+            int km = WallPeak(a, t0, dt, tp, b != null && b.Step > 0 ? S.Time(b.Step) : 0, 1 / (S.Bw * S.F0), EchoFloor(r, a));
             scales[key] = double.NaN;
             if (km >= 0) KeepScale(b, (t0 + km * dt) / tp);
             return scales[key];
@@ -1669,11 +1689,11 @@ namespace UndtSim
         void KeepScale(CalBlock b, double k) { scales[(object)b ?? "target"] = k >= 0.9 && k <= 1.1 ? k : double.NaN; }
 
         /// <summary>认底面：在 0.9–1.1 倍预测到时里找比例 k，让底面（tWall）和台阶面（tStep，0 = 没有）的预测 k·t 都落在回波上，
-        /// 分数 = 两处各自 ±¼ 个脉冲长里的 |a| 最大值之和；定了 k 再在底面 ±1 个脉冲长里取最高的那半周返回，底面不到满刻度 5 % 返回 -1。
+        /// 分数 = 两处各自 ±¼ 个脉冲长里的 |a| 最大值之和；定了 k 再在底面 ±1 个脉冲长里取最高的那半周返回，底面不过 floor（只有噪声，见 EchoFloor）返回 -1。
         /// 不能只取「范围里最强的」：沉孔底那一圈离底面只差 5 mm（F13-5/25 差 11 %、F13-380 只差 1.25 %），低增益下两个一样强甚至都削波，
         /// 模拟器里块25 就锁到了台阶面（比例 0.9125 = 台阶面实测 / 底面预测）。错配的 k 把台阶面预测推到没有回波的地方，分数只有一半。
         /// 打分的窗不能开到 ±1 个脉冲：F13-380 两处预测只差 1.7 µs，比例 0.974 时两处都够得着 4 % 前的孔底回波（都削波、分数一样高、先扫到的赢）。</summary>
-        internal static int WallPeak(int[] a, double t0, double dt, double tWall, double tStep, double pulse, double fullScale)
+        internal static int WallPeak(int[] a, double t0, double dt, double tWall, double tStep, double pulse, double floor)
         {
             if (a.Length == 0) return -1;
             int h = Math.Max(1, (int)Math.Ceiling(pulse / dt)), q = Math.Max(1, (int)Math.Ceiling(pulse / 4 / dt));
@@ -1696,7 +1716,7 @@ namespace UndtSim
                 else flat = false;
             }
             int km = peak((k1 + k2) / 2 * tWall, h);   // 削波、宽回波时分数在一段 k 上一样高：取这一段的中间，不取边
-            return km >= 0 && Math.Abs(a[km]) > 0.05 * fullScale ? km : -1;
+            return km >= 0 && Math.Abs(a[km]) > floor ? km : -1;
         }
 
         /// <summary>已经定了的到时比例（没定、定不出来都是 1）：同一窗里第二个特征（底面）的名义门跟着它。</summary>
@@ -1712,6 +1732,37 @@ namespace UndtSim
                 if (n > 1 && (g[0] < t0 - dt / 2 || g[1] > t1 + dt / 2))
                     return "采到的窗 " + us(t0) + "–" + us(t1) + " µs 盖不住要的 " + us(g[0]) + "–" + us(g[1]) + " µs（缺的部分没采到）";
             return null;
+        }
+
+        /// <summary>看回波用的 A 扫：请求带了 sum（对准回波时）用合成的 ascan_sum，没带（导入、噪底、母材背景框）用单道 ascan。</summary>
+        static int[] Echo(Dictionary<string, object> r) { return (UndtJson.Arr(r, Synth(r) ? "ascan_sum" : "ascan") ?? new object[0]).Select(v => Convert.ToInt32(v)).ToArray(); }
+
+        static bool Synth(Dictionary<string, object> r) { return UndtJson.Get(r, "ascan_sum") != null; }
+
+        /// <summary>噪声 σ 按 |a| 的中位数估（÷ 0.6745 = 高斯噪声的 σ）：窗里零星几个回波拉不动它。</summary>
+        internal static double NoiseOf(int[] a)
+        {
+            if (a.Length == 0) return 0;
+            double[] s = a.Select(v => Math.Abs((double)v)).OrderBy(v => v).ToArray();
+            return s[s.Length / 2] / 0.6745;
+        }
+
+        /// <summary>「有回波」的门槛：合成 A 扫过噪声的 6 倍（找峰范围几百个采样里纯噪声最高约 3.3 倍）；单道（导入）照旧满刻度 5 %。</summary>
+        static double EchoFloor(Dictionary<string, object> r, int[] a) { return Synth(r) ? 6 * NoiseOf(a) : 0.05 * UndtJson.Num(r, "full_scale", 8192); }
+
+        /// <summary>门内 |A 扫| 的最大值（看回波用的那条，见 Echo）。</summary>
+        static double GatePeak(Dictionary<string, object> r, double[] gate)
+        {
+            int[] a = Echo(r);
+            double t0 = UndtJson.Num(r, "t0_s"), dt = UndtJson.Num(r, "dt_s"), p = 0;
+            for (int i = 0; i < a.Length; i++) if (t0 + i * dt >= gate[0] && t0 + i * dt <= gate[1]) p = Math.Max(p, Math.Abs(a[i]));
+            return p;
+        }
+
+        /// <summary>合成 A 扫按哪个回波对齐（采集程序的 sum）：底面、台阶面按平面，孔按探头正中下方的一个点；名义声速（差几 % 对齐几乎不变，见 grab 的 SumSpec）。</summary>
+        Dictionary<string, object> SumAt(double depthMm, bool plane)
+        {
+            return new Dictionary<string, object> { { "kind", plane ? "plane" : "point" }, { "z_m", depthMm / 1e3 }, { "x_m", 0.0 }, { "c_mps", S.Cl } };
         }
 
         static bool Clipped(Dictionary<string, object> r)
@@ -1803,7 +1854,7 @@ namespace UndtSim
 
         void Show(Dictionary<string, object> r)
         {
-            Scope.Set(UndtJson.Arr(r, "ascan").Select(v => Convert.ToInt32(v)).ToArray(), UndtJson.Num(r, "t0_s"), UndtJson.Num(r, "dt_s"), UndtJson.Num(r, "full_scale"));
+            Scope.Set(Echo(r), UndtJson.Num(r, "t0_s"), UndtJson.Num(r, "dt_s"), UndtJson.Num(r, "full_scale"), Synth(r));
             ShowWindow();
             object m = UndtJson.Get(r, "metrics") ?? r;
             double peak = UndtJson.Num(m, "peak_gate", 0), fs = UndtJson.Num(r, "full_scale", 8192);
@@ -1955,7 +2006,8 @@ namespace UndtSim
             for (int k = 0; k < 3; k++)
             {
                 var r = await Acquire(new CalAcq { Group = "lin-" + k, Purpose = "lin", Gain = g + 6 * k, Gate = Import ? QcImportGate : AimGate }, 1, QcSpecimen, CalibSession.RefMat, "增益线性 第 " + (k + 1) + " 档");
-                peaks.Add(UndtJson.Num(UndtJson.Get(r, "metrics"), "peak_gate"));
+                // 按合成 A 扫门内的峰量（回波本身）；单道里最强的那一道可能是噪声或别的东西（td-test-2 上量到 145.6 µs 一个只在几道里强的点，步进 6.7 / 4.7 dB）
+                peaks.Add(Synth(r) ? GatePeak(r, AimGate) : UndtJson.Num(UndtJson.Get(r, "metrics"), "peak_gate"));
             }
             double d1 = 20 * Math.Log10(peaks[1] / peaks[0]), d2 = 20 * Math.Log10(peaks[2] / peaks[1]);
             bool ok = Math.Abs(d1 - 6) <= 0.5 && Math.Abs(d2 - 6) <= 0.5;
@@ -1983,7 +2035,7 @@ namespace UndtSim
                 double start = s0 + k * shift, range = gate[1] + 4e-6 - start;
                 var r = await Acquire(new CalAcq { Group = k == 0 ? "tim-a" : "tim-b", Purpose = "tim", Gain = baseGain.Value, Gate = gate }, 1, QcSpecimen, CalibSession.RefMat, "延迟窗对时",
                     new Dictionary<string, object> { { "start_s", start }, { "range_s", range } });
-                int[] a = UndtJson.Arr(r, "ascan").Select(v => System.Convert.ToInt32(v)).ToArray();
+                int[] a = Echo(r);
                 double t0 = UndtJson.Num(r, "t0_s"), dt = UndtJson.Num(r, "dt_s");
                 int km = Math.Max(0, (int)((gate[0] - t0) / dt));
                 for (int i = km; i < a.Length && t0 + i * dt <= gate[1]; i++) if (Math.Abs(a[i]) > Math.Abs(a[km])) km = i;
@@ -2026,9 +2078,9 @@ namespace UndtSim
             if (Import) { LGhost.Set(2, "鬼波（导入不查）"); return; }
             await AimQc(baseGain.Value);   // 体检回波那一窗、带着体检回波比（噪底那一窗只有噪声，相关系数本来就低）
             var q = Request();
-            int[] a = UndtJson.Arr(await Grab.Send("preview", q), "ascan").Select(v => System.Convert.ToInt32(v)).ToArray();
+            int[] a = Echo(await Grab.Send("preview", q));   // 合成 A 扫：单道噪声大时两帧的相关本来就低，会误报鬼波
             q["prf_scale"] = 0.5;
-            int[] h = UndtJson.Arr(await Grab.Send("preview", q), "ascan").Select(v => System.Convert.ToInt32(v)).ToArray();
+            int[] h = Echo(await Grab.Send("preview", q));
             double sab = 0, saa = 0, sbb = 0;
             for (int i = 0; i < a.Length; i++) { sab += (double)a[i] * h[i]; saa += (double)a[i] * a[i]; sbb += (double)h[i] * h[i]; }
             double c = sab / Math.Sqrt(Math.Max(saa * sbb, 1e-300));

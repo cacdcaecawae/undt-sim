@@ -2449,20 +2449,25 @@ class UiSmokeTest
         echo[50] = 1000; echo[52] = -800; echo[120] = 900;
         int[] quiet = new int[200];
         quiet[50] = 300; quiet[120] = 290;
-        Check(CalibWizard.TwoPeaks(echo, 0, 199, 50, 10, 8192) && !CalibWizard.TwoPeaks(echo, 0, 100, 50, 10, 8192) && !CalibWizard.TwoPeaks(quiet, 0, 199, 50, 10, 8192),
+        const double floor = 0.05 * 8192;   // 单道的「有回波」门槛（满刻度 5 %）；合成 A 扫是噪声的 6 倍（EchoFloor）
+        Check(CalibWizard.TwoPeaks(echo, 0, 199, 50, 10, floor) && !CalibWizard.TwoPeaks(echo, 0, 100, 50, 10, floor) && !CalibWizard.TwoPeaks(quiet, 0, 199, 50, 10, floor),
             "两个差不多高的回波：认得出、副瓣和范围外的不算、只有噪声不报");
         // 认底面：台阶面（预测 13.56 µs）、底面（15.25 µs）都削波、实测都晚 2 %；「范围里最强的」会锁到台阶面，按两处一起对位置要认出底面
         int[] wall = new int[1000];   // t0 = 0、dt = 20 ns
         for (int i = -3; i <= 3; i++) { wall[(int)Math.Round(13.56e-6 * 1.02 / 20e-9) + i] = 8192; wall[(int)Math.Round(15.25e-6 * 1.02 / 20e-9) + i] = 8192; }
-        int kw = CalibWizard.WallPeak(wall, 0, 20e-9, 15.25e-6, 13.56e-6, 0.29e-6, 8192), kw0 = CalibWizard.WallPeak(wall, 0, 20e-9, 15.25e-6, 0, 0.29e-6, 8192);
-        Check(Math.Abs(kw * 20e-9 / 15.25e-6 - 1.02) < 0.002 && kw0 >= 0 && CalibWizard.WallPeak(new int[1000], 0, 20e-9, 15.25e-6, 13.56e-6, 0.29e-6, 8192) < 0,
+        int kw = CalibWizard.WallPeak(wall, 0, 20e-9, 15.25e-6, 13.56e-6, 0.29e-6, floor), kw0 = CalibWizard.WallPeak(wall, 0, 20e-9, 15.25e-6, 0, 0.29e-6, floor);
+        Check(Math.Abs(kw * 20e-9 / 15.25e-6 - 1.02) < 0.002 && kw0 >= 0 && CalibWizard.WallPeak(new int[1000], 0, 20e-9, 15.25e-6, 13.56e-6, 0.29e-6, floor) < 0,
             "认底面：台阶面和底面一样强时认出底面（比例 " + (kw * 20e-9 / 15.25e-6).ToString("F4") + "）、没回波不认");
         // F13-5/380/3：孔底 380、沉孔底 395、底面 400 mm（128.8 / 133.9 / 135.6 µs），沉孔底和底面只差 1.25 %；2.25 MHz 70 % 带宽脉冲 0.63 µs、25 MHz 采样，
         // 三个回波都削波、都晚 2 %（全宽 ±1 个脉冲）：要认出底面，比例差 < 0.2 %
         int[] deep = new int[4500];   // t0 = 0、dt = 40 ns，到 180 µs
         foreach (double t in new[] { 128.81e-6, 133.90e-6, 135.59e-6 })
             for (int i = -16; i <= 16; i++) deep[(int)Math.Round(t * 1.02 / 40e-9) + i] = (i & 1) == 0 ? 8192 : -8192;
-        int kd = CalibWizard.WallPeak(deep, 0, 40e-9, 135.59e-6, 133.90e-6, 0.635e-6, 8192);
+        int kd = CalibWizard.WallPeak(deep, 0, 40e-9, 135.59e-6, 133.90e-6, 0.635e-6, floor);
+        // 噪声按 |a| 的中位数估：σ = 100 的高斯噪声里夹 2 % 的强回波，估出来还是 ≈ 100（RMS 会被回波拉到 400 多）
+        var rnd = new Random(5);
+        int[] nz = Enumerable.Range(0, 5000).Select(i => i % 50 == 0 ? 3000 : (int)Math.Round(100 * Math.Sqrt(-2 * Math.Log(1 - rnd.NextDouble())) * Math.Cos(2 * Math.PI * rnd.NextDouble()))).ToArray();
+        Check(Math.Abs(CalibWizard.NoiseOf(nz) / 100 - 1) < 0.1 && CalibWizard.NoiseOf(new int[0]) == 0, "噪声按中位数估（夹着 2 % 的强回波）：" + CalibWizard.NoiseOf(nz).ToString("0.0") + "，应约 100");
         Check(kd >= 0 && Math.Abs(kd * 40e-9 / 135.59e-6 - 1.02) < 0.002, "认底面 F13-5/380/3（沉孔底离底面 1.7 µs、孔底也在范围里，都削波）：比例 " + (kd * 40e-9 / 135.59e-6).ToString("F4") + "，应为 1.0200");
         string skip =!live ? "没有真内核" : !File.Exists(GrabClient.Exe) ? "没有 bin\\TpacGrab.exe" : CalibPython.Find() == null ? "没有 Python 标定环境（.venv / UNDT_PYTHON）" : null;
         if (skip != null) { Console.WriteLine("SKIP 标定向导端到端：" + skip); return; }
@@ -2513,6 +2518,14 @@ class UiSmokeTest
                 Check(w.Status.Text.StartsWith("增益线性合格") && w.Est.Text.Contains("最长一次按住约"), "做完写结果；采过一次后按住时间按实测：" + w.Status.Text + " | " + w.Est.Text);
                 double tw = w.S.Time(300) / 0.997;   // 模拟的「真机」声速是手册的 0.997
                 Check(w.LLin.State == 1 && w.CurrentGate[0] < tw && tw < w.CurrentGate[1], "300 mm 体检工件：门框在底波（" + (tw * 1e6).ToString("F1") + " µs）上，增益线性合格：" + w.LLin.Text);
+                Check(w.Scope.Synth && w.Scope.Trace != null, "对准回波时 A 扫画合成的那条（全部发收对按底面对齐相加），不是 64 号自发自收");
+                // 窗里没有回波（把这个回波的采集窗挪到 20–40 µs）：不调增益去追噪声、不采，说没找到回波；A 扫照画、门能拖
+                string k300 = w.EchoKey(w.QcPicked, 300);
+                int npy = Directory.GetFiles(w.S.Dir, "*.npy", SearchOption.AllDirectories).Length;
+                w.manualWindows[k300] = new[] { 20e-6, 20e-6 };
+                Check(!await w.Do(w.CheckLinearity) && w.LastError.Contains("没找到回波") && w.Scope.Synth && w.Scope.Draggable && Directory.GetFiles(w.S.Dir, "*.npy", SearchOption.AllDirectories).Length == npy,
+                    "窗里没有回波：不采、说没找到回波、A 扫照画能拖门：" + w.LastError.Split('\n')[0]);
+                w.manualWindows.Remove(k300);
                 // 深块真模拟（模拟设备按试块几何出孔底、沉孔底、底面三个回波）：体检样件选 F13-5/380/3，门要框在 400 mm 底面上、不锁到 1.7 µs 前的沉孔底。
                 // 测试的库只有块25 / 50 / 75：往库里加这块（不选用，试块清单不变）、重列体检样件——选着的「其他工件」照旧选着
                 var lib = BlockLibrary.Load();
