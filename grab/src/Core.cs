@@ -94,6 +94,33 @@ namespace TpacGrab
             return s;
         }
 
+        /// <summary>
+        /// 按探头频带带通（零相位：高斯包络的余弦核 = 频域以 ±f0 为中心、半高全宽 bw·f0 的高斯；f0 处增益 1）。合成 A 扫必须带通：
+        /// 各道都有、相位一致的低频干扰（和 ADC 零点）相加后和回波一样按道数涨，不带通时 td-test-2 上 F13-380 的 Φ2 孔只有「噪声」的 1.7 倍、
+        /// 底面 111 倍；带通后孔 10.5 倍（对回波前的噪声）、底面 399 倍（PaStudio 存的一帧，CTFM 单阵元，2026-11-30）。PaStudio 成像前也有预处理。
+        /// 窗两头当 0 补。
+        /// </summary>
+        public static double[] Band(double[] s, double dt, double f0, double bw)
+        {
+            double st = 2.355 / (2 * Math.PI * bw * f0);   // 时域高斯的 σ（s）
+            int h = (int)Math.Ceiling(3.5 * st / dt);
+            var k = new double[2 * h + 1];
+            double norm = 0;
+            for (int j = -h; j <= h; j++)
+            {
+                double t = j * dt, g = Math.Exp(-t * t / (2 * st * st)), cs = Math.Cos(2 * Math.PI * f0 * t);
+                k[j + h] = g * cs; norm += g * cs * cs;
+            }
+            var o = new double[s.Length];
+            for (int i = 0; i < s.Length; i++)
+            {
+                double a = 0;
+                for (int j = Math.Max(-h, -i), m = Math.Min(h, s.Length - 1 - i); j <= m; j++) a += k[j + h] * s[i + j];
+                o[i] = a / norm;
+            }
+            return o;
+        }
+
         /// <summary>发射点 xs、接收点 xr 这一对比正下方一来一回（2z / c）晚到多少秒（≥ 0）。</summary>
         public double Delay(double xs, double xr)
         {
@@ -335,12 +362,16 @@ namespace TpacGrab
         long clipAny, total;
         double[] self;                       // element 收、离它最近的那次发射（单阵元时 = 自发自收）那一道，逐帧累加（整个窗）
         readonly SumSpec sumSpec;            // 有：全部发收对按它对齐相加，逐帧累加进 syn（合成 A 扫）
-        readonly double pitch;
+        readonly double pitch, f0, bw;       // 阵元间距；探头中心频率、相对带宽（合成 A 扫按它带通）
         double[] syn;
         int[] shift;                         // 每个发收对（按 Data 的顺序）往前挪几个采样再加
         public GrabFrame First;
 
-        public GateStats(double[][] gates, int element, SumSpec sum = null, double pitch = 0) { this.gates = gates; this.element = element; sumSpec = sum; this.pitch = pitch; }
+        public GateStats(double[][] gates, int element, SumSpec sum = null, double pitch = 0, double f0 = 0, double bw = 0)
+        {
+            this.gates = gates; this.element = element; sumSpec = sum; this.pitch = pitch; this.f0 = f0; this.bw = bw;
+            if (sum != null && !(pitch > 0 && f0 > 0 && bw > 0)) throw new ArgumentException("合成 A 扫要阵元间距、探头中心频率和带宽（先 configure）");
+        }
 
         public bool HasSum { get { return sumSpec != null; } }
 
@@ -408,8 +439,13 @@ namespace TpacGrab
 
         public int[] Ascan() { return self.Select(v => (int)Math.Round(v / frames)).ToArray(); }
 
-        /// <summary>合成 A 扫（平均帧）÷ 发射次数：全矩阵时各道不相关的噪声还是单道那么大，对齐了的回波按道数涨；时间轴是正下方来回的到时。</summary>
-        public int[] AscanSum() { return syn.Select(v => (int)Math.Round(v / ((double)frames * shots))).ToArray(); }
+        /// <summary>合成 A 扫（平均帧）÷ 发射次数、按探头频带带通（SumSpec.Band）：全矩阵时各道不相关的噪声还是单道那么大，对齐了的回波按道数涨；
+        /// 时间轴是正下方来回的到时。</summary>
+        public int[] AscanSum()
+        {
+            double[] m = syn.Select(v => v / ((double)frames * shots)).ToArray();
+            return SumSpec.Band(m, First.Dt, f0, bw).Select(v => (int)Math.Round(v)).ToArray();
+        }
 
         /// <summary>grab / import 的 metrics：第一个门（没给门时整个窗）的指标 + clip_any（整帧）。</summary>
         public Dictionary<string, object> Metrics()

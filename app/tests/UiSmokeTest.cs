@@ -2464,10 +2464,13 @@ class UiSmokeTest
         foreach (double t in new[] { 128.81e-6, 133.90e-6, 135.59e-6 })
             for (int i = -16; i <= 16; i++) deep[(int)Math.Round(t * 1.02 / 40e-9) + i] = (i & 1) == 0 ? 8192 : -8192;
         int kd = CalibWizard.WallPeak(deep, 0, 40e-9, 135.59e-6, 133.90e-6, 0.635e-6, floor);
-        // 噪声按 |a| 的中位数估：σ = 100 的高斯噪声里夹 2 % 的强回波，估出来还是 ≈ 100（RMS 会被回波拉到 400 多）
+        // 噪声按分段 RMS 的下四分位估：σ = 100 的高斯噪声里夹三个回波，或者后 40 % 全是回波（深块底面后面的侧壁波），估出来都还 ≈ 100
         var rnd = new Random(5);
-        int[] nz = Enumerable.Range(0, 5000).Select(i => i % 50 == 0 ? 3000 : (int)Math.Round(100 * Math.Sqrt(-2 * Math.Log(1 - rnd.NextDouble())) * Math.Cos(2 * Math.PI * rnd.NextDouble()))).ToArray();
-        Check(Math.Abs(CalibWizard.NoiseOf(nz) / 100 - 1) < 0.1 && CalibWizard.NoiseOf(new int[0]) == 0, "噪声按中位数估（夹着 2 % 的强回波）：" + CalibWizard.NoiseOf(nz).ToString("0.0") + "，应约 100");
+        Func<double> gauss = () => 100 * Math.Sqrt(-2 * Math.Log(1 - rnd.NextDouble())) * Math.Cos(2 * Math.PI * rnd.NextDouble());
+        int[] nz = Enumerable.Range(0, 5000).Select(i => (int)Math.Round((i % 1600 < 60 ? 3000 * Math.Sin(i * 0.4) : 0) + gauss())).ToArray();
+        int[] tail = Enumerable.Range(0, 5000).Select(i => (int)Math.Round((i >= 3000 ? 2000 * Math.Sin(i * 0.4) : 0) + gauss())).ToArray();
+        Check(Math.Abs(CalibWizard.NoiseOf(nz) / 100 - 1) < 0.1 && Math.Abs(CalibWizard.NoiseOf(tail) / 100 - 1) < 0.1 && CalibWizard.NoiseOf(new int[0]) == 0,
+            "噪声按分段 RMS 的下四分位估（夹三个回波 / 后 40 % 全是回波）：" + CalibWizard.NoiseOf(nz).ToString("0.0") + " / " + CalibWizard.NoiseOf(tail).ToString("0.0") + "，应约 100");
         Check(kd >= 0 && Math.Abs(kd * 40e-9 / 135.59e-6 - 1.02) < 0.002, "认底面 F13-5/380/3（沉孔底离底面 1.7 µs、孔底也在范围里，都削波）：比例 " + (kd * 40e-9 / 135.59e-6).ToString("F4") + "，应为 1.0200");
         string skip =!live ? "没有真内核" : !File.Exists(GrabClient.Exe) ? "没有 bin\\TpacGrab.exe" : CalibPython.Find() == null ? "没有 Python 标定环境（.venv / UNDT_PYTHON）" : null;
         if (skip != null) { Console.WriteLine("SKIP 标定向导端到端：" + skip); return; }

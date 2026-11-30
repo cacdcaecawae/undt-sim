@@ -1628,7 +1628,7 @@ namespace UndtSim
             if (gate[0] < w[0] || gate[1] > w[0] + w[1]) Say("采集窗（" + Us(w[0]) + " – " + Us(w[0] + w[1]) + " µs）没盖住门（" + Us(gate[0]) + " – " + Us(gate[1]) + " µs）：放宽 A 扫下面的采集窗，或点「按试块建议」", Theme.Orange);
             if (amb) Say("预测到时附近有两个差不多高的回波：在右边 A 扫上把门拖到要的那个上（拖过的门之后照用）", Theme.Orange);
             if (none)
-                throw new InvalidOperationException("预测到时（" + Us(tp) + " µs）附近没找到回波：" + (km < 0 ? "它不在采集窗里" : Synth(r) ? "合成 A 扫里最高只有噪声的 " + Theme.Num(6 * peakX / Math.Max(1e-9, floor), "0.0") + " 倍（要 > 6 倍）" : "门内不到满刻度 5 %")
+                throw new InvalidOperationException("预测到时（" + Us(tp) + " µs）附近没找到回波：" + (km < 0 ? "它不在采集窗里" : Synth(r) ? "合成 A 扫里最高只有噪声的 " + Theme.Num(EchoTimes * peakX / Math.Max(1e-9, floor), "0.0") + " 倍（要 > " + EchoTimes + " 倍）" : "门内不到满刻度 5 %")
                     + "。查耦合、探头位置、采集窗；A 扫上看得到回波就把门拖到它上面再点");
         }
 
@@ -1739,16 +1739,29 @@ namespace UndtSim
 
         static bool Synth(Dictionary<string, object> r) { return UndtJson.Get(r, "ascan_sum") != null; }
 
-        /// <summary>噪声 σ 按 |a| 的中位数估（÷ 0.6745 = 高斯噪声的 σ）：窗里零星几个回波拉不动它。</summary>
+        /// <summary>噪声 σ：窗切成 64 个采样一段（短窗至少 8 段），每段算 RMS，取最安静的四分之一那段（下四分位）：回波连成片占到窗的一半多也拉不动它。
+        /// 按全部样点的分位数不行：深块底面后面拖一长串侧壁波（F13-380 那一帧 120–180 µs 里占四成多），中位数估的噪声是回波前那段的 2 倍、
+        /// 下四分位数也有 1.7 倍，孔就判成「没找到」。</summary>
         internal static double NoiseOf(int[] a)
         {
             if (a.Length == 0) return 0;
-            double[] s = a.Select(v => Math.Abs((double)v)).OrderBy(v => v).ToArray();
-            return s[s.Length / 2] / 0.6745;
+            int len = Math.Max(1, Math.Min(64, a.Length / 8)), n = a.Length / len;
+            var rms = new double[n];
+            for (int b = 0; b < n; b++)
+            {
+                double s = 0;
+                for (int i = b * len; i < (b + 1) * len; i++) s += (double)a[i] * a[i];
+                rms[b] = Math.Sqrt(s / len);
+            }
+            Array.Sort(rms);
+            return rms[n / 4];
         }
 
-        /// <summary>「有回波」的门槛：合成 A 扫过噪声的 6 倍（找峰范围几百个采样里纯噪声最高约 3.3 倍）；单道（导入）照旧满刻度 5 %。</summary>
-        static double EchoFloor(Dictionary<string, object> r, int[] a) { return Synth(r) ? 6 * NoiseOf(a) : 0.05 * UndtJson.Num(r, "full_scale", 8192); }
+        /// <summary>「有回波」的门槛：合成 A 扫（带通后）过噪声的 5 倍；单道（导入）照旧满刻度 5 %。
+        /// 带通后的纯噪声在找峰范围里最高约 3 倍；td-test-2 上 F13-380 的 Φ2 孔（PaStudio 存的一帧）探头偏 0 / −4 / +2 mm 时是 6.8 / 7.4 / 4.4 倍，
+        /// 原来要 6 倍，稍一偏就判成没找到。</summary>
+        const int EchoTimes = 5;
+        static double EchoFloor(Dictionary<string, object> r, int[] a) { return Synth(r) ? EchoTimes * NoiseOf(a) : 0.05 * UndtJson.Num(r, "full_scale", 8192); }
 
         /// <summary>门内 |A 扫| 的最大值（看回波用的那条，见 Echo）。</summary>
         static double GatePeak(Dictionary<string, object> r, double[] gate)

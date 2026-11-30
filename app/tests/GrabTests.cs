@@ -196,6 +196,15 @@ static class GrabTests
     static void Offline()
     {
         Assembly a = Assembly.LoadFrom(Exe);
+        // 合成 A 扫的带通（2.25 MHz、70 %）：直流 500 + 0.2 MHz 的低频 400（各道都有、相加后不抵消的那种）滤掉，2.25 MHz 的 100 原样留下（中段，避开窗两头）
+        MethodInfo band = a.GetType("TpacGrab.SumSpec", true).GetMethod("Band");
+        Func<bool, double> mid = withTone =>
+        {
+            double[] mix = Enumerable.Range(0, 3000).Select(i => 500 + 400 * Math.Sin(2 * Math.PI * 0.2e6 * i * 20e-9) + (withTone ? 100 * Math.Sin(2 * Math.PI * 2.25e6 * i * 20e-9) : 0)).ToArray();
+            return ((double[])band.Invoke(null, new object[] { mix, 20e-9, 2.25e6, 0.7 })).Skip(500).Take(2000).Max(Math.Abs);
+        };
+        double amp = mid(true), left = mid(false);
+        Check(Math.Abs(amp - 100) < 10 && left < 10, "合成 A 扫带通：直流 500 + 0.2 MHz 400 只剩 " + left.ToString("0.0") + "（< 10），2.25 MHz 的 100 留下 " + amp.ToString("0.0"));
         Type t = a.GetType("TpacGrab.PwSetup", true);
         object s = Activator.CreateInstance(t);
         Action<string, object> set = (k, v) => t.GetField(k).SetValue(s, v);
