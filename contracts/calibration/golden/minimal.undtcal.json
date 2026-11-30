@@ -9,7 +9,7 @@
    "physics": "undt-tg-auld-2d/3",
    "abi": 4
   },
-  "created_utc": "2026-11-28T09:38:20.684083+00:00",
+  "created_utc": "2026-11-30T14:26:54.498733+00:00",
   "status": "validated"
  },
  "system": {
@@ -31,19 +31,20 @@
     "miller_pursey": true
    },
    "wedge": null,
+   "first_element": 0,
    "excitation": "synthetic",
    "filter": "none",
    "fs_hz": 25000000.0,
    "time_zero": "t = 首样本相对触发时刻 + k/fs（首样本时刻 = A 扫起点 Start + 时间零点）",
    "t_zero_s": {
-    "estimate": 1.972792874719668e-07,
-    "value_used": 1.972792874719668e-07,
+    "estimate": 1.9695765075099226e-07,
+    "value_used": 1.9695765075099226e-07,
     "source": "fit",
     "status": "identified",
     "sigma": 3.2241976310622345e-08,
     "by_kind": {
-     "hole": 2.1744119100450505e-07,
-     "plane": 1.972792874719668e-07
+     "hole": 2.1742699821073886e-07,
+     "plane": 1.9695765075099226e-07
     }
    },
    "gain_analog_db": 30.0,
@@ -350,98 +351,89 @@
    "kind": "full_two_way_chain",
    "f_hz": [
     0.0,
-    694444.4444444445,
-    1388888.888888889,
-    2083333.3333333335,
-    2777777.777777778,
-    3472222.2222222225,
-    4166666.666666667,
-    4861111.111111112,
-    5555555.555555556,
-    6250000.0,
-    6944444.444444445,
-    7638888.88888889,
-    8333333.333333334,
-    9027777.777777778,
-    9722222.222222224,
-    10416666.666666668,
-    11111111.111111112,
-    11805555.555555556,
-    12500000.0
+    714285.7142857143,
+    1428571.4285714286,
+    2142857.1428571427,
+    2857142.8571428573,
+    3571428.571428572,
+    4285714.285714285,
+    5000000.0,
+    5714285.714285715,
+    6428571.428571429,
+    7142857.142857144,
+    7857142.857142857,
+    8571428.57142857,
+    9285714.285714285,
+    10000000.0,
+    10714285.714285715,
+    11428571.42857143,
+    12142857.142857144
    ],
    "re": [
-    -8.085214489891938e-10,
-    -85993.05788116597,
-    962298.9649500472,
-    -5340835.284913134,
-    -8629792.28581634,
-    -17806837.222781032,
-    -32999441.080689143,
-    -47127488.89887237,
-    15477391.385659017,
-    44060273.43964797,
-    18708899.81772917,
-    10073397.214742275,
-    6668310.398846529,
-    1453468.6176563203,
-    122030.20639174577,
-    1793.6087308673912,
-    6.467497434537634e-11,
-    2.8627969840126922e-11,
-    -7.043797516906104e-14
+    8.312795995093986e-10,
+    -125975.25060694324,
+    1030952.6023916744,
+    -5772171.178895743,
+    -9295820.505372928,
+    -19131433.634581108,
+    -37432508.76238065,
+    -41322837.78182051,
+    31102535.666609637,
+    36973568.704500526,
+    15776859.553111982,
+    8438469.299981467,
+    4794624.089900556,
+    789839.8398278902,
+    -31494.285045058077,
+    6.712543502512983e-10,
+    -5.0962405678597284e-11,
+    -3.713710650680648e-12
    ],
    "im": [
     0.0,
-    -12798.3834641495,
-    2221174.977459459,
-    7468896.402409155,
-    25535402.84969052,
-    35201151.72139364,
-    20181928.903394192,
-    -33017292.732578952,
-    -73235325.28089708,
-    -23582269.385162186,
-    -5696798.466127959,
-    -3075406.078882959,
-    -2322595.4536547493,
-    44589.98242905237,
-    373231.0499948857,
-    -10252.496622131643,
-    -3.699610300675562e-11,
-    -2.620459259053446e-11,
-    0.0
+    -48109.386753489554,
+    2867756.0875628353,
+    8137922.793236864,
+    28147457.02274326,
+    34237989.50191414,
+    15048542.718418213,
+    -47319375.012301244,
+    -66666232.01585666,
+    -14056681.022076497,
+    -4959997.300604005,
+    -3594559.480975161,
+    -893312.3820851425,
+    227325.85033734943,
+    114657.23456501278,
+    3.481036604712669e-10,
+    -8.939644268702187e-11,
+    2.500925407022261e-12
    ],
    "phasor_convention": "exp(-i*omega*t)",
    "reference_time_s": 0.0,
    "fft_normalization": "numpy.fft.rfft 未归一化；S_cal 直接替换名义谱，每收发对乘一次",
    "fs_hz": 25000000.0,
-   "n_t": 36,
+   "n_t": 35,
    "band_hz": [
-    694444.4444444445,
-    9722222.222222224
+    714285.7142857143,
+    10000000.0
    ],
    "interpolation": "去掉 interp_delay_s 的线性相位后实虚部线性插值，带外置零",
-   "interp_delay_s": 1.9196602389603983e-07,
+   "interp_delay_s": 1.917591144451624e-07,
    "status": "identified"
   },
   "noise": {
    "by_gain": [
     {
-     "gain_db": -6.0,
-     "rms": 0.14333861821803728,
-     "frames": 2,
-     "n_samples": 65536
-    },
-    {
      "gain_db": 30.0,
-     "rms": 4.748274947433452,
+     "rms": 4.782233094496549,
      "frames": 2,
-     "n_samples": 65109
+     "n_samples": 13056
     }
    ],
    "equiv_gain_db": 30.0,
    "noise_rms_rf_equiv": {
-    "value": 4.748274947433452,
+    "value": 4.782233094496549,
     "unit": "rf_count_at_ref_gain",
     "operator": {
      "kind": "tfm",
@@ -482,13 +474,21 @@
     "diameter_m": 0.003,
     "sidewall_e_m": 0.012
    },
-   "amplitude": 763701.5112958854,
+   "amplitude": 763891.5392740596,
    "reading": {
     "operator": "tfm_envelope_box_max",
     "view": "L-L",
-    "box_m": 0.0025310260079958965,
+    "box_m": 0.0025309726449540743,
     "step_m": 0.0002,
     "fine_read": "峰附近 ±0.6 mm、0.1 mm 网格"
+   },
+   "attenuation": {
+    "method": "spectral_ratio",
+    "status": "identified",
+    "alpha_np_per_m": 2.316206659606053,
+    "sigma_np_per_m": 0.12775963819350378,
+    "path_m": 0.04037928995718304,
+    "independent": true
    },
    "normalization": "none",
    "fsh_mapping": null,
@@ -503,9 +503,9 @@
        -12.0,
        -6.0
       ],
-      "ratio_db": 5.999141141909727,
-      "error_db": -0.0008588580902726406,
-      "lag_samples": 0.00026944718297915973,
+      "ratio_db": 6.004499206955291,
+      "error_db": 0.004499206955291157,
+      "lag_samples": 0.0004148081832444329,
       "clipped": false,
       "passed": true
      },
@@ -514,9 +514,9 @@
        -6.0,
        0.0
       ],
-      "ratio_db": 5.998482735832146,
-      "error_db": -0.0015172641678535825,
-      "lag_samples": -6.045747009054311e-05,
+      "ratio_db": 5.999223297917444,
+      "error_db": -0.000776702082555758,
+      "lag_samples": -0.00019374874089473002,
       "clipped": false,
       "passed": true
      }
@@ -537,7 +537,7 @@
    }
   },
   "status": "identified",
-  "sha256": "1887d657eb5090f128fc5a7cffaf35f0befe1a7f151d8f56a2df27411bbe061f"
+  "sha256": "66bd8dd755c1efed4604fc2742cc19725b544b052adc8442b9e1b9b4596b0bac"
  },
  "material": {
   "material_id": "A",
@@ -546,11 +546,11 @@
   "rho": 7850.0,
   "velocity": {
    "L": {
-    "estimate": 5905.727351990426,
-    "value_used": 5905.727351990426,
+    "estimate": 5905.602838226174,
+    "value_used": 5905.602838226174,
     "source": "fit",
     "status": "identified",
-    "sigma": 11.65401912988151
+    "sigma": 11.653527718610043
    },
    "T": {
     "estimate": null,
@@ -563,11 +563,11 @@
   "modes": {
    "L": {
     "alpha_ref_np_per_m": {
-     "estimate": 2.2709529772955066,
-     "value_used": 2.2709529772955066,
+     "estimate": 2.316206659606053,
+     "value_used": 2.316206659606053,
      "source": "fit",
      "status": "identified",
-     "sigma": 0.10590174069670673
+     "sigma": 0.12775963819350378
     },
     "f_ref_hz": 5000000.0,
     "n": {
@@ -614,8 +614,8 @@
     "mode": "L",
     "f_ref_hz": 5000000.0,
     "band_hz": [
-     694444.4444444445,
-     9722222.222222224
+     714285.7142857143,
+     10000000.0
     ],
     "operator": {
      "kind": "tfm",
@@ -628,14 +628,14 @@
   },
   "batch_comparison": null,
   "status": "not_identified",
-  "sha256": "0a4cd431bd48d23d1e2e0760c216653a4e7bad29d8da1a99937a83cd175b58ff"
+  "sha256": "414514db36a28c357173bde801a4d94c7db30cc12ba25c3e43924ed0fc829688"
  },
  "scope_evidence": {
   "probe_id": "16el-5MHz-contact",
   "mode": "L",
   "band_hz": [
-   694444.4444444445,
-   9722222.222222224
+   714285.7142857143,
+   10000000.0
   ],
   "path_m": [
    0.04,
@@ -651,6 +651,12 @@
   "flaw_size_m": [
    0.002,
    0.003
+  ],
+  "tx_plans": [
+   {
+    "count": 1,
+    "step": 1
+   }
   ],
   "imaging": {
    "kind": "tfm",
@@ -680,12 +686,13 @@
    {
     "observation_id": "o-hold",
     "feature_id": "A3-fbh",
+    "material_id": "A",
     "quantity": "hole_amplitude",
-    "measured": 240195.5846556823,
-    "predicted": 238298.2729975494,
-    "baseline": 262793.9177849287,
-    "error_db": -0.0688824977686832,
-    "baseline_error_db": 0.7810057938446363,
+    "measured": 240612.6479494191,
+    "predicted": 237758.2240802891,
+    "baseline": 262859.9849348507,
+    "error_db": -0.10365808796140383,
+    "baseline_error_db": 0.7681205223055659,
     "tolerance_db": 3.0,
     "passed": true
    }
@@ -694,11 +701,12 @@
    {
     "observation_id": "o-ref",
     "feature_id": "A0-ref",
+    "material_id": "A",
     "quantity": "hole_amplitude",
-    "measured": 767759.8925689381,
-    "predicted": 759125.33331311,
+    "measured": 767752.2950697958,
+    "predicted": 759045.7773483039,
     "baseline": null,
-    "error_db": -0.09823872414368931,
+    "error_db": -0.09906309571476861,
     "baseline_error_db": null,
     "tolerance_db": 2.0,
     "passed": true
@@ -706,11 +714,12 @@
    {
     "observation_id": "o-ref-m1",
     "feature_id": "A0-ref",
+    "material_id": "A",
     "quantity": "hole_amplitude",
-    "measured": 780555.0248287669,
-    "predicted": 759185.6781029012,
+    "measured": 780789.9884201766,
+    "predicted": 759022.0908331473,
     "baseline": null,
-    "error_db": -0.24111034468406356,
+    "error_db": -0.24559640154754014,
     "baseline_error_db": null,
     "tolerance_db": 2.0,
     "passed": true
@@ -718,11 +727,12 @@
    {
     "observation_id": "o-ref-m2",
     "feature_id": "A0-ref",
+    "material_id": "A",
     "quantity": "hole_amplitude",
-    "measured": 742789.6164899515,
-    "predicted": 759185.6781029012,
+    "measured": 743132.334332206,
+    "predicted": 759022.0908331473,
     "baseline": null,
-    "error_db": 0.18964365071140532,
+    "error_db": 0.18376515370797503,
     "baseline_error_db": null,
     "tolerance_db": 2.0,
     "passed": true
@@ -730,11 +740,12 @@
    {
     "observation_id": "o-A0-att",
     "feature_id": "A0-fbh",
+    "material_id": "A",
     "quantity": "hole_amplitude",
-    "measured": 767505.1487110505,
-    "predicted": 759185.6781029012,
+    "measured": 767763.7809936209,
+    "predicted": 759022.0908331473,
     "baseline": null,
-    "error_db": -0.09466581913787053,
+    "error_db": -0.09946409264736174,
     "baseline_error_db": null,
     "tolerance_db": 2.0,
     "passed": true
@@ -742,11 +753,12 @@
    {
     "observation_id": "o-A1-att",
     "feature_id": "A1-fbh",
+    "material_id": "A",
     "quantity": "hole_amplitude",
-    "measured": 649739.2642709772,
-    "predicted": 645640.4697243196,
+    "measured": 649725.9964416784,
+    "predicted": 644837.5194097258,
     "baseline": null,
-    "error_db": -0.054967350440466176,
+    "error_db": -0.06559890387902134,
     "baseline_error_db": null,
     "tolerance_db": 2.0,
     "passed": true
@@ -754,11 +766,12 @@
    {
     "observation_id": "o-A2-att",
     "feature_id": "A2-fbh",
+    "material_id": "A",
     "quantity": "hole_amplitude",
-    "measured": 390740.75340536155,
-    "predicted": 387155.1091995122,
+    "measured": 389478.2003974127,
+    "predicted": 385512.5222179938,
     "baseline": null,
-    "error_db": -0.08007429252694392,
+    "error_db": -0.08889330581643186,
     "baseline_error_db": null,
     "tolerance_db": 2.0,
     "passed": true
@@ -776,14 +789,14 @@
     "att_n": 2.0,
     "dispersion": true
    },
-   "gain": 54584355.442430556,
+   "gain": 54597608.67832964,
    "background_power": null
   },
   "acceptance": {
    "fit_floor_db": 2.0,
    "holdout_floor_db": 3.0,
    "k_remount": 2.0,
-   "remount_sd_db": 0.21933166605651117,
+   "remount_sd_db": 0.2182846791000221,
    "remount_dof": 2,
    "fit_tolerance_db": 2.0,
    "hole_amplitude_db": 3.0,
@@ -796,7 +809,7 @@
   },
   "interval_type": "parameter_ci（参数置信区间，不是重新耦合后的预测区间）",
   "manifest_sha256": "04e2fde85381865cabf97ffbb85f6c243f352b2fd97bdbec407021eb4c0e9746",
-  "snapshot_sha256": "4a1180f8aafa2668f5bc9b5c10bd2c1da52a58fe9f6491db0772312a3d3ac630",
+  "snapshot_sha256": "30da06bcd5a58cf31cfaae3457b03de6afe8b291ec06a3d5a42974f55c6e8a4a",
   "status": "validated"
  }
 }

@@ -9,13 +9,14 @@ import numpy as np
 import pytest
 from scipy.signal import hilbert
 
-from examples.make_golden_calibration import DEPTHS, FS, G_HI, PROBE, SIGMA_IN, STEP, TRUE, run
+from examples.make_golden_calibration import DEPTHS, FS, G_HI, PROBE, SIGMA_IN, STEP, T_ZERO, TRUE, run
 from undt import undtcal
 from undt.data import FMCData
-from undt.expcal import (_attenuated, _flaw_paths, _with_att, check_gain_linearity, check_window_timing, estimate_rf_noise,
-                         fit_velocity, noise_at)
+from undt.expcal import (_attenuated, _bandpass, _bounce, _flaw_paths, _gate_slice, _with_att, check_gain_linearity, check_window_timing,
+                         estimate_rf_noise, fit_velocity, noise_at)
 from undt.forward import simulate_fmc
 from undt.materials import REXOLITE
+from undt.probe import WedgeArray
 from undt.scatter import FBH, DiscFBH
 
 
@@ -354,11 +355,12 @@ def test_velocity_noise_table_linearity_and_timing_checks():
     shot = lambda g, err=0.0, lag=0: (FMCData(np.roll(sig, lag) * 10 ** ((g + err) / 20) / 8 + 0.5 * rng.standard_normal((4, 4, 400)),  # noqa: E731
                                               FS, 1e-5, meta=dict(gain_db=g, full_scale=8192.0)), g)
     gate = (1e-5 + 100 / FS, 1e-5 + 300 / FS)
-    ok = check_gain_linearity([shot(0.0), shot(6.0), shot(12.0)], gate)
+    lin = lambda s: check_gain_linearity(s, np.zeros((4, 4)), PROBE, gate)    # noqa: E731  各道同时到：合成 A 扫不用挪
+    ok = lin([shot(0.0), shot(6.0), shot(12.0)])
     assert ok["passed"] and all(abs(s["ratio_db"] - 6.0) < 0.1 for s in ok["steps"])
-    assert not check_gain_linearity([shot(0.0), shot(6.0, 1.5)], gate)["passed"]
-    assert not check_gain_linearity([shot(0.0), shot(6.0, lag=2)], gate)["passed"]
-    clip = check_gain_linearity([shot(0.0), shot(30.0)], gate)
+    assert not lin([shot(0.0), shot(6.0, 1.5)])["passed"]
+    assert not lin([shot(0.0), shot(6.0, lag=2)])["passed"]
+    clip = lin([shot(0.0), shot(30.0)])
     assert clip["steps"][0]["clipped"] and not clip["passed"]
     # 延迟窗对时：窗起点晚 25 个采样、数据正好少 25 个点 → 绝对时间一致；记错 3 个采样被查出来
     a = FMCData(sig + np.zeros((4, 4, 1)), FS, 1e-5)
@@ -366,6 +368,75 @@ def test_velocity_noise_table_linearity_and_timing_checks():
     assert abs(check_window_timing(a, b, gate)["lag_samples"]) < 1e-6
     off = check_window_timing(a, replace(b, t0=b.t0 + 3 / FS), gate)
     assert not off["passed"] and off["lag_samples"] == pytest.approx(3.0, abs=0.05)
+
+
+REAL_PROBE = WedgeArray(n_el=128, pitch=0.8e-3, width=0.7e-3, f0=2.25e6, bw=0.6, wedge_deg=0.0, height=0.0, x_center=0.0, elevation=10e-3)
+
+
+def test_gain_linearity_reads_the_aligned_sum_not_diluted_raw_channels():
+    """增益线性在合成 A 扫上量（同向导、TpacGrab 的 ascan_sum）。旧版在原始各道上做门内最小二乘：低档里的噪声撑大 ⟨x_lo, x_lo⟩（回归稀释），
+    单道信噪比越低偏得越多。真机 2026-11-30：128 阵元、Φ160 × 420 底波单道只有噪声约 3 倍，旧法报 5.60 / 5.17 dB，向导按合成 A 扫 5.8 / 5.9 dB。
+    这里取真机探头的 64 个阵元（2.25 MHz、0.8 mm）、深 420 mm 的平面回波、准 6 dB 一档、噪声随增益同比例变（输入端噪声）、4 µs 门。"""
+    pr, fs = replace(REAL_PROBE, n_el=64), 50e6
+    # 带通核同 SumSpec.Band：f0 处增益 1、直流去掉
+    t = np.arange(2000) / fs
+    y = _bandpass(np.cos(2 * np.pi * pr.f0 * t) + 1.0, fs, pr.f0, pr.bw)
+    assert np.abs(y[200:-200] - np.cos(2 * np.pi * pr.f0 * t[200:-200])).max() < 2e-3
+    t_ij = _bounce(pr, None, TRUE["A"], 0.42, "L")[0]
+    t0, gate = t_ij.min() - 4e-6, (t_ij.min() - 2e-6, t_ij.min() + 2e-6)
+    st = 2.355 / (2 * np.pi * pr.bw * pr.f0)
+    tt = t0 + np.arange(512) / fs - t_ij[..., None]
+    echo = np.exp(-tt ** 2 / (2 * st ** 2)) * np.cos(2 * np.pi * pr.f0 * tt)
+    s = _gate_slice(512, fs, t0, gate)
+    old, new = {}, {}
+    for snr in (10, 3):                                         # 单道峰值 / 噪声
+        rng = np.random.default_rng(1)
+        shots = [(FMCData(10 ** (g / 20) * (echo + rng.standard_normal(echo.shape) / snr), fs, t0, meta=dict(gain_db=g)), g) for g in (35.0, 41.0, 47.0)]
+        old[snr] = [20 * np.log10(abs((lo * hi).sum()) / (lo * lo).sum()) - 6               # 旧写法：原始各道门内最小二乘
+                    for lo, hi in ((shots[k][0].rf[..., s], shots[k + 1][0].rf[..., s]) for k in (0, 1))]
+        new[snr] = check_gain_linearity(shots, t_ij, pr, gate)
+    # 旧法偏低、信噪比越低偏得越多（实测 10 倍 −1.3 dB、3 倍 −9.0 dB），两档都判不合格；两档偏得一样多（噪声随增益同比例变）
+    assert all(e < -1.0 for e in old[10]) and all(e < -8.0 for e in old[3]) and abs(old[3][0] - old[3][1]) < 0.2
+    # 合成 A 扫：都在 ±0.1 dB 里（实测 ≤ 0.03 dB）、群延时差 0，合格
+    for r in new.values():
+        assert r["passed"] and all(abs(x["error_db"]) < 0.1 and abs(x["lag_samples"]) < 0.05 for x in r["steps"])
+
+
+def test_wizard_echo_linearity_is_aligned_as_a_plane_at_the_gate_centre(blocks):
+    # 向导写的增益线性观测是 kind = echo + 门（门画在合成 A 扫上，清单里没有深度）：按门中心到时的平面回波对齐，结果同 plane 特征
+    m = json.loads(blocks["man"].read_text(encoding="utf-8"))
+    t = 2 * (DEPTHS[0] + STEP) / TRUE["A"].cl + T_ZERO                      # 台阶面的真到时
+    for o in m["observations"]:
+        if o["role"] == "linearity":
+            o["feature"], o["gate_s"] = dict(kind="echo"), [t - 1e-6, t + 1e-6]
+    man = blocks["dir"] / "echo-lin.undtset.json"
+    man.write_text(json.dumps(m, ensure_ascii=False), encoding="utf-8")
+    lin, ref = (s["system"]["checks"]["gain_linearity"] for s in (undtcal.fit(man)[0], blocks["snap"]))
+    assert lin["passed"] and all(abs(a["error_db"] - b["error_db"]) < 0.01 for a, b in zip(lin["steps"], ref["steps"]))
+
+
+def test_sidewall_guard_accounts_for_the_outermost_element():
+    """侧壁护栏线按全孔径里最早的那一对算（门加在原始各道上）：经侧壁那腿最短的是离侧壁最近的最外端阵元。旧版按声轴 (√(z² + 4e²) − z)/c，
+    宽孔径时晚很多：F13-5-380-2（Φ2 平底孔深 380 mm、声轴到侧壁 62.5 mm）128 阵元 0.8 mm、5900 m/s，按声轴 3.39 µs，按最外端阵元 1.22 µs。"""
+    part = TRUE["A"]                                            # 5900 m/s
+
+    def prep(n_el, z, e, **o):
+        pr, fe, w = replace(REAL_PROBE, n_el=n_el), dict(kind="fbh", center_m=[0.0, z], diameter_m=2e-3, sidewall_e_m=e), []
+        p = undtcal._prep(dict(observation_id="o", feature=fe, **o), [], pr, None, part, "L", dict(undtcal.READING), None, w, reject=False)
+        return p["gate"], undtcal._arrival(fe, pr, None, part, "L")[0], w
+
+    # a = 0（一个阵元）就是旧式：自动门收在 t.min + (√(z² + 4e²) − z)/c，没切进回波不告警
+    gate, t, w = prep(1, 20e-3, 8e-3)
+    assert gate[1] - t.min() == pytest.approx((np.hypot(20e-3, 16e-3) - 20e-3) / part.cl, rel=1e-9) and not w
+    # 128 阵元、380 mm：1.22 µs（旧式 3.39 µs）；外侧收发对的直达回波还没过完（最外一对晚 1.15 µs），告警自动门切进了回波
+    gate, t, w = prep(128, 0.38, 62.5e-3)
+    assert gate[1] - t.min() == pytest.approx(1.216e-6, abs=1e-9) and (np.hypot(0.38, 0.125) - 0.38) / part.cl == pytest.approx(3.395e-6, abs=1e-9)
+    assert len(w) == 1 and "最外端阵元" in w[0] and "切掉了一部分回波" in w[0]
+    _, _, w = prep(128, 0.38, 62.5e-3, gate_s=[t.min() - 1e-6, t.min() + 2e-6])   # 显式门越线：告警写明按最外端阵元算
+    assert len(w) == 1 and "越过最早侧壁波 130.03 µs" in w[0] and "最外端阵元" in w[0]
+    # a ≥ e：阵列伸到侧壁上，护栏线 = 最早直达
+    gate, t, w = prep(128, 0.38, 50e-3)
+    assert gate[1] == t.min() and len(w) == 1
 
 
 def test_golden_examples_are_real_and_self_consistent():

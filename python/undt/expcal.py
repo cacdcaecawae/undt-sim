@@ -1494,15 +1494,46 @@ def fit_velocity(delays, paths, c0, t_zero=None, kinds=None, sigma_t0=0.0, u0=2e
     return dict(c=float(c), t_zero=t0, sigma_c=float(c * c * s_sl), sigma_t0=s_t0, resid=res, n=len(L), status="identified")
 
 
-def check_gain_linearity(shots, gate=None, tol_db=0.5, max_lag=1.0):
-    """同一回波、探头不动、几档增益（如三档各差 6 dB）→ 跨增益线性度。shots：[(帧或重复帧, 增益 dB)]，各档同一采集窗。
-    相邻两档：幅值比 = 低档对高档的最小二乘增益 ⟨x_lo, x_hi⟩ / ⟨x_lo, x_lo⟩（门内全部收发对；比包络峰值少受噪声影响），
-    应等于增益差，偏差 ≤ tol_db；群延时差 = 互相关峰的偏移，≤ max_lag 个采样。门内削波的档直接判不合格。"""
+def _bandpass(x, fs, f0, bw):
+    """按探头频带零相位带通，同 TpacGrab 的 SumSpec.Band（grab/src/Core.cs）：高斯包络的余弦核（时域 σ = 2.355/(2π·bw·f0)，截在 ±3.5σ），
+    频域是以 ±f0 为中心、半高全宽 bw·f0 的高斯，f0 处增益 1；窗两头按 0 补。"""
+    st = 2.355 / (2 * np.pi * bw * f0)
+    h = int(np.ceil(3.5 * st * fs))
+    t = np.arange(-h, h + 1) / fs
+    k = np.exp(-t ** 2 / (2 * st ** 2)) * np.cos(2 * np.pi * f0 * t)
+    return np.convolve(x, k)[h:h + len(x)] / (k * np.cos(2 * np.pi * f0 * t)).sum()
+
+
+def _ascan_sum(frames, t_ij, probe):
+    """合成 A 扫，同 TpacGrab 的 ascan_sum（grab/src/Core.cs GateStats.AscanSum）：各收发对往前挪 round((t_ij − min t_ij)·fs) 个采样再全部相加，
+    重复帧取平均，按探头频带带通。时间轴 = 最早那一对的到时（接触式平面 = 正下方来回），门按这条时间轴取（向导就在合成 A 扫上拖门）；
+    所以帧上挂的门（meta["gate"]）这里不加。按挪的采样数分组直接读原始帧（int16 内存映射），不转整帧浮点。"""
+    fr = _frames(frames)
+    d0 = _same(fr, "合成 A 扫")
+    n = d0.rf.shape[-1]
+    sh = np.rint((np.asarray(t_ij) - np.min(t_ij)) * d0.fs).astype(int)
+    y = np.zeros(n)
+    for d in fr:
+        for s in np.unique(sh[sh < n]):
+            y[:n - s] += d.rf[sh == s][:, s:].sum(0, dtype=float)
+    return _bandpass(y / len(fr), d0.fs, probe.f0, probe.bw)
+
+
+def check_gain_linearity(shots, t_ij, probe, gate=None, tol_db=0.5, max_lag=1.0):
+    """同一回波、探头不动、几档增益（如三档各差 6 dB）→ 跨增益线性度。shots：[(帧或重复帧, 增益 dB)]，各档同一采集窗（单阵元全矩阵）。
+    t_ij (N, N)：这个回波各收发对的名义预测到时，只用来对齐；probe：带通用它的 f0、bw。各档先做合成 A 扫（_ascan_sum，同向导看的那条），
+    相邻两档：幅值比 = 合成 A 扫门内低档对高档的最小二乘增益 ⟨y_lo, y_hi⟩ / ⟨y_lo, y_lo⟩，应等于增益差，偏差 ≤ tol_db；
+    群延时差 = 合成 A 扫互相关峰的偏移，≤ max_lag 个采样。门内（原始各道）削波的档直接判不合格。
+    为什么不在原始各道上回归（旧版）：低档里的噪声把 ⟨x_lo, x_lo⟩ 撑大（回归稀释），比值偏低 20·log10(1 + 门内噪声能量 / 回波能量)，
+    单道信噪比低时偏得多：合成数据 64 阵元 2.25 MHz、准 6 dB 一档、4 µs 门，单道峰值 / 噪声 30 / 10 / 3 倍时旧法偏 −0.16 / −1.3 / −9.0 dB，
+    合成 A 扫上都在 ±0.03 dB 里（tests/test_calib_v2.py）。真机 2026-11-30（128 阵元，Φ160 × 420 底波单道只有噪声约 3 倍）旧法报 5.60 / 5.17 dB，
+    向导按合成 A 扫是 5.8 / 5.9 dB；噪声随增益同比例变时稀释让两档偏得一样多，真机两档差 −0.40 / −0.83 dB 不一样，稀释可能不是全部原因（推测，没拿原始帧复核）。
+    为什么用最小二乘不用峰值：用整个回波而不是一个样点，合成 A 扫上门内噪声能量只占回波的万分之几，稀释可以忽略；峰值在低信噪比时偏高（|回波 + 噪声| 的最大值）。"""
     shots = sorted(shots, key=lambda q: q[1])
     seg, clip = [], []
     for fr, _ in shots:
-        d = _mean_frame(fr, [])
-        seg.append(_gated(np.asarray(d.rf, float) - np.asarray(d.rf, float).mean(-1, keepdims=True), d.fs, d.t0, gate))
+        d = _frames(fr)[0]
+        seg.append(_gated(_ascan_sum(fr, t_ij, probe), d.fs, d.t0, gate))
         fsc = d.meta.get("full_scale")
         clip.append(bool(fsc and any(np.abs(_gated(_rf(f), f.fs, f.t0, gate)).max() >= 0.98 * fsc for f in _frames(fr))))
     steps = []

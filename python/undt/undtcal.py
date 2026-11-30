@@ -455,13 +455,25 @@ def _prep(o, fr, probe, wedge, part, mode, rd, vel, warns, reject=True, step=Non
         half, pad = _half_t(probe, rd, vel, L, c), 3 / (probe.bw * probe.f0)
         auto = [t.min() - half - pad, t.max() + half + pad]
         e = fe.get("sidewall_e_m")
-        if e:                                          # 最早侧壁波：经侧壁到反射体再直接返回，比直达晚 (√(z² + 4e²) − z)/c；只算到时，不建模
-            guard = t.min() + (np.hypot(z, 2 * e) - z) / c
+        if e:
+            # 最早侧壁波（只算到时，不建模）：一腿直达反射体 (x_f, z)，另一腿经 x = ±e 的侧壁（接收点按侧壁镜像）。门加在原始各道、原始时间上，
+            # 所以按全孔径里最早的那一对算：经侧壁那腿最短的是离侧壁最近的最外端阵元（a = 子孔径半宽），直达那腿最短的是 t.min() 那一对的一腿：
+            # guard = t.min() + (√((2e − a − |x_f|)² + z²) − √(max(|x_f| − a, 0)² + z²))/c；a = 0、x_f = 0 就是旧版按声轴的 (√(z² + 4e²) − z)/c。
+            # F13-5-380-2（z = 380 mm、e = 62.5 mm）128 阵元 0.8 mm：按声轴 3.39 µs，按最外端阵元 1.22 µs。a ≥ e：阵列伸到侧壁上，没有干净的时段，护栏线 = 最早直达。
+            # 向导在合成 A 扫上画的护栏线 (√((2e − a)² + z²) − √(a² + z²))/c 是每一对按自己的直达对齐之后最早的侧壁波，不晚于这里（√(a² + z²) ≥ z）。
+            # shortcut: 接触式几何；楔块探头的阵元投影、楔块里的走时不算，用到楔块 + 侧壁时再按 Fermat 声线算镜像接收点
+            a = (probe.n_el - 1) * probe.pitch / 2
+            xf = abs(fe["center_m"][0] - probe.x_center) if fe["kind"] in HOLES else 0.0
+            guard = t.min() if a >= e else t.min() + (np.hypot(2 * e - a - xf, z) - np.hypot(max(xf - a, 0.0), z)) / c
             if gate is None and auto[1] > guard:
                 auto[1] = guard
                 gate = tuple(auto)
+                if guard < t.max() + 1 / (probe.bw * probe.f0):    # 外侧收发对的直达回波还没过完侧壁波就到了：自动门切进了回波
+                    warns.append(f"观测 {oid}：最早侧壁波 {guard * 1e6:.2f} µs（护栏线，按离侧壁最近的最外端阵元算）落在外侧收发对的直达回波里"
+                                 f"（到 {(t.max() + 1 / (probe.bw * probe.f0)) * 1e6:.2f} µs），自动门切掉了一部分回波：少用几个阵元或离侧壁远一点")
             elif gate is not None and gate[1] > guard:
-                warns.append(f"观测 {oid}：门的末端 {gate[1] * 1e6:.2f} µs 越过最早侧壁波 {guard * 1e6:.2f} µs（护栏线），门里可能混进模型外的回波")
+                warns.append(f"观测 {oid}：门的末端 {gate[1] * 1e6:.2f} µs 越过最早侧壁波 {guard * 1e6:.2f} µs（护栏线，按离侧壁最近的最外端阵元算），"
+                             "门里可能混进模型外的回波")
         win = gate or tuple(auto)
         p.update(t_ij=t, path=L, half=half, box=rd["box_m"] if "box_m" in rd else 0.5 * c * half,
                  flaw=_flaw(fe) if fe["kind"] in HOLES else None)
@@ -742,7 +754,13 @@ def fit(manifest, out=None, system=None, fix_n="manifest"):
             continue
         ps = [prep(o, nominal(mat_of(o) or ref_id), None, reject=False) for o in obs]
         if role == "linearity":
-            c = check_gain_linearity([(p["frames"], p["frames"][0].meta["gain_db"]) for p in ps], ps[0]["window"])
+            t_ij = ps[0]["t_ij"]
+            if t_ij is None:
+                # 向导写的 kind = echo 只有门（门画在合成 A 扫上）：体检看的是样件底面，当成门中心到时的平面回波，按名义声速反推深度。
+                # shortcut: 深度不计楔块里的走时，只对接触式准；对不准只损失合成的信噪比，各档同一个算子，比值不偏
+                nom = nominal(mat_of(obs[0]) or ref_id)
+                t_ij = _bounce(probe, wedge, nom, nom.c(mode) * sum(ps[0]["window"]) / 4, mode)[0]
+            c = check_gain_linearity([(p["frames"], p["frames"][0].meta["gain_db"]) for p in ps], t_ij, probe, ps[0]["window"])
             bad = "；".join(f"{s['gain_db'][0]:g}→{s['gain_db'][1]:g} dB 差 {s['error_db']:+.2f} dB、延时 {s['lag_samples']:+.2f} 采样"
                            + ("、削波" if s["clipped"] else "") for s in c["steps"] if not s["passed"])
             what = f"增益线性不合格（{bad}）：跨增益档的幅值不能直接比"
