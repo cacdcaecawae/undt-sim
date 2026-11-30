@@ -64,6 +64,9 @@ class UiSmokeTest
 
         WeldForm.RecentPath = Path.Combine(Path.GetTempPath(), "undt_recent_" + Guid.NewGuid().ToString("N") + ".txt");   // 最近工程、布局写临时文件，不碰真实的 %LocalAppData%
         WeldForm.LayoutPath = Path.Combine(Path.GetTempPath(), "undt_layout_" + Guid.NewGuid().ToString("N") + ".txt");
+        // 试块库也写临时文件：标定向导那段按「块25 / 块50 / 块75」认采集组（尺寸就是 F13-5/25/3 ~ 75/3）；试块库自己的测试（WeldBlocks）另用一个没有文件的库
+        BlockLibrary.FilePath = Path.Combine(Path.GetTempPath(), "undt_blocks_" + Guid.NewGuid().ToString("N") + ".json");
+        BlockLibrary.Save(new[] { 25.0, 50, 75 }.Select(z => new LibBlock { Name = "块" + z, Material = "04Cr13Ni5Mo", D = 50, C = z + 20, Dia = 3, B = z, CbDia = 15, CbDepth = 5, Use = true }).ToList());
         string legacy = Path.Combine(root, "app", "tests", "data", "weld_legacy.utweld");
         Launches(legacy);
 
@@ -108,6 +111,7 @@ class UiSmokeTest
                 WeldCommit(wf);
                 await WeldProject(wf, legacy);
                 await WeldCalibration(wf, bin, Path.Combine(root, "contracts", "calibration", "golden", "minimal.undtcal.json"), undt == null);
+                await WeldBlocks(wf, bin);
                 await WeldWizard(wf, bin, undt == null);
             }
             catch (Exception ex) { Console.WriteLine("FAILED: " + ex.Message + "\n" + ex.StackTrace); fails++; }
@@ -2291,6 +2295,83 @@ class UiSmokeTest
     // → Python 求解出体检单 → 「立即应用到当前仿真」→ 主工作台按这份档案进标定模式（胶囊、回放参考孔落在 0 dB 附近、小孔径外推、存进工程重开一致）。
     // 再用「导入文件夹」把同一批文件按同样的顺序喂一遍：同一个适配器，结果一样。最后核对没有残留的 TpacGrab 进程。
     // 要 ABI 4 的 undt.dll、bin\TpacGrab.exe 和仓库的 Python 环境（.venv）；缺了就跳过并写明（回放不依赖它们）。
+    // 试块库：没有库文件时向导的清单是默认选用的 F13 ø3 25 / 50 / 75；「试块库…」里选中一块画出截面、改尺寸跟着变、尺寸不对红字且不让放进清单、
+    // ＋ 新试块照选中的复制、删除；「放进试块清单」按孔深排换掉向导的清单；关窗存进库，下次读回来一样。不用真内核、采集程序
+    static async Task WeldBlocks(WeldForm f, string bin)
+    {
+        string keep = BlockLibrary.FilePath;
+        BlockLibrary.FilePath = Path.Combine(Path.GetTempPath(), "undt_blocks_" + Guid.NewGuid().ToString("N") + ".json");
+        f.OpenCalibWizard(false);
+        CalibWizard w = f.Wizard;
+        try
+        {
+            Func<string> ids = () => string.Join(",", w.S.Blocks.Select(b => b.Id));
+            Check(ids() == "F13-5-25-3,F13-5-50-3,F13-5-75-3", "没有试块库文件：向导的试块清单是库里默认选用的 F13 ø3 25 / 50 / 75：" + ids());
+            w.Go(1);
+            await Task.Delay(100);
+            string trouble = "试块库窗口没弹出来";
+            var timer = new System.Windows.Forms.Timer { Interval = 150 };
+            timer.Tick += (s, e) =>
+            {
+                BlockSheet d = Application.OpenForms.OfType<BlockSheet>().FirstOrDefault();
+                if (d == null) return;
+                timer.Stop();
+                try { trouble = DriveBlocks(d, bin); }
+                catch (Exception ex) { trouble = "异常：" + ex.Message; }
+                if (!d.IsDisposed && d.Visible) d.Close();   // 正常时已经点了「放进试块清单」
+            };
+            timer.Start();
+            await w.OpenLibrary();
+            timer.Dispose();
+            Check(trouble == null, "试块库窗口：" + trouble);
+            Check(ids() == "F13-5-25-3,F13-5-50-3,F13-5-75-3,台阶样件测试,F13-5-380-2" && w.Table.Rows.Count == 5 && w.LayoutCheck() == null,
+                "「放进试块清单」：选用的 5 块按孔深排换掉向导的清单（最浅的 F13-5/25/3 是参考孔），排版：" + ids() + " " + w.LayoutCheck());
+            var back = BlockLibrary.Load();
+            Check(back.Count == 15 && back[14].Name == "台阶样件测试" && back[14].Use && back[5].Use && back[5].B == 380, "关窗存进库：新加的块、选用都在，改坏又改回的孔深是 380");
+        }
+        finally
+        {
+            w.Close();
+            foreach (string x in new[] { "", ".bad", ".tmp" }) try { File.Delete(BlockLibrary.FilePath + x); } catch (IOException) { }
+            BlockLibrary.FilePath = keep;
+        }
+    }
+
+    // 在试块库的模态窗口里一步步点（计时器里调）；都对返回 null，不然返回哪一步不对
+    static string DriveBlocks(BlockSheet d, string bin)
+    {
+        if (!(d.Lib.Count == 14 && d.Table.Rows.Count == 14 && d.Table.Selected == 6 && d.NameBox.Text == "F13-5/25/3" && d.Section.Block == d.Lib[6] && d.Put.Enabled))
+            return "打开时应是 14 块、选中第一块选用的 F13-5/25/3、能放进清单：选中 " + d.Table.Selected + "「" + d.NameBox.Text + "」";
+        const TextFormatFlags one = TextFormatFlags.NoPadding | TextFormatFlags.SingleLine;
+        string wide = d.Lib.SelectMany(b => BlockSection.Foot(b)).FirstOrDefault(t => TextRenderer.MeasureText(t, Theme.Small, Size.Empty, one).Width > d.Section.Width);
+        if (wide != null) return "截面下面一行放不下：" + wide;
+        Control left = d.Table.Parent.Parent;
+        foreach (Control r in left.Controls) if (r.Visible && r.Width > d.Table.Parent.Width + 1) return "左栏一行比表宽：" + r.Width + " > " + d.Table.Parent.Width;
+        if (d.Section.Left < left.Right) return "截面压到左栏";
+        Shot(d, Path.Combine(bin, "ui_calib_blocks.png"));
+        d.Table.Selected = 12;
+        if (!(d.Dd.Value == 160 && d.Cc.Value == 420 && d.Dia.Value == 1.5 && d.Bb.Value == 400 && d.CbDepth.Value == 0 && d.Section.Block == d.Lib[12]))
+            return "选中 Φ160 × 420：尺寸框、截面跟着换：" + d.Dd.Value + " × " + d.Cc.Value;
+        Shot(d, Path.Combine(bin, "ui_calib_blocks_tall.png"));
+        d.Table.Selected = 5;   // F13-5/380/2：高 400、沉孔深 5 → 孔深要 < 395
+        d.Use.Flip();
+        d.Bb.Text = "396"; d.Bb.Commit();
+        if (!(d.Note.Text.Contains("沉孔底面上方") && !d.Put.Enabled && d.Lib[5].B == 396)) return "孔底挖穿沉孔底面：红字说清、不让放进清单：" + d.Note.Text;
+        d.Bb.Text = "380"; d.Bb.Commit();
+        if (!(d.Note.Text == "" && d.Put.Enabled)) return "改回 380：红字没了、能放进清单：" + d.Note.Text;
+        d.NewOne.PerformClick();
+        if (!(d.Lib.Count == 15 && d.Table.Selected == 14 && d.NameBox.Text == "新试块1" && d.Bb.Value == 380 && d.Dd.Value == 125 && !d.Use.On))
+            return "＋ 新试块：照选中的复制一份、名字另起、先不选用：选中 " + d.Table.Selected + "「" + d.NameBox.Text + "」";
+        d.Delete.PerformClick();
+        if (!(d.Lib.Count == 14 && d.Table.Selected == 13 && d.NameBox.Text == "Φ125×300-Φ1")) return "删掉新加的：剩 14 块，选中前一块：「" + d.NameBox.Text + "」";
+        d.NewOne.PerformClick();   // 照 Φ125 × 300 复制：孔深 280
+        d.NameBox.Text = "台阶样件测试";
+        d.Use.Flip();
+        if (!(d.Lib[14].Name == "台阶样件测试" && d.Lib[14].Use && d.Lib[14].B == 280 && d.Table.Rows[14].Id == "台阶样件测试")) return "改名、选用马上进表：" + d.Table.Rows[14].Id;
+        d.Put.PerformClick();
+        return null;
+    }
+
     static async Task WeldWizard(WeldForm f, string bin, bool live)
     {
         // 圆点里的数字 / ✓ / !（步骤条、任务行、采集位置）按墨迹居中：各画在白底上，深色像素外框的中心离圆心不超过 1 px

@@ -46,6 +46,7 @@ static class UndtTests
         Polygons();
         FmcTraces();
         Calibration();
+        BlockLib();
         Live();
         Live3();
         Backends();
@@ -637,6 +638,48 @@ static class UndtTests
     // CalibrationResolver：TFM L-L 在验证域里是定量结果，声程 / 角度 / 缺陷类型 / 孔径越界「外推」，换读法 / 视图 / 主波型「未验证」，体检不合格、不同批各有说明；
     // 标定作业（档案的采样率、噪底、声速、密度，不加混响；参考孔作业不带档案；声场照旧名义谱但声速仍是档案的）；
     // 工程内嵌快照（Base64 + SHA-256）存了再读一样，快照改过一个字节、读取器版本不够、内嵌着旧版档案、旧 .utweld 各自的行为
+    // 试块库：图纸上的 14 块；F13-5/25/3 放进向导就是原来默认那一行；尺寸检查；按孔深排；存了读回来一样；文件坏了另存 .bad 再从图纸那 14 块开始
+    static void BlockLib()
+    {
+        List<LibBlock> seed = BlockLibrary.Seed();
+        Check(seed.Count == 14 && seed.All(b => b.Check() == null), "试块库种子：图纸上 14 块，尺寸都对：" + string.Join(" | ", seed.Select(b => b.Check()).Where(x => x != null)));
+        Check(string.Join(",", BlockLibrary.Rows(seed).Select(b => b.Id)) == "F13-5-25-3,F13-5-50-3,F13-5-75-3", "默认选用 F13 ø3 的 25 / 50 / 75：" + string.Join(",", BlockLibrary.Rows(seed).Select(b => b.Id)));
+        CalBlock c = seed.First(b => b.Name == "F13-5/25/3").ToCalBlock();
+        Check(c.Id == "F13-5-25-3" && c.Tag == c.Id && c.Geometry == "fbh|25|3|45|25|40|True",
+            "F13-5/25/3 放进向导：「/」换成「-」，几何就是原来默认那一行（孔深 25、Φ3、高 45、侧壁距 25、台阶面 = 沉孔底 40）：" + c.Id + " " + c.Geometry);
+        CalBlock big = seed.First(b => b.Name.StartsWith("Φ160")).ToCalBlock();
+        Check(big.Step == 0 && big.Height == 420 && big.Depth == 400 && big.Side == 80 && big.Dia == 1.5, "Φ160 × 420 没有沉孔：没有台阶面，底面 420、孔底 400、侧壁距 80：" + big.Geometry);
+        LibBlock bad = seed[0].Copy(); bad.B = 41;   // F13-5/25/2：高 45、沉孔深 5 → 孔底要浅于 40
+        Check(bad.Check() != null && bad.Check().Contains("沉孔底面上方"), "孔底挖穿沉孔底面要报：" + bad.Check());
+        bad = seed[0].Copy(); bad.CbDia = 2;
+        Check(bad.Shape() != null && bad.Shape().Contains("沉孔直径"), "沉孔不比孔粗要报：" + bad.Shape());
+        bad = seed[0].Copy(); bad.Name = " ";
+        Check(bad.Check() == "试块要有名称", "没名字要报：" + bad.Check());
+        var mix = BlockLibrary.Seed(); mix.ForEach(b => b.Use = b.Name == "F13-5/380/2" || b.Name == "F13-5/50/3");
+        Check(string.Join(",", BlockLibrary.Rows(mix).Select(b => b.Id)) == "F13-5-50-3,F13-5-380-2", "清单按孔深从浅到深排（第一行是参考孔），不按库里的顺序：" + string.Join(",", BlockLibrary.Rows(mix).Select(b => b.Id)));
+
+        string keep = BlockLibrary.FilePath;
+        BlockLibrary.FilePath = Path.Combine(Path.GetTempPath(), "undt_blocks_" + Guid.NewGuid().ToString("N") + ".json");
+        try
+        {
+            Check(BlockLibrary.Load().Count == 14, "没有库文件：读到图纸上那 14 块");
+            List<LibBlock> l = BlockLibrary.Seed();
+            l[0].Use = true; l[5].B = 379.5;
+            l.Add(new LibBlock { Name = "测试块", D = 60, C = 80, Dia = 2, B = 60 });
+            Check(BlockLibrary.Save(l) == null, "存得进去");
+            List<LibBlock> back = BlockLibrary.Load();
+            Check(back.Count == 15 && back[0].Use && back[5].B == 379.5 && back[14].Name == "测试块" && back[14].CbDepth == 0 && back[14].Material == ""
+                && back.Select(b => b.Use).SequenceEqual(l.Select(b => b.Use)) && back[12].Name == "Φ160×420-Φ1.5", "存了读回来一样（选用、改过的孔深、新加的块、中文名）");
+            File.WriteAllText(BlockLibrary.FilePath, "{ 坏了");
+            Check(BlockLibrary.Load().Count == 14 && File.ReadAllText(BlockLibrary.FilePath + ".bad") == "{ 坏了", "库文件坏了：另存一份 .bad（不悄悄丢掉），从图纸那 14 块开始");
+        }
+        finally
+        {
+            foreach (string x in new[] { "", ".bad", ".tmp" }) try { File.Delete(BlockLibrary.FilePath + x); } catch (IOException) { }
+            BlockLibrary.FilePath = keep;
+        }
+    }
+
     static void Calibration()
     {
         byte[] bytes = File.ReadAllBytes(Golden);

@@ -129,6 +129,104 @@ namespace UndtSim
         public string Geometry { get { return string.Join("|", Kind, CalibPython.Num(Depth), CalibPython.Num(Dia), CalibPython.Num(Height), CalibPython.Num(Side), CalibPython.Num(Step), Backwall); } }
     }
 
+    /// <summary>试块库里的一块（mm）：圆柱体，探头放在上端面；平底孔从底面往上钻，孔底离探头面 B，孔口可以有沉孔（直径、深度都填 0 = 没有）。
+    /// 放进向导：沉孔底面那一圈是台阶面（深 C − 沉孔深），底面在 C，侧壁距 = D / 2。
+    /// shortcut: 只有这一种形式（F13 系列、Φ160 × 420、Φ125 × 300 都是），以后有方块横通孔、阶梯板再加 Kind 和各自的参数、截面画法。</summary>
+    sealed class LibBlock
+    {
+        public string Name = "", Material = "";
+        public double D = 50, C = 45, Dia = 3, B = 25, CbDia, CbDepth;
+        public bool Use;   // 选用：放进向导的试块清单
+        public LibBlock Copy() { return (LibBlock)MemberwiseClone(); }
+
+        /// <summary>尺寸能不能做成这块试块（不管名字）；能返回 null。截面按它决定画不画。</summary>
+        public string Shape()
+        {
+            if (!(D > 0 && C > 0 && Dia > 0 && B > 0)) return "直径、高、孔径、孔深都要大于 0";
+            if (Dia >= D) return "孔径要小于试块直径";
+            if (B >= C) return "孔深 B 要小于高 C（孔从底面钻，孔底在试块里）";
+            if (CbDia > 0 || CbDepth > 0)
+            {
+                if (!(CbDepth > 0 && CbDia > Dia && CbDia < D)) return "沉孔直径要大于孔径、小于试块直径，深度大于 0（没有沉孔两个都填 0）";
+                if (B >= C - CbDepth) return "孔底要在沉孔底面上方：孔深 B < 高 C − 沉孔深";
+            }
+            return null;
+        }
+
+        public string Check() { string s = Shape(); return Name.Trim().Length == 0 ? "试块要有名称" : s == null ? null : Name.Trim() + "：" + s; }
+
+        /// <summary>向导试块清单里的一行。名字里进不了文件名的字符（F13-5/25/3 的「/」）换成「-」：采集组、数据文件按它起名。</summary>
+        public CalBlock ToCalBlock()
+        {
+            char[] bad = Path.GetInvalidFileNameChars();
+            string id = new string(Name.Trim().Select(c => Array.IndexOf(bad, c) >= 0 ? '-' : c).ToArray());
+            return new CalBlock { Id = id, Tag = id, Kind = "fbh", Depth = B, Dia = Dia, Height = C, Side = D / 2, Step = CbDepth > 0 ? C - CbDepth : 0, Backwall = true };
+        }
+    }
+
+    /// <summary>试块库，存在 %LocalAppData%\UndtSim\blocks.json（测试换临时文件）：向导第 ② 步「试块库…」里加、改、选用，选用的就是下次打开向导的试块清单。</summary>
+    static class BlockLibrary
+    {
+        internal static string FilePath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "UndtSim", "blocks.json");
+
+        /// <summary>读库。还没有文件 = 图纸上那 14 块；文件读不出来先另存一份 .bad（不悄悄丢掉改过的），再从那 14 块开始。</summary>
+        internal static List<LibBlock> Load()
+        {
+            if (!File.Exists(FilePath)) return Seed();
+            try
+            {
+                return UndtJson.Arr(UndtJson.Read(File.ReadAllText(FilePath)), "blocks").Select(o => new LibBlock
+                {
+                    Name = UndtJson.Str(o, "name") ?? "", Material = UndtJson.Str(o, "material") ?? "",
+                    D = UndtJson.Num(o, "d_mm"), C = UndtJson.Num(o, "c_mm"), Dia = UndtJson.Num(o, "hole_mm"), B = UndtJson.Num(o, "b_mm"),
+                    CbDia = UndtJson.Num(o, "cb_dia_mm", 0), CbDepth = UndtJson.Num(o, "cb_depth_mm", 0), Use = UndtJson.Get(o, "use") as bool? == true
+                }).ToList();
+            }
+            catch (Exception e) when (e is IOException || e is UnauthorizedAccessException || e is ArgumentException || e is InvalidOperationException || e is FormatException || e is InvalidCastException)
+            {
+                try { File.Copy(FilePath, FilePath + ".bad", true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+                return Seed();
+            }
+        }
+
+        /// <summary>向导试块清单：选用的、尺寸对的，按孔深从浅到深排（第一行有孔的是参考孔：最浅、回波最强）；名字重了只留第一块。</summary>
+        internal static List<CalBlock> Rows(IEnumerable<LibBlock> lib)
+        {
+            return lib.Where(b => b.Use && b.Check() == null).OrderBy(b => b.B).Select(b => b.ToCalBlock()).GroupBy(c => c.Tag).Select(g => g.First()).ToList();
+        }
+
+        /// <summary>存库（先写临时文件再换掉，写到一半断电不毁旧的）；存不进去返回原因。</summary>
+        internal static string Save(List<LibBlock> blocks)
+        {
+            var doc = new Dictionary<string, object> { { "version", 1 }, { "blocks", blocks.Select(b => new Dictionary<string, object> {
+                { "name", b.Name }, { "material", b.Material }, { "d_mm", b.D }, { "c_mm", b.C }, { "hole_mm", b.Dia }, { "b_mm", b.B },
+                { "cb_dia_mm", b.CbDia }, { "cb_depth_mm", b.CbDepth }, { "use", b.Use } }).ToList() } };
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(FilePath));
+                string tmp = FilePath + ".tmp";
+                File.WriteAllText(tmp, UndtJson.Write(doc));
+                if (File.Exists(FilePath)) File.Replace(tmp, FilePath, null); else File.Move(tmp, FilePath);
+                return null;
+            }
+            catch (IOException e) { return e.Message; }
+            catch (UnauthorizedAccessException e) { return e.Message; }
+        }
+
+        /// <summary>图纸上的 14 块（04Cr13Ni5Mo 锻件）：F13 系列 ø2、ø3 各 6 块（平底孔从底面钻、孔口 Φ15 × 5 沉孔、孔底离底面 20 mm），
+        /// Φ160 × 420（Φ1.5，图上没画沉孔），Φ125 × 300（Φ1、Φ15 × 5 沉孔，图上没写材料）。默认选用 F13 ø3 的 25 / 50 / 75。</summary>
+        internal static List<LibBlock> Seed()
+        {
+            var l = new List<LibBlock>();
+            foreach (double dia in new[] { 2.0, 3 })
+                foreach (double[] r in new[] { new[] { 25.0, 45, 50 }, new[] { 50.0, 70, 50 }, new[] { 75.0, 95, 50 }, new[] { 150.0, 170, 75 }, new[] { 255.0, 275, 100 }, new[] { 380.0, 400, 125 } })
+                    l.Add(new LibBlock { Name = "F13-5/" + CalibPython.Num(r[0]) + "/" + CalibPython.Num(dia), Material = "04Cr13Ni5Mo", B = r[0], C = r[1], D = r[2], Dia = dia, CbDia = 15, CbDepth = 5, Use = dia == 3 && r[0] <= 75 });
+            l.Add(new LibBlock { Name = "Φ160×420-Φ1.5", Material = "04Cr13Ni5Mo", D = 160, C = 420, Dia = 1.5, B = 400 });
+            l.Add(new LibBlock { Name = "Φ125×300-Φ1", D = 125, C = 300, Dia = 1, B = 280, CbDia = 15, CbDepth = 5 });
+            return l;
+        }
+    }
+
     /// <summary>一次采集（一个采集组）：干什么用的、在哪块上、第几次耦合 / 第几个位置、增益、验收用的门。观测在写清单时由它们生成。
     /// Snap / Roi / Key 是采集那一刻冻结的（#5）：之后改试块表、目标件参数、换采集源都不会把旧 RF 改记成别的几何或仪器——依赖变了这组就作废、要重采。</summary>
     sealed class CalAcq

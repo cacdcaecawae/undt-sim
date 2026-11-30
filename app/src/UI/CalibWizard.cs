@@ -1,7 +1,7 @@
 // 实验标定向导（标定 ▾ → 新建实验标定向导…，M3）：四步和现场操作卡一一对应——① 系统体检 → ② 参考试块 → ③ 目标件材料 → ④ 留出盲测与体检单。
 // 采集走隔离的小进程 bin\TpacGrab.exe（直连 TPAC / 模拟 / 导入已有文件夹，同一个适配器；TPAC SDK 不进本程序），
 // 数据写成契约 v2 的 .undtset.json，求解调离线 CLI python -m undt.expcal fit → validate → publish，出来的 .undtcal.json 可以直接应用到当前工程。
-// 通用：试块表现场增删（预设只是快捷填入），延迟窗按设备最大点数自动算，门、护栏线、读数都是通用机制，没有为哪套试块写的分支。
+// 通用：试块表从试块库（BlockSheet，选用的那几块）来、现场还能增删，延迟窗按设备最大点数自动算，门、护栏线、读数都是通用机制，没有为哪套试块写的分支。
 // 界面只按名义声速给几何提示（到时、门、最早侧壁波护栏线）；削波只在门内判；声速标定前「到时差」只是提示灯，不拦下一步。
 // 版式：按内容定大小（≤ 1360 × 880，大屏不铺满）；白色标题栏（居中的四步条）| 浅灰底正文 | 白色底栏。正文左栏定宽 548 的白卡片
 // （任务行带编号圆点，探头示意放在它管的那张卡片顶上、左栏有空就长高，读回灯在设备卡片里），右栏白色面板：实时 A 扫 + 一排信号灯，第 ④ 步求解完换成体检单。
@@ -468,6 +468,7 @@ namespace UndtSim
         internal readonly List<CalBlock> Rows;
         int sel;
         public Func<CalBlock, string> Progress = b => "";
+        public string LastHead = "进度";   // 试块库里这一列是「选用」
         public event Action Picked;
         static readonly string[] Heads = { "名称", "孔深 B", "孔径 Φ", "总厚 C", "进度" };
         static readonly float[] Cols = { 0.20f, 0.14f, 0.14f, 0.14f, 0.38f };
@@ -499,7 +500,7 @@ namespace UndtSim
             var xs = new int[Cols.Length + 1];
             for (int c = 0; c < Cols.Length; c++) { xs[c] = x; x += (int)(Cols[c] * Width); }
             xs[Cols.Length] = Width;
-            for (int c = 0; c < Heads.Length; c++) TextRenderer.DrawText(g, Heads[c], Theme.Small, new Rectangle(xs[c] + pad, 0, xs[c + 1] - xs[c] - pad, HeadH), Theme.Muted, one);
+            for (int c = 0; c < Heads.Length; c++) TextRenderer.DrawText(g, c == 4 ? LastHead : Heads[c], Theme.Small, new Rectangle(xs[c] + pad, 0, xs[c + 1] - xs[c] - pad, HeadH), Theme.Muted, one);
             using (var line = new Pen(Theme.Border)) g.DrawLine(line, 0, HeadH - 1, Width, HeadH - 1);
             for (int k = 0; k < Rows.Count; k++)
             {
@@ -552,7 +553,7 @@ namespace UndtSim
         internal TaskRow TLin, TTim, TNoise;
         // 第 2 步
         internal BlockTable Table;
-        Dropdown preset, bKind;
+        Dropdown bKind;
         internal TextBox bName;
         internal NumBox bDepth, bDia, bHeight, bSide, bStep, hiGain, loGain, holeFrames;
         OnOff bBack;
@@ -627,7 +628,7 @@ namespace UndtSim
 
         RButton Helper(int page, string text, Func<Task> run) { return MakeAct(page, () => text, run, helper: true); }
 
-        static void Style(RButton b, int kind)   // 0 描边次按钮、1 主按钮、2 做完（柔和浅灰）
+        internal static void Style(RButton b, int kind)   // 0 描边次按钮、1 主按钮、2 做完（柔和浅灰）
         {
             b.FillColor = kind == 1 ? Theme.Accent : kind == 2 ? Theme.Fill : Theme.Panel;
             b.TextColor = kind == 1 ? Color.White : kind == 2 ? Theme.Muted : Theme.Text;
@@ -686,7 +687,9 @@ namespace UndtSim
             footLamps.Grew += Arrange;
             readGrid.Grew += Arrange;
             right.Controls.AddRange(new Control[] { Scope, footLamps, overlayCaption, overlayLegend, Overlay, Report });
-            foreach (CalBlock b in Preset(0)) S.Blocks.Add(b);
+            // 试块清单 = 试块库里选用的（按孔深排）；一块都没选用时留一行让人填
+            S.Blocks.AddRange(BlockLibrary.Rows(BlockLibrary.Load()));
+            if (S.Blocks.Count == 0) S.Blocks.Add(new CalBlock { Id = "块1", Tag = "块1" });
             Pages[0] = Page1(); Pages[1] = Page2(); Pages[2] = Page3(); Pages[3] = Page4();
             left.Controls.AddRange(Pages);
             Ring.PickedPos += k => { bgSel = k; bgMode = true; Changed(); if (connected && !Import) BeginInvoke(new Action(async () => await Do(() => AimBackground(bgSel)))); };
@@ -844,7 +847,7 @@ namespace UndtSim
         void Say(string text, Color c) { Status.Text = text; Status.ForeColor = c; }
 
         // 行：灰字名字 + 控件 + 单位
-        static Control Row(params object[] items)
+        internal static Control Row(params object[] items)
         {
             var r = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = false, Margin = new Padding(0, Theme.Px(1), 0, Theme.Px(3)), BackColor = Theme.Panel };   // GrowOnly（默认）缩不到 200×100 以下，任务行之间会空出一大截
             foreach (object o in items)
@@ -856,7 +859,7 @@ namespace UndtSim
             }
             return r;
         }
-        static Control Box(TextBox b, int w) { return new Field(b) { Width = Theme.Px(w), Height = Theme.CtlH }; }
+        internal static Control Box(TextBox b, int w) { return new Field(b) { Width = Theme.Px(w), Height = Theme.CtlH }; }
         NumBox Num(double v, double min, double max, bool integer = false)
         {
             var n = new NumBox(v) { Min = min, Max = max, Integer = integer };
@@ -1509,14 +1512,15 @@ namespace UndtSim
 
         // ---------------- 第 2 步：参考试块 ----------------
 
-        static List<CalBlock> Preset(int k)
+        /// <summary>试块库（加、改、选用，截面实时画）：点「放进试块清单」就用选用的几块换掉现在的清单（按孔深排，最浅的孔是参考孔；之前的采集按冻结键作废）。</summary>
+        internal Task OpenLibrary()
         {
-            List<CalBlock> l;
-            if (k == 1) l = new[] { 10.0, 20, 40 }.Select(z => new CalBlock { Id = "孔" + z, Kind = "sdh", Depth = z, Dia = 2, Height = 50, Side = 0, Step = 0 }).ToList();   // 多孔标准块：一块上不同深度的横通孔
-            else if (k == 2) l = new[] { 20.0, 40, 60, 80 }.Select(t => new CalBlock { Id = "台阶" + t, Kind = "plane", Depth = t, Dia = 0, Height = t, Side = 0, Step = 0 }).ToList();   // 阶梯厚度块：只有底面
-            else l = new[] { 25.0, 50, 75 }.Select(z => new CalBlock { Id = "块" + z, Kind = "fbh", Depth = z, Dia = 3, Height = z + 20, Side = 25, Step = z + 15 }).ToList();   // 独立圆柱平底孔块组：孔后 15 mm 台阶面
-            foreach (CalBlock b in l) b.Tag = b.Id;
-            return l;
+            using (var d = new BlockSheet())
+                if (d.ShowDialog(this) == DialogResult.OK)
+                {
+                    S.Blocks.Clear(); S.Blocks.AddRange(d.Chosen); mounts.Clear(); sceneDirty = true; Table.Selected = 0; Changed();
+                }
+            return Task.CompletedTask;
         }
 
         /// <summary>试块一行的采集组名：固定标识 + 用途 + 第几次耦合（同一行同一用途同一次耦合重采就替换这一组）。</summary>
@@ -1533,7 +1537,6 @@ namespace UndtSim
         {
             Panel p = Wrap();
             Pages[1] = p;
-            preset = new Dropdown(new[] { "独立圆柱平底孔块组", "多孔标准块", "阶梯厚度块" }, 0);
             Table = new BlockTable(S.Blocks) { Progress = Progress };
             Table.Picked += () => { LoadBlock(); if (page == 1) ShowBlock(); Sync(); };
             bName = new TextBox();
@@ -1546,7 +1549,7 @@ namespace UndtSim
             bBack.Changed += ReadBlock;
             hiGain = Num(40, -20, 100); loGain = Num(10, -20, 100); holeFrames = Num(4, 1, 1000, true);
             var card1 = new WizCard("试块清单",
-                Row("预设", preset, Helper(1, "填入", () => { S.Blocks.Clear(); S.Blocks.AddRange(Preset(preset.Selected)); mounts.Clear(); sceneDirty = true; Table.Selected = 0; Changed(); return Task.CompletedTask; }),
+                Row(Helper(1, "试块库…", OpenLibrary),
                     Helper(1, "＋ 一行", () => { string id = NewRowName(); S.Blocks.Add(new CalBlock { Id = id, Tag = id }); sceneDirty = true; Table.Selected = S.Blocks.Count - 1; Changed(); return Task.CompletedTask; }),
                     Helper(1, "－ 删这行", () => { if (S.Blocks.Count > 1 && Current != null) { S.Blocks.Remove(Current); sceneDirty = true; Table.Selected = Table.Selected; Changed(); } return Task.CompletedTask; })),
                 Table,
