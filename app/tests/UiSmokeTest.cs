@@ -2556,13 +2556,13 @@ class UiSmokeTest
                     }
                     if (files == null && k == 0 && m == 0)
                     {
-                        // 单帧采集满窗（设备一条 A 扫的点数用完）；先按块25 的底面定了到时比例（模拟「真机」声速 0.997 倍、链路延时 0.3 µs → 约 1.02）
+                        // 采集窗不再满窗（128 阵元满窗一帧 134 MB，真机预览 3–5 s 一刷）：按试块建议 = 孔底到底面，前后留到时的 10 %（至少 6 µs）；
+                        // 先按块25 的底面定了到时比例（模拟「真机」声速 0.997 倍、链路延时 0.3 µs → 约 1.02）
                         double sk = w.ScaleOf(w.S.Blocks[0]);
-                        Check(w.Scope.Trace != null && w.Scope.Trace.Length == 4095 && sk > 1.0 && sk < 1.05, "块25 孔：满窗 " + (w.Scope.Trace == null ? 0 : w.Scope.Trace.Length) + " 点；对准孔之前按底面定的到时比例 " + sk.ToString("F4"));
-                        // 记录满窗，A 扫只显示要看的那段（门、底面、护栏线都在里面），不把它们挤在满窗的头上
+                        Func<int> len = () => w.Scope.Trace == null ? 0 : w.Scope.Trace.Length;
+                        Check(len() > 0 && len() < 1200 && sk > 1.0 && sk < 1.05 && w.winInfo.Text.Contains("按试块建议"), "块25 孔：采集窗按试块建议 " + len() + " 点（" + w.winInfo.Text + "）；对准孔之前按底面定的到时比例 " + sk.ToString("F4"));
                         double[] shown = w.Scope.Shown;
-                        Check(shown[0] <= w.Scope.GateFrom && shown[1] >= w.Scope.Guard && shown[1] - shown[0] < 40e-6,
-                            "块25 孔：A 扫显示 " + (shown[0] * 1e6).ToString("F1") + "–" + (shown[1] * 1e6).ToString("F1") + " µs（门和护栏线都在里面，不是整条满窗）");
+                        Check(shown[0] <= w.Scope.GateFrom && shown[1] >= w.Scope.Guard, "块25 孔：A 扫画整个采集窗，门和护栏线都在里面：" + (shown[0] * 1e6).ToString("F1") + "–" + (shown[1] * 1e6).ToString("F1") + " µs");
                         // 护栏线：块25 的侧壁距 25 mm → 最早侧壁波比孔的回波晚 (√(25² + 4·25²) − 25)/c ≈ 5.2 µs；门收在它之前
                         Check(!double.IsNaN(w.Scope.Guard) && w.Scope.GateTo < w.Scope.Guard && Math.Abs((w.Scope.Guard - w.Scope.GateFrom) * 1e6 - (1.5 - 0.3 + 5.24)) < 0.3 && w.LClip.State == 1,
                             "第 ② 步：时间门在橙色护栏线（最早侧壁波）之前，门内不削波：门 " + (w.Scope.GateFrom * 1e6).ToString("F2") + "–" + (w.Scope.GateTo * 1e6).ToString("F2") + " µs，护栏线 " + (w.Scope.Guard * 1e6).ToString("F2") + " µs");
@@ -2578,6 +2578,19 @@ class UiSmokeTest
                             && w.S.Acqs.Single(q => q.Group == "块25-hole-m0") == kept && File.Exists(keptFile) && Sha(keptFile) == keptSha,
                             "#4 重采削波：不登记、这一批文件删掉、上一份已接受的文件和引用不变：" + w.LastError.Split('\n')[0]);
                         w.hiGain.Value = g0;
+                        // 采集窗自己设（同 PaStudio：起点 + 范围，点「应用」）：起点 2、范围 38 µs，重新对准同一个回波照用；盖不住门的拒收（框里退回）；「按试块建议」恢复。
+                        // 放在门 / 削波灯检查之后：重新对准会把信号灯清回未知
+                        w.winFrom.Text = "2"; w.winFrom.Commit();
+                        Check(w.winInfo.Text.Contains("按试块建议"), "只改了框、没点「应用」：还是建议窗：" + w.winInfo.Text);
+                        w.winLen.Text = "38"; w.winLen.Commit(); w.ApplyWindow();
+                        await Step(() => w.AimBlock(w.S.Blocks[0]), "按自己设的窗重新对准");
+                        int want = (int)Math.Round(38e-6 * 50e6 / (w.rate.Selected + 1)) + 1;   // 这里已切到 25 MHz：951 点
+                        Check(Math.Abs(len() - want) <= 1 && w.winInfo.Text.Contains("自己设的"), "自己设的采集窗 起点 2、范围 38 µs：重新对准照用，" + len() + " 点，应为 " + want + "（" + w.winInfo.Text + "）");
+                        w.winFrom.Text = "30"; w.winFrom.Commit(); w.ApplyWindow();
+                        Check(w.Status.Text.Contains("盖住门") && w.winFrom.Value == 2, "采集窗 30–68 µs 盖不住孔的门：拒收、框里退回 2：" + w.Status.Text);
+                        w.SuggestWindow();
+                        await Step(() => w.AimBlock(w.S.Blocks[0]), "按试块建议重新对准");
+                        Check(len() < 1200 && w.winInfo.Text.Contains("按试块建议"), "「按试块建议」恢复：" + len() + " 点");
                     }
                     await Step(w.GrabPlane, w.S.Blocks[k].Id + " 台阶面 / 底波");
                 }

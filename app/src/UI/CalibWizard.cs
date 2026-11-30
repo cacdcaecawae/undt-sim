@@ -145,9 +145,6 @@ namespace UndtSim
         public double GateFrom = double.NaN, GateTo = double.NaN, Guard = double.NaN;
         public readonly List<double[]> Extra = new List<double[]>();   // 第 0 个门之外的门（台阶面那组的底面门）
         public string Caption = "";
-        /// <summary>显示的时间段（NaN = 整条记录）：单帧满窗录 82 / 164 µs，块25 的孔、门、护栏线只占前 6 %，挤成一条看不清；
-        /// 对准时只显示要看的那一段，记录照样是满窗。</summary>
-        public double ViewFrom = double.NaN, ViewTo = double.NaN;
         static readonly Color Faint = Color.FromArgb(0xB8, 0xB8, 0xC0);
         /// <summary>主门（第 0 个）能用鼠标拖：两边的竖线改起止，门里面整体平移；松手发 GateMoved。母材背景框的门是按孔径算的，不让拖。</summary>
         public bool Draggable;
@@ -157,11 +154,11 @@ namespace UndtSim
         public WizardScope() { SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true); BackColor = Theme.Panel; }
         internal int[] Trace { get { return trace; } }
         public void Set(int[] a, double start, double step, double fullScale) { trace = a; t0 = start; dt = step; full = fullScale; Invalidate(); }
-        public void Clear() { trace = null; GateFrom = GateTo = Guard = ViewFrom = ViewTo = double.NaN; Extra.Clear(); Draggable = false; Invalidate(); }
+        public void Clear() { trace = null; GateFrom = GateTo = Guard = double.NaN; Extra.Clear(); Draggable = false; Invalidate(); }
         Rectangle Plot { get { return Rectangle.FromLTRB(Theme.Px(44), Theme.Px(34), Width - Theme.Px(2), Height - Theme.Px(30)); } }
         double T1 { get { return trace == null ? t0 : t0 + (trace.Length - 1) * dt; } }
-        double V0 { get { return double.IsNaN(ViewFrom) ? t0 : Math.Max(t0, Math.Min(ViewFrom, T1 - dt)); } }
-        double V1 { get { return double.IsNaN(ViewTo) ? T1 : Math.Max(V0 + dt, Math.Min(ViewTo, T1)); } }
+        double V0 { get { return t0; } }   // 画整个采集窗（窗是按试块建议或自己设的，不再满窗）
+        double V1 { get { return Math.Max(t0 + dt, T1); } }
         internal double[] Shown { get { return new[] { V0, V1 }; } }
         float X(double t) { Rectangle p = Plot; return p.Left + (float)((t - V0) / Math.Max(1e-12, V1 - V0) * p.Width); }
         double TimeAt(int px) { Rectangle p = Plot; return V0 + (px - p.Left) / (double)Math.Max(1, p.Width) * (V1 - V0); }
@@ -665,11 +662,17 @@ namespace UndtSim
         readonly Dictionary<CalBlock, int> mounts = new Dictionary<CalBlock, int>();
         readonly Dictionary<object, double> scales = new Dictionary<object, double>();      // 试块（CalBlock）/ 目标件（"target"）按自己的底面定的到时比例；NaN = 定不出来
         readonly Dictionary<string, double[]> manualGates = new Dictionary<string, double[]>();   // A 扫上拖过的门：按回波（试块几何 + 深度）记，之后对准同一个回波照用
-        int maxPoints = 4095;                                   // 设备一条 A 扫最多几个点（连上时读）：满窗按它开
+        readonly Dictionary<string, double[]> manualWindows = new Dictionary<string, double[]>(); // 自己设的采集窗 [起点, 范围]（s）：同上按回波记；没设就用按试块算的建议窗
+        internal readonly NumBox winFrom = new NumBox(double.NaN) { Min = 0, Max = 20000 }, winLen = new NumBox(double.NaN) { Min = 0.1, Max = 1000 };   // 起点、范围（µs），同 PaStudio 的「A 扫起点 / 范围」
+        internal readonly Label winInfo = Text2("", Theme.Muted, Theme.Small);
+        readonly RButton winApply = new RButton { Text = "应用" }, winSuggest = new RButton { Text = "按试块建议" };
+        Control winRow;
+        bool winOn;                                             // A 扫下面的采集窗行显示着（对准了一个回波、不是导入）
+        int maxPoints = 4095;                                   // 设备一条 A 扫最多几个点（连上时读）：采集窗不能比它长
         /// <summary>传输：td-test-2 的 mini 设 100 MB/s 实测约 50（TPAC software DEVLOG 2026-11-19：一帧 16 MB 约 3.1 帧/s），TpacGrab 也按 50 MB/s 排时隙。</summary>
         const double Throughput = 50e6;
         /// <summary>一次采集请求里传帧以外的时间（下发设置、逐 cycle 读回、扔掉切换后的第一帧、等新帧、写盘）：第一次采完按实测记，没采过 NaN。
-        /// td-test-2 实测 128 阵元满窗单帧一次约 20 s（传帧约 2.7 s，其余约 17 s，2026-11-30）。</summary>
+        /// td-test-2 实测 128 阵元满窗（4095 点）单帧一次约 20 s（传帧约 2.7 s，其余约 17 s，2026-11-30）。</summary>
         double reqOverhead = double.NaN;
         // 进行中的动作：状态条写「这一步 · 在做什么 … N s」每秒走秒（真机一个动作要几十秒到几分钟，以前点了状态条一声不吭）
         System.Diagnostics.Stopwatch busyWatch;
@@ -776,7 +779,12 @@ namespace UndtSim
             readGrid = new LampGrid(LTgc, LAvg, LRaw, LTx, LAper) { Cols = 3 };
             footLamps.Grew += Arrange;
             readGrid.Grew += Arrange;
-            right.Controls.AddRange(new Control[] { Scope, footLamps, overlayCaption, overlayLegend, Overlay, Report });
+            // 改完起点、范围点「应用」才生效（同 PaStudio）：边打边生效的话，先改起点时窗会短暂盖不住门、被退回
+            Style(winApply, 0); Style(winSuggest, 0);
+            winApply.Click += (s, e) => { winFrom.Commit(); winLen.Commit(); ApplyWindow(); };
+            winSuggest.Click += (s, e) => SuggestWindow();
+            winRow = Row("采集窗 起点", Box(winFrom, 64), "µs · 范围", Box(winLen, 52), "µs", winApply, winInfo, winSuggest);
+            right.Controls.AddRange(new Control[] { Scope, winRow, footLamps, overlayCaption, overlayLegend, Overlay, Report });
             // 试块清单 = 试块库里选用的（按孔深排）；一块都没选用时留一行让人填
             S.Blocks.AddRange(BlockLibrary.Rows(BlockLibrary.Load()));
             if (S.Blocks.Count == 0) S.Blocks.Add(new CalBlock { Id = "块1", Tag = "块1" });
@@ -844,7 +852,7 @@ namespace UndtSim
             Report.Bounds = new Rectangle(sp, Overlay.Bottom + Theme.Px(14), rw, right.Height - sp - Overlay.Bottom - Theme.Px(14));
             if (report)
             {
-                footLamps.Visible = false;
+                footLamps.Visible = winRow.Visible = false;
                 right.Rule = 0;
             }
             else
@@ -854,7 +862,10 @@ namespace UndtSim
                 footLamps.Visible = lh > 0;
                 footLamps.Location = new Point(sp, right.Height - sp - lh);
                 right.Rule = lh > 0 ? footLamps.Top - Theme.Px(10) : 0;
-                Scope.Bounds = new Rectangle(sp, sp, rw, (lh > 0 ? right.Rule - Theme.Px(10) : right.Height - sp) - sp);
+                int bottom = lh > 0 ? right.Rule - Theme.Px(10) : right.Height - sp;
+                winRow.Visible = winOn;
+                if (winOn) { winRow.Location = new Point(sp, bottom - winRow.Height); bottom = winRow.Top - Theme.Px(6); }
+                Scope.Bounds = new Rectangle(sp, sp, rw, bottom - sp);
             }
             right.Invalidate();
             int by = Height - foot + (foot - Theme.CtlH) / 2, x = Width - pad;
@@ -925,6 +936,7 @@ namespace UndtSim
             Steps.Current = k;
             for (int i = 0; i < 4; i++) Pages[i].Visible = i == k;
             target = null;
+            ShowWindow();
             Scope.Clear();
             Scope.Caption = k == 0 ? "体检回波：体检样件的底面（可拖门）" : "";
             LClip.Set(0, "门内不削波"); LLevel.Set(0, "幅值 20–80 %"); LArrive.Set(0, "到时差 < 1 %（提示）");   // 上一步留下的读数不带过来
@@ -1005,7 +1017,7 @@ namespace UndtSim
         internal string LastError = "";
         internal bool Busy { get { return busy; } }
         void AppendError(string m) { LastError = m; }
-        IEnumerable<NumBox> AllNum() { return new[] { nEl, pitch, width, f0, bw, elev, first, cl, ct, rho, baseGain, noiseFrames, digitalGain, bDepth, bDia, bHeight, bSide, bStep, hiGain, loGain, holeFrames, tgtT, tgtSide, tgtGain, bgN, bgFrames, roi0, roi1, bgGain, holdDepth, holdDia, holdGain, holdFrames, txCount, txStep }.Where(n => n != null); }
+        IEnumerable<NumBox> AllNum() { return new[] { nEl, pitch, width, f0, bw, elev, first, cl, ct, rho, baseGain, noiseFrames, digitalGain, bDepth, bDia, bHeight, bSide, bStep, hiGain, loGain, holeFrames, tgtT, tgtSide, tgtGain, bgN, bgFrames, roi0, roi1, bgGain, holdDepth, holdDia, holdGain, holdFrames, txCount, txStep, winFrom, winLen }.Where(n => n != null); }
 
         // ---------------- 状态：读界面、作废、刷新 ----------------
 
@@ -1071,9 +1083,10 @@ namespace UndtSim
 
         // ---------------- 数据量、数据盘 ----------------
 
-        /// <summary>预计数据量的前提：开窗的余量（Span）、满窗点数、发射次数 × 阵元 × 点数 × 2 字节一帧、传输 50 MB/s。</summary>
+        /// <summary>预计数据量的前提：按试块建议的窗（Span；自己改了窗看 A 扫下面那行）、发射次数 × 阵元 × 点数 × 2 字节一帧、传输 50 MB/s。</summary>
         double Fs { get { return 50e6 / (rate.Selected + 1); } }
-        double FramePoints(double[] span, bool full) { return full ? maxPoints : Math.Min(maxPoints, Math.Ceiling((span[1] - span[0]) * Fs) + 1); }
+        double FramePoints(double[] span) { return Math.Min(maxPoints, Math.Ceiling((span[1] - span[0]) * Fs) + 1); }
+        static string Us(double s) { return Theme.Num(s * 1e6, "0.00"); }
         double FrameBytes(double points, int shots) { return (double)shots * S.Elements * points * 2; }
         int HoldShots { get { return holdTx.Selected == 1 ? CalibSession.Shots(S.Elements, (int)txCount.Value, (int)txStep.Value) : S.Elements; } }
 
@@ -1097,28 +1110,30 @@ namespace UndtSim
             int n = S.Elements;
             if (page == 0)
             {
-                for (int k = 0; k < 5; k++) acq(1, maxPoints, n);                        // 增益线性 3 档、对时 2 次：单帧满窗
-                acq(Math.Max(2, noiseFrames.Value), FramePoints(Span(QuietFrom, QuietFrom + 2e-6), false), n);   // 噪底：连采、只开安静段
+                CalBlock q = QcPicked;   // 体检样件（「其他工件」没填厚度就先不算这 5 帧）
+                if (q != null) { double tq = S.Time(q.Height); for (int k = 0; k < 5; k++) acq(1, FramePoints(Span(tq, tq)), n); }   // 增益线性 3 档、对时 2 次：单帧
+                acq(Math.Max(2, noiseFrames.Value), FramePoints(Span(QuietFrom, QuietFrom + 2e-6)), n);   // 噪底：连采、只开安静段
             }
             else if (page == 1)
                 foreach (CalBlock b in S.Blocks)
                 {
-                    if (b.Kind != "plane") { acq(holeFrames.Value, maxPoints, n); acq(2, maxPoints, n); }   // 孔：第 1 次耦合 holeFrames 帧，后两次各 1 帧
-                    if (b.Step > 0 || b.Backwall) acq(3, maxPoints, n);
+                    double tEnd = S.Time(Math.Max(b.Height, b.Step)), ph = FramePoints(Span(S.Time(b.Depth), tEnd)), pw = FramePoints(Span(S.Time(b.Step > 0 ? b.Step : b.Height), tEnd));
+                    if (b.Kind != "plane") { acq(holeFrames.Value, ph, n); acq(2, ph, n); }   // 孔（孔底到底面）：第 1 次耦合 holeFrames 帧，后两次各 1 帧
+                    if (b.Step > 0 || b.Backwall) acq(3, pw, n);
                 }
             else if (page == 2)
             {
                 if (double.IsNaN(S.TargetT) || double.IsNaN(S.RoiZ0) || double.IsNaN(S.RoiZ1)) return "填好目标件尺寸后估算数据量";
-                if (!S.SameBatch) acq(3, maxPoints, n);
+                if (!S.SameBatch) acq(3, FramePoints(Span(S.Time(S.TargetT), S.Time(S.TargetT))), n);
                 double[] g = S.BackgroundGate(S.RoiZ0, S.RoiZ1);
-                for (int k = 0; k < (int)bgN.Value; k++) acq(Math.Max(2, bgFrames.Value), FramePoints(Span(g[0], g[1]), false), n);
+                for (int k = 0; k < (int)bgN.Value; k++) acq(Math.Max(2, bgFrames.Value), FramePoints(Span(g[0], g[1])), n);
             }
             else if (page == 3)
             {
                 if (double.IsNaN(S.TargetT) || double.IsNaN(S.Holdout.Depth)) return "填好留出缺陷后估算数据量";
                 int shots = HoldShots;
                 if (shots < 1) return "";
-                acq(holdFrames.Value, FramePoints(Span(S.Time(S.Holdout.Depth), S.Time(S.TargetT)), false), shots);
+                acq(holdFrames.Value, FramePoints(Span(S.Time(S.Holdout.Depth), S.Time(S.TargetT))), shots);
             }
             if (total <= 0) return "";
             tight = !double.IsNaN(free) && total > free;
@@ -1332,6 +1347,7 @@ namespace UndtSim
             live.Stop();
             connected = false;
             target = null;
+            ShowWindow();
             serial = "";
             scales.Clear();
             Grab.Dispose();
@@ -1505,11 +1521,10 @@ namespace UndtSim
         /// （原来固定 ±6 µs：F13-380 / Φ160 × 420 的底波 135–142 µs，只容得下声速差 4 %）。</summary>
         static double[] Span(double t0, double t1) { return new[] { Math.Max(0, t0 - Math.Max(6e-6, 0.1 * t0)), t1 + Math.Max(6e-6, 0.1 * t1) }; }
 
-        /// <summary>按到时范围开延迟窗（设备最大点数由采集程序给）。full：只采一两帧的满窗——从 Span 的起点录满设备一条 A 扫的点数（50 MHz 81.9 µs、25 MHz 163.8 µs）：
-        /// 多录的点不进计算（求解只看门内），换来现场声速偏了回波也在屏上、原始数据留全（以后换个门重拟合、核对侧壁 / 转换波不用重采）；
-        /// 连采的（噪底 8 帧、母材每处 16 帧、留出缺陷第一次 8 帧）按需开：128 阵元满窗一帧 134 MB、50 MB/s 传 2.7 s，32 帧满窗要按住 86 s。
-        /// 装不下：50 MHz 下能靠 25 MHz 装下就亮出「切到 25 MHz」按钮（受控重新配置），否则让缩小范围。</summary>
-        async Task<double[]> WindowT(double t0, double t1, string what, bool full = false)
+        /// <summary>按到时范围开延迟窗（Span，设备最大点数由采集程序给）= 按试块算的建议窗；采集窗行里可以自己改（manualWindows）。
+        /// 不再满窗：td-test-2 上 128 阵元满窗（4095 点）一帧 134 MB，实时 A 扫 3–5 s 才刷一次、一次采集约 20 s，用户的 PaStudio 开 20 µs 很顺（2026-11-30）；
+        /// 多录的点本来就不进计算（求解只看门内）。装不下：50 MHz 下能靠 25 MHz 装下就亮出「切到 25 MHz」按钮（受控重新配置），否则让缩小范围。</summary>
+        async Task<double[]> WindowT(double t0, double t1, string what)
         {
             double[] s = Span(t0, t1);
             if (Import) return new[] { s[0], s[1] - s[0] };
@@ -1521,9 +1536,6 @@ namespace UndtSim
                 throw new InvalidOperationException(what + "一个采集窗装不下（设备最多 " + UndtJson.Num(w, "points").ToString("0") + " 点）：" +
                     (can25 ? "点右下「切到 25 MHz」重新配置（已采的数据照样有效）" : "缩小深度范围，分两次采"));
             }
-            double start = UndtJson.Num(w, "start_s"), cap = (maxPoints - 1) / UndtJson.Num(w, "fs_hz");
-            if (full && cap > UndtJson.Num(w, "range_s"))   // 起点已经在采样格上：从它起正好 maxPoints 点（留 1e-9 的浮点余量，别多出一个点被判装不下）
-                w = await Grab.Send("window", new Dictionary<string, object> { { "t_s", new[] { start, start + cap * (1 - 1e-9) } }, { "margin_s", 0.0 } });
             return new[] { UndtJson.Num(w, "start_s"), UndtJson.Num(w, "range_s") };
         }
 
@@ -1546,11 +1558,11 @@ namespace UndtSim
             return new[] { 0.97 * tp - 1.5e-6, end };
         }
 
-        /// <summary>把预览对准一块试块（b）或目标件（b = null，specimen "target"）上某个深度的回波：算窗（full = 满窗），预览一帧，在预测到时附近找峰，门 = 峰前 1.5 µs 到 GateEnd。
+        /// <summary>把预览对准一块试块（b）或目标件（b = null，specimen "target"）上某个深度的回波：算窗（按试块建议，自己设过这个回波的窗就用自己的），预览一帧，在预测到时附近找峰，门 = 峰前 1.5 µs 到 GateEnd。
         /// 找峰：对准底面本身时按手册声速 ±10 %（底面是窗里最强的，顺手记下这块的到时比例）；对准孔、台阶面时先按这块的底面定比例（Scale），
         /// 预测 × 比例 ±0.5 %（至少 3 个脉冲长）——深块上孔底、沉孔底、底面只差 1–4 %，手册声速 ±3 % 会锁到更强的那个；定不出比例时照旧 ±3 %。
         /// 范围里还有一个差不多高（≥ 70 %）的回波就记下 _amb（到时差灯变橙、请人在 A 扫上拖门确认）；拖过的门（manualGates）照用。</summary>
-        async Task Aim(CalBlock b, double depthMm, double gain, string specimen = null, double zTo = double.NaN, double sideMm = double.NaN, int mount = 0, bool full = true)
+        async Task Aim(CalBlock b, double depthMm, double gain, string specimen = null, double zTo = double.NaN, double sideMm = double.NaN, int mount = 0)
         {
             if (!connected) throw new InvalidOperationException("先在第 ① 步连接（或选导入文件夹）");   // 读回不符没连上时，对准这一步就拦（不等到采集）
             if (Import) { target = null; return; }
@@ -1559,15 +1571,16 @@ namespace UndtSim
             bool atWall = Math.Abs(depthMm - wall) < 1e-6;
             double k = atWall ? double.NaN : await Scale(b, specimen, mount), kk = double.IsNaN(k) ? 1 : k;
             double tp = S.Time(depthMm) * kk;
-            double[] w = await WindowT(tp, S.Time(double.IsNaN(zTo) ? depthMm : zTo) * kk, "深度 " + Theme.Num(depthMm, "0.#") + "–" + Theme.Num(double.IsNaN(zTo) ? depthMm : zTo, "0.#") + " mm 的回波", full);
-            target = new Dictionary<string, object> { { "gain_analog_db", gain }, { "start_s", w[0] }, { "range_s", w[1] }, { "mock", Place(specimen ?? b.Id, 0, 0, mount) } };
+            string key = EchoKey(b, depthMm);
+            double[] sug = await WindowT(tp, S.Time(double.IsNaN(zTo) ? depthMm : zTo) * kk, "深度 " + Theme.Num(depthMm, "0.#") + "–" + Theme.Num(double.IsNaN(zTo) ? depthMm : zTo, "0.#") + " mm 的回波"), mine;
+            double[] w = manualWindows.TryGetValue(key, out mine) ? mine : sug;   // 自己设过这个回波的窗就用自己的
+            target = new Dictionary<string, object> { { "gain_analog_db", gain }, { "start_s", w[0] }, { "range_s", w[1] }, { "mock", Place(specimen ?? b.Id, 0, 0, mount) }, { "_sug", sug } };
             if (b == null && page == 3 && holdTx.Selected == 1) target["tx_plan"] = TxPlan();
             Phase("对准 " + Theme.Num(depthMm, "0.#") + " mm 的回波 · 预览一帧");
-            var r = await Grab.Send("preview", target);
+            var r = await Grab.Send("preview", Request());   // _ 开头的是向导自己的记号，不发给采集程序
             int[] a = UndtJson.Arr(r, "ascan").Select(v => Convert.ToInt32(v)).ToArray();
             double t0 = UndtJson.Num(r, "t0_s"), dt = UndtJson.Num(r, "dt_s"), fsc = UndtJson.Num(r, "full_scale", 8192), pulse = 1 / (S.Bw * S.F0);
             double tol = atWall ? Math.Max(1e-6, 0.1 * tp) : double.IsNaN(k) ? Math.Max(1e-6, 0.03 * tp) : Math.Max(3 * pulse, 0.005 * tp);
-            string key = EchoKey(b, depthMm);
             double[] manual;
             bool hand = manualGates.TryGetValue(key, out manual);
             double lo = hand ? manual[0] : tp - tol, hi = hand ? manual[1] : tp + tol;
@@ -1586,12 +1599,8 @@ namespace UndtSim
             target["_te"] = te; target["_tp"] = S.Time(depthMm); target["_amb"] = amb; target["_key"] = key;   // _tp：按手册声速（到时差提示灯比的是它）
             Scope.GateFrom = gate[0]; Scope.GateTo = gate[1];
             Scope.Draggable = true;
-            // 显示段：门前到最后一个要看的回波 / 门 / 护栏线，前后留 15 %（至少 2 µs）；记录照样满窗
-            double vEnd = Math.Max(gate[1], S.Time(double.IsNaN(zTo) ? depthMm : zTo) * kk);
-            if (!double.IsNaN(Scope.Guard)) vEnd = Math.Max(vEnd, Scope.Guard);
-            double vStart = Math.Min(gate[0], te), pad = Math.Max(2e-6, 0.15 * (vEnd - vStart));
-            Scope.ViewFrom = vStart - pad; Scope.ViewTo = vEnd + pad;
-            Show(r);
+            Show(r);   // A 扫画整个采集窗：窗是自己选的（或按试块建议的），看到的就是采下来的
+            if (gate[0] < w[0] || gate[1] > w[0] + w[1]) Say("采集窗（" + Us(w[0]) + " – " + Us(w[0] + w[1]) + " µs）没盖住门（" + Us(gate[0]) + " – " + Us(gate[1]) + " µs）：放宽 A 扫下面的采集窗，或点「按试块建议」", Theme.Orange);
             if (amb) Say("预测到时附近有两个差不多高的回波：在右边 A 扫上把门拖到要的那个上（拖过的门之后照用）", Theme.Orange);
         }
 
@@ -1637,7 +1646,7 @@ namespace UndtSim
             double h = b != null ? b.Height : S.TargetT;
             if (b != null && !b.Backwall || double.IsNaN(h)) return double.NaN;
             double tp = S.Time(h);
-            double[] w = await WindowT(tp, tp, "底面 " + Theme.Num(h, "0.#") + " mm", true);
+            double[] w = await WindowT(tp, tp, "底面 " + Theme.Num(h, "0.#") + " mm");
             Phase("看 " + Theme.Num(h, "0.#") + " mm 底面定到时比例 · 预览一帧");
             var r = await Grab.Send("preview", new Dictionary<string, object> { { "gain_analog_db", b != null ? loGain.Value : tgtGain.Value }, { "start_s", w[0] }, { "range_s", w[1] }, { "mock", Place(specimen ?? b.Id, 0, 0, mount) } });
             int[] a = UndtJson.Arr(r, "ascan").Select(v => Convert.ToInt32(v)).ToArray();
@@ -1704,9 +1713,58 @@ namespace UndtSim
             return false;
         }
 
+        // ---------------- 采集窗：按试块建议，自己可改 ----------------
+
+        bool WinTarget { get { return target != null && target.ContainsKey("_key") && !Import; } }   // 对准的是一个回波（噪底、母材背景框的窗按区域算，不在这里改）
+
+        /// <summary>A 扫下面的采集窗行：起止、点数、每帧多大、传多久；是自己设的还是按试块建议的。</summary>
+        void ShowWindow()
+        {
+            bool on = WinTarget;
+            if (on)
+            {
+                double a = Convert.ToDouble(target["start_s"]), r = Convert.ToDouble(target["range_s"]);
+                winFrom.Value = Math.Round(a * 1e6, 2); winLen.Value = Math.Round(r * 1e6, 2);
+                double pts = Math.Round(r * Fs) + 1, bytes = FrameBytes(pts, target.ContainsKey("tx_plan") ? HoldShots : S.Elements);
+                bool mine = manualWindows.ContainsKey((string)target["_key"]);
+                winInfo.Text = pts.ToString("0") + " 点 · 每帧 " + Bytes(bytes) + "，传约 " + Secs(bytes / Throughput) + (mine ? " · 自己设的" : " · 按试块建议");
+                winSuggest.Visible = mine;
+            }
+            if (on != winOn) { winOn = on; Arrange(); }
+        }
+
+        /// <summary>点「应用」：按框里的起点、范围开窗，落在采样格上（同 TpacGrab 的 window），不超过设备一条 A 扫的点数、要盖住门；按回波记下，之后对准同一个回波照用。</summary>
+        internal void ApplyWindow()
+        {
+            if (!WinTarget) return;
+            double a = winFrom.Value * 1e-6, z = a + winLen.Value * 1e-6;
+            double start = Math.Floor(a * Fs + 1e-9) / Fs, range = Math.Ceiling((z - start) * Fs - 1e-9) / Fs;
+            double[] g = AimGate;
+            string bad = double.IsNaN(a) || double.IsNaN(z) || z <= a ? "采集窗的起点、范围要填"
+                : range * Fs + 1 > maxPoints ? "采集窗太长：" + Theme.Num(Fs / 1e6, "0") + " MHz 下一条 A 扫最多 " + maxPoints + " 点（" + Theme.Num((maxPoints - 1) / Fs * 1e6, "0.0") + " µs）"
+                : g != null && (g[0] < start || g[1] > start + range) ? "采集窗要盖住门（" + Us(g[0]) + " – " + Us(g[1]) + " µs）：门里缺了就采不成"
+                : null;
+            if (bad != null) { Say(bad, Theme.Red); ShowWindow(); return; }   // 框里退回原来的窗
+            manualWindows[(string)target["_key"]] = new[] { start, range };
+            target["start_s"] = start; target["range_s"] = range;
+            ShowWindow();
+            Say("采集窗改为 " + Us(start) + " – " + Us(start + range) + " µs：这个回波之后都用它（下一次耦合、重采），「按试块建议」恢复", Theme.Accent);
+        }
+
+        internal void SuggestWindow()
+        {
+            if (!WinTarget || !target.ContainsKey("_sug")) return;
+            manualWindows.Remove((string)target["_key"]);
+            var w = (double[])target["_sug"];
+            target["start_s"] = w[0]; target["range_s"] = w[1];
+            ShowWindow();
+            Say("采集窗按试块建议：" + Us(w[0]) + " – " + Us(w[0] + w[1]) + " µs（要看的回波前后各留到时的 10 %，至少 6 µs）", Theme.Accent);
+        }
+
         void Show(Dictionary<string, object> r)
         {
             Scope.Set(UndtJson.Arr(r, "ascan").Select(v => Convert.ToInt32(v)).ToArray(), UndtJson.Num(r, "t0_s"), UndtJson.Num(r, "dt_s"), UndtJson.Num(r, "full_scale"));
+            ShowWindow();
             object m = UndtJson.Get(r, "metrics") ?? r;
             double peak = UndtJson.Num(m, "peak_gate", 0), fs = UndtJson.Num(r, "full_scale", 8192);
             bool clip = Clipped(r);
@@ -1842,7 +1900,7 @@ namespace UndtSim
             }
         }
 
-        /// <summary>对准体检样件的底面（满窗、按名义声速 ±10 % 找、拖过的门照用，见 Aim）。导入模式 Aim 直接返回，门用 NominalGate。</summary>
+        /// <summary>对准体检样件的底面（按名义声速 ±10 % 开窗、找、拖过的门照用，见 Aim）。导入模式 Aim 直接返回，门用 NominalGate。</summary>
         Task AimQc(double gain) { CalBlock b = QcBlock; return Aim(b, b.Height, gain); }
 
         double[] QcImportGate { get { CalBlock b = QcBlock; return NominalGate(b.Height, b.Side); } }
@@ -1922,7 +1980,7 @@ namespace UndtSim
         internal async Task CheckGhost()
         {
             if (Import) { LGhost.Set(2, "鬼波（导入不查）"); return; }
-            await AimQc(baseGain.Value);   // 满窗、带着体检回波比（噪底那一窗只有噪声，相关系数本来就低）
+            await AimQc(baseGain.Value);   // 体检回波那一窗、带着体检回波比（噪底那一窗只有噪声，相关系数本来就低）
             var q = Request();
             int[] a = UndtJson.Arr(await Grab.Send("preview", q), "ascan").Select(v => System.Convert.ToInt32(v)).ToArray();
             q["prf_scale"] = 0.5;
@@ -2050,7 +2108,7 @@ namespace UndtSim
             if (connected && !Import && !busy) await Do(() => AimBlock(b));
         }
 
-        Task AimBlock(CalBlock b) { return Aim(b, b.Kind == "plane" ? b.Height : b.Depth, b.Kind == "plane" ? loGain.Value : hiGain.Value, null, Math.Max(b.Height, b.Step), double.NaN, Mount(b)); }
+        internal Task AimBlock(CalBlock b) { return Aim(b, b.Kind == "plane" ? b.Height : b.Depth, b.Kind == "plane" ? loGain.Value : hiGain.Value, null, Math.Max(b.Height, b.Step), double.NaN, Mount(b)); }
 
         Dictionary<string, object> Request() { return target.Where(kv => !kv.Key.StartsWith("_")).ToDictionary(kv => kv.Key, kv => kv.Value); }
 
@@ -2322,7 +2380,7 @@ namespace UndtSim
             return p;
         }
 
-        Task AimHoldout() { return Aim(null, S.Holdout.Depth, holdGain.Value, "target", S.TargetT, S.TargetSide, 200 + holdMount, false); }   // 第一次耦合连采（默认 8 帧）：按需开窗
+        Task AimHoldout() { return Aim(null, S.Holdout.Depth, holdGain.Value, "target", S.TargetT, S.TargetSide, 200 + holdMount); }   // 第一次耦合连采（默认 8 帧）：按需开窗
 
         /// <summary>CTFM 发法（采集程序的 tx_plan）：从 0 号起，一组 txCount 个、间隔 txStep；一组比探头多、超过设备一次 64 个就拦。</summary>
         Dictionary<string, object> TxPlan()
