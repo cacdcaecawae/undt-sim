@@ -1,6 +1,6 @@
 // OEMPA FMC 采集的离线部分（不碰 SDK）：从 F:\我的工作\TPAC\software\src\Core\{Pw.cs, DeviceInfo.cs}（真机 td-test-2 的 mini 64:128 上跑通的版本）移植，
-// 只留接触式单阵元全矩阵（CTFM、TxCount = 1、TfmStep = 1）要用的部分，实测结论的注释原样带过来：
-//   PwSetup：探头子孔径、窗、增益 → 设置文件（FMC：每个接收阵元单独回一条 A 扫；Rectification=Signed、GateCount=0，不写 DAC / TGC，不平均）
+// 只留接触式 CTFM（原版的 PwSetup.Tfm：每次 TxCount 个阵元同时发、延时 0，下一次挪 TfmStep 个；默认 1 / 1 = 单阵元全矩阵）要用的部分，实测结论的注释原样带过来：
+//   PwSetup：探头子孔径、发法、窗、增益 → 设置文件（FMC：每个接收阵元单独回一条 A 扫；Rectification=Signed、GateCount=0，不写 DAC / TGC，不平均）
 //   PwFrame：一帧，内存按 [接收阵元][发射][采样] 排（C 顺序）
 //   PwAssembler：SDK 回调线程上拼帧；三块缓冲轮换，回调里不分配、不加锁（原样）
 // 相对原版的改动只有：去掉楔块 / 平面波 / 成像区域；加 ElementOffset（子孔径在探头上的起始阵元，写进设置文件的阵元号都加它，帧里从 0 编号）、
@@ -46,13 +46,16 @@ namespace TpacGrab
 
     public class PwSetup
     {
-        // ---- 探头子孔径：第 ElementOffset … ElementOffset + Elements − 1 号阵元（0 起）逐个单独发射，每次都收这一整组 ----
+        // ---- 探头子孔径：第 ElementOffset … ElementOffset + Elements − 1 号阵元（0 起），每次发射都收这一整组 ----
         public int Elements = 16;
         public int ElementOffset;
         public double Pitch = 0.6e-3;
         public double Frequency = 5e6;          // 探头中心频率：定默认脉宽（半个周期）
         public double? PulseWidthS;
-        public const int TxCount = 1, TfmStep = 1;   // 强制单阵元全矩阵（标定只收这种）
+        // ---- CTFM 发法（同原版）：第 a 次发射 = 子孔径里 TxFirstOf(a) 起的 TxCount 个阵元同时发（延时 0），孔径出了子孔径就停。默认 0 / 1 / 1 = 单阵元全矩阵 ----
+        public int TxFirst, TxCount = 1, TfmStep = 1;
+        /// <summary>设备一次最多激发几个阵元（原版：「设备一次最多激发 64 个」）。</summary>
+        public const int MaxTx = 64;
         // ---- 采集 ----
         public double Start;                    // A 扫起点（相对发射）
         public double Range = 60e-6;
@@ -80,8 +83,12 @@ namespace TpacGrab
         /// <summary>sequence 之间要切换几遍（只有 SwitchPasses 是 2）。</summary>
         public int Passes { get { return Mode == RxMode.SwitchPasses ? Groups : 1; } }
         public int CyclesPerAngle { get { return Mode == RxMode.CycleHalves ? Groups : 1; } }
-        /// <summary>一帧发几次：每个阵元各发一次。</summary>
-        public int Shots { get { return Elements; } }
+        /// <summary>一帧发几次（帧里的「发射」维）：从 TxFirst 起每次挪 TfmStep 个阵元，孔径出了子孔径就停（同原版；单阵元全矩阵 = Elements 次）。</summary>
+        public int Shots { get { return Math.Max(0, (Elements - TxFirst - TxCount) / Math.Max(1, TfmStep) + 1); } }
+        /// <summary>第 a 次发射的第一个阵元（子孔径里的号，0 起）。</summary>
+        public int TxFirstOf(int a) { return TxFirst + a * TfmStep; }
+        /// <summary>第 a 次发射同时发的阵元（探头上的绝对号）：设置文件写它，读回检查（tx_plan）比它。</summary>
+        public int[] TxElements(int a) { return Enumerable.Range(ElementOffset + TxFirstOf(a), TxCount).ToArray(); }
         public int CycleCount { get { return Shots * CyclesPerAngle; } }
         /// <summary>每个 cycle 的时隙（s）：一个 cycle 回 RxGroup 条 A 扫（每点 2 字节），按目标吞吐量摊。</summary>
         public double TimeSlot { get { return RxGroup * Points * 2.0 / Throughput; } }
@@ -98,13 +105,15 @@ namespace TpacGrab
         public void Check()
         {
             if (Elements < 1 || ElementOffset < 0) throw new ArgumentOutOfRangeException("PwSetup", "阵元数要大于 0，起始阵元不能为负");
+            if (TxCount < 1 || TxCount > MaxTx || TxFirst < 0 || TfmStep < 1 || TxFirst + TxCount > Elements)
+                throw new ArgumentOutOfRangeException("PwSetup", "发射：" + TxFirst + " 起 " + TxCount + " 个、步进 " + TfmStep + "（要 1–" + MaxTx + " 个、步进 ≥ 1、不出 " + Elements + " 个阵元的子孔径）");
             if (Range <= 0 || Start < 0 || Throughput <= 0 || Frequency <= 0 || PulseWidth <= 0) throw new ArgumentOutOfRangeException("PwSetup", "范围、吞吐、频率、脉宽要大于 0，起点不能为负");
             if (PointFactor < 1 || PointFactor > 128) throw new ArgumentOutOfRangeException("PwSetup", "抽点倍数要在 1–128（采样率 50 MHz 除以它）");
         }
 
         /// <summary>
         /// 设置文件（OEMPA 格式，照厂商 Setup_FMC_example_5MBs.txt 和 Files\OEMPA\setup.txt 的写法）：cycle c 是第 c / CyclesPerAngle 次发射，
-        /// 只发 1 个阵元、延时 0。接收：CycleHalves 每个 cycle 写全它那一组阵元（延时、增益 0），[Root] 不写 FMCElementStart/Stop
+        /// 同时发这一次的 TxCount 个阵元、延时全 0、脉宽一样（同原版 CTFM；手册 7.2：FMC 下多阵元发射的延时和相控阵一样写）。接收：CycleHalves 每个 cycle 写全它那一组阵元（延时、增益 0），[Root] 不写 FMCElementStart/Stop
         /// （写了驱动就不读各 cycle 的接收阵元）；另两种用简化写法（一个阵元、延时 0，套用到整个范围），[Root] 写第 0 组（SwitchPasses 由采集在两遍之间改）或全部。
         /// </summary>
         public string Text()
@@ -126,10 +135,11 @@ namespace TpacGrab
                 L("[Cycle:" + c + "]"); L("GainDigital=" + db(GainDigital)); L("BeamCorrection=0.0 dB"); L("Start=" + us(Start) + " us"); L("Range=" + us(Range) + " us");
                 L("TimeSlot=" + us(TimeSlot) + " us"); L("PointFactor=" + 2 * PointFactor); L("CompressionType=Decimation"); L("Rectification=Signed"); L("FilterIndex=1");   // FMC 下 FIR 不起作用（厂商 MINI_Filters_AppNote），照厂商例子写 1
                 L("GainAnalog=" + db(GainAnalog)); L("GateCount=0"); L("");
+                // TxCount = 1 时和原来的单阵元写法逐行相同（Element_0=…、Delay_0=0.000000 us、Width_0=…）
                 L("[Cycle:" + c + "\\Pulser]"); L("WedgeDelay=0.0 us");
-                L("Element.count=1"); L("Element_0=" + (off + a));
-                L("Delay.count=1;1"); L("Delay_0=" + us(0) + " us");
-                L("Width.count=1"); L("Width_0=" + us(PulseWidth) + " us"); L("");
+                L("Element.count=" + TxCount); Rows(L, "Element", TxElements(a).Select(i => i.ToString(CultureInfo.InvariantCulture)).ToArray(), "");
+                L("Delay.count=" + TxCount + ";1"); Rows(L, "Delay", Enumerable.Repeat(us(0), TxCount).ToArray(), " us");
+                L("Width.count=" + TxCount); Rows(L, "Width", Enumerable.Repeat(us(PulseWidth), TxCount).ToArray(), " us"); L("");
                 L("[Cycle:" + c + "\\Receiver]"); L("WedgeDelay=0.0 us");
                 if (Mode == RxMode.CycleHalves)
                 {

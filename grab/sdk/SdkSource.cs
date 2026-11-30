@@ -1,10 +1,11 @@
 // 真机采集源（bin\TpacGrabSdk.dll，TpacGrab.exe 非 --mock 时运行时加载）：DeviceSession（STA 会话线程）+ PwCapture（FMC 拼帧）包成 IGrabSource。
-// 强制接触式单阵元全矩阵：设置文件由 PwSetup.Text() 生成（TxCount = 1、Rectification=Signed、GateCount=0，不写 DAC / TGC）。
+// 强制接触式 CTFM：设置文件由 PwSetup.Text() 生成（发法按请求的 tx_plan，默认单阵元全矩阵；Rectification=Signed、GateCount=0，不写 DAC / TGC）。
 // 每次写设置：写 → 读回帧形状（不开发射）→ 整份读回检查（ReadChecks，逐 cycle 查全部 cycle）→ 有 mismatch 就关掉、报错，不开发射 → 开发射。
 // 同一组设置连着取帧时发射一直开着（预览）；设置变了先停再写；5 s 没人取帧自己关发射。等帧时每 0.1 s 看一次取消，取消了先关发射。
 // 关发射没读回确认（offPending）时不再开发射：每次 preview / grab 先重试关、还不行就拒采；stop 每次都碰硬件；空闲定时器每秒重试，确认了才清。
 // 没实测（本机没有真机；EmuMon 模拟的 PA1 不支持 FMC）：这个文件里除了照搬 PaStudio 调用顺序的部分，ReadChecks 的各项读回
-// （GetEmissionEnable / GetReceptionEnable 报的是不是探头上的绝对阵元号、GetAscanRange 读回的 PointFactor 是不是设置文件写的 2n、IsAveragingEnabled）、
+// （GetEmissionEnable / GetReceptionEnable 报的是不是探头上的绝对阵元号、多阵元发射的 cycle 能不能读回整组、GetEmissionDelay 的单位、
+//  GetAscanRange 读回的 PointFactor 是不是设置文件写的 2n、IsAveragingEnabled）、
 // SetHighVoltage、GetGainAnalog、大的 Start（延迟开窗）在 mini FMC 下的行为都要上真机核对：读回和这里的预期对不上会报 mismatch、拒采（报错里有读回值）。
 using System;
 using System.Collections.Generic;
@@ -77,6 +78,7 @@ namespace TpacGrab.Sdk
             {
                 Elements = cfg.NEl, ElementOffset = cfg.FirstElement, Pitch = cfg.Pitch, Frequency = cfg.F0, PulseWidthS = cfg.PulseWidthS, PointFactor = cfg.PointFactor,
                 Start = shot.Start, Range = shot.Range, GainAnalog = shot.GainAnalog, GainDigital = shot.GainDigital,
+                TxFirst = shot.Tx.First, TxCount = shot.Tx.Count, TfmStep = shot.Tx.Step,   // 发法写进设置文本：换发法 = 文本变了 = 停、整份重写、读回、丢第一帧
                 Throughput = 50e6 * shot.PrfScale,   // 时隙（= 1 / PRF）按吞吐摊：PRF 减半 = 时隙加倍
             };
         }
@@ -180,7 +182,7 @@ namespace TpacGrab.Sdk
         /// </summary>
         unsafe Dictionary<string, object> ReadChecks(PwSetup p)
         {
-            int n = p.CycleCount, cpa = p.CyclesPerAngle, off = p.ElementOffset, ap = session.Info.ApertureCount;
+            int n = p.CycleCount, cpa = p.CyclesPerAngle, ap = session.Info.ApertureCount, tc = p.TxCount;
             double dt = 1 / p.SampleRate;
             double? volt = cfg.VoltageV;
             return session.Run(d =>
@@ -194,14 +196,14 @@ namespace TpacGrab.Sdk
                     okV = d.GetHighVoltage(&volts);
                 }
                 bool avg = d.GetSWDeviceOEMPA().IsAveragingEnabled();   // SWO 的读，不用锁
-                int m = okC && cycles > 0 ? Math.Min(cycles, n) : n;    // cycle 数不对时 ctfm_tx1 报 mismatch；逐 cycle 只读两边都有的
+                int m = okC && cycles > 0 ? Math.Min(cycles, n) : n;    // cycle 数不对时 tx_plan 报 mismatch；逐 cycle 只读两边都有的
                 var dac = new bool[m];
                 var rect = new csEnumRectification[m];
                 var comp = new csEnumCompressionType[m];
                 double[] range = new double[m], start = new double[m], gd = new double[m];
-                float[] ga = new float[m];
+                float[] ga = new float[m], dl = new float[m * tc];
                 int[] points = new int[m], factor = new int[m];
-                bool[] okD = new bool[m], okR = new bool[m], okA = new bool[m], okT = new bool[m], okX = new bool[m], okG = new bool[m];
+                bool[] okD = new bool[m], okR = new bool[m], okA = new bool[m], okT = new bool[m], okX = new bool[m], okG = new bool[m], okL = new bool[m];
                 acsInt[] tx = new acsInt[m], rx = new acsInt[m];
                 try
                 {
@@ -209,7 +211,7 @@ namespace TpacGrab.Sdk
                     fixed (csEnumRectification* pr = rect)
                     fixed (csEnumCompressionType* pc = comp)
                     fixed (double* pg = range, ps = start, pgd = gd)
-                    fixed (float* pga = ga)
+                    fixed (float* pga = ga, pdl = dl)
                     fixed (int* pn = points, pf = factor)
                     {
                         using (session.Lock())
@@ -219,6 +221,8 @@ namespace TpacGrab.Sdk
                                 okR[c] = d.GetAscanRectification(c, pr + c);
                                 okA[c] = d.GetAscanRange(c, pg + c, pc + c, pn + c, pf + c) & d.GetAscanStart(c, ps + c);
                                 okT[c] = d.GetEmissionEnable(c, out tx[c]);   // acsInt 的 list 由回调在解锁时填（EmuMon 上返回 false）
+                                okL[c] = true;
+                                for (int j = 0; j < tc; j++) okL[c] &= d.GetEmissionDelay(c, j, pdl + c * tc + j);   // 这一组每个通道的发射延时（EmuMon 上返回 false）
                                 okX[c] = d.GetReceptionEnable(c, out rx[c]);
                                 okG[c] = d.GetGainAnalog(c, pga + c) & d.GetGainDigital(c, pgd + c);   // 设置文件每个 cycle 都写了增益：每个都读
                             }
@@ -238,18 +242,20 @@ namespace TpacGrab.Sdk
                     r["raw_rf"] = Item(st, at < m && okR[at] && okA[at] ? new Dictionary<string, object> { { "rectification", rect[at].ToString() }, { "compression", comp[at].ToString() } } : null,
                         new Dictionary<string, object> { { "rectification", "csSigned" }, { "compression", "csDecimation" } }, "每个 cycle：不取包络、抽点不压缩；" + where + (st == "mismatch" ? "（value 是这个 cycle 的）" : ""));
 
-                    int[] txWant = Enumerable.Range(0, n).Select(c => off + c / cpa).ToArray();
-                    st = Tri(n, c => c >= m || txl[c] == null ? (bool?)null : txl[c].Length == 1 && txl[c][0] == txWant[c], out where, out at);
+                    // tx_plan：每个 cycle 发的阵元 = 第 c / cpa 次发射的组（探头上的绝对号，顺序不论），读得回延时的 cycle 延时都要是 0。
+                    // 延时读回的单位没实测（推测同 GetAscanStart 是 s）：设的是 0，0 在哪个单位都是 0，所以只按 1e-9 判是不是 0；读不回延时只核对阵元，不降成 unsupported
+                    Func<int, double[]> delays = c => okL[c] ? Enumerable.Range(0, tc).Select(j => (double)dl[c * tc + j]).ToArray() : null;
+                    int noDelay = Enumerable.Range(0, m).Count(c => !okL[c]);
+                    st = Tri(n, c => c >= m || txl[c] == null ? (bool?)null
+                        : txl[c].OrderBy(x => x).SequenceEqual(p.TxElements(c / cpa)) && (!okL[c] || Enumerable.Range(0, tc).All(j => Math.Abs(dl[c * tc + j]) <= 1e-9)), out where, out at);
                     if (okF && okC && !(fmc && cycles == n)) { st = "mismatch"; where = "FMC " + (fmc ? "开着" : "关着") + "、" + cycles + " 个 cycle（要开着、" + n + " 个）"; }
                     else if ((!okF || !okC) && st == "confirmed") { st = "unsupported"; where = "FMC 开关 / cycle 数读不回"; }
-                    r["ctfm_tx1"] = Item(st, new Dictionary<string, object>
-                        {
-                            { "fmc", okF ? (object)fmc : null }, { "cycles", okC ? (object)cycles : null },
-                            { "tx_elements", txl.Select(l => l == null ? null : l.Length == 1 ? (object)l[0] : l).ToArray() },
-                        },
-                        new Dictionary<string, object> { { "fmc", true }, { "cycles", n }, { "tx_elements", txWant } },
-                        "FMC 开着、cycle 数对、每个 cycle 只发 1 个阵元（探头上的绝对号）；" + where);
+                    r["tx_plan"] = Item(st, Readback.Tx(okF ? (object)fmc : null, okC ? (object)cycles : null, at, at < m ? txl[at] : null, at < m ? delays(at) : null),
+                        Readback.Tx(true, n, at, p.TxElements(at / cpa), new double[tc]),
+                        "FMC 开着、cycle 数对、每个 cycle 发这一次的 " + tc + " 个阵元（探头上的绝对号，tx_first " + p.TxFirst + "、步进 " + p.TfmStep + "）、延时 0；" + where
+                        + (noDelay > 0 ? "；" + noDelay + " / " + m + " 个 cycle 的发射延时读不回，只核对了阵元" : "") + "（value 是 cycle " + at + " 的）");
 
+                    int off = p.ElementOffset;
                     Func<int, int[]> rxWant = c => { int g0, g1; p.GroupRange(c % cpa, out g0, out g1); return Enumerable.Range(off + g0, g1 - g0 + 1).ToArray(); };
                     st = Tri(n, c => c >= m || rxl[c] == null ? (bool?)null : rxl[c].OrderBy(x => x).SequenceEqual(rxWant(c)), out where, out at);
                     if (ap > 0 && p.RxGroup > ap) { st = "mismatch"; where = "每个 cycle 要收 " + p.RxGroup + " 个阵元，设备一次最多收 " + ap + " 个（ApertureCount）"; }
@@ -299,9 +305,11 @@ namespace TpacGrab.Sdk
                         // 帧边界：收到这条请求之前就开始拼的帧（同一组设置连着预览时缓冲里那帧）不交出去
                         if (f.StartTicks < shot.ReceivedTicks) continue;
                         if (!f.Signed || f.BytesPerSample != 2) throw new InvalidDataException("设备回的不是有符号 16 位 A 扫（" + (f.Signed ? "有" : "无") + "符号、" + f.BytesPerSample + " 字节）：不是原始 RF");
+                        // 帧的形状要是这份发法的（发射次数 × 子孔径）：对不上就不能按 tx_plan 记进文件头
+                        if (f.Angles != setup.Shots || f.Rx != setup.Elements) throw new InvalidDataException("设备回的帧是 " + f.Angles + " 次发射 × " + f.Rx + " 个接收，设置是 " + setup.Shots + " × " + setup.Elements);
                         sink(new GrabFrame
                         {
-                            N = f.Rx, Samples = f.Samples, T0 = f.Start, Dt = f.SampleStep, Data = f.Data, Seq = f.Seq, BitSize = f.BitSize.ToString(), EffectiveBits = f.EffectiveBits,
+                            N = f.Rx, Shots = f.Angles, Tx = shot.Tx, Samples = f.Samples, T0 = f.Start, Dt = f.SampleStep, Data = f.Data, Seq = f.Seq, BitSize = f.BitSize.ToString(), EffectiveBits = f.EffectiveBits,
                             GainAnalog = gainAnalog, GainDigital = gainDigital, GainReadback = gainReadback, Hardware = info.Hardware.ToString(), Serial = info.SerialNumber,
                             Filter = info.Hardware == Hardware.OEMPAmini ? "mini analog high-pass (driver default); FIR inactive in FMC" : "device default; FilterIndex=1",
                             Checks = runningChecks,

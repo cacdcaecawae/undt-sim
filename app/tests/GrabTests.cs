@@ -3,7 +3,8 @@
 // quit / EOF / --parent 退出、import 的 .npy 头 / mode / 增益来源 / effective_bits / source_*、换 25 MHz、削波只按门内判、三档 6 dB 增益线性、延迟窗对时、
 // 帧间差分噪底、PRF 减半查鬼波、出错不退进程、没有 SDK 时非 mock 报清楚的错；
 // 关发射没确认（stop 每次重试、拒采、空闲定时器重试）、增益逐 cycle 读回（量化记读回值、cycle 不一致拒采）、设置文件每次一个新名字读完删、
-// 流式门内指标和原来的写法逐位对拍 + 大 grab 的峰值内存、import 的文件头没记 TCG / 平均时记成不知道、bit_size 总要查。
+// 流式门内指标和原来的写法逐位对拍 + 大 grab 的峰值内存、import 的文件头没记 TCG / 平均时记成不知道、bit_size 总要查；
+// CTFM（tx_plan，一组同时发）：设置文件、文件形状 / 头 / tx_rx_map、信号 = 单阵元行相加、噪声每次发射一份、导入、读回 tx_plan 拒采、换发法、不给 tx_plan 照旧。
 // --mock 的确定性部分调 TpacGrab.exe 旁边的 undt.dll（要有 ABI 4 标定入口）；没有时那几项打印 SKIP 并通过（同 UndtTests 的约定）。
 //   build.bat grab，再 build.bat test GrabTests
 using System;
@@ -25,7 +26,7 @@ static class GrabTests
     static readonly string Bin = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
     static readonly string Exe = Path.Combine(Bin, "TpacGrab.exe");
     static readonly JavaScriptSerializer Js = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
-    static readonly string[] CheckKeys = { "tgc_off", "averaging_off", "raw_rf", "ctfm_tx1", "rx_aperture", "window", "high_voltage_v", "gain" };
+    static readonly string[] CheckKeys = { "tgc_off", "averaging_off", "raw_rf", "tx_plan", "rx_aperture", "window", "high_voltage_v", "gain" };
     const double Fs = 50e6, Cl = 5900;
 
     static Process serve;
@@ -147,6 +148,7 @@ static class GrabTests
                 Time("Gates", Gates);
                 Time("Streaming", Streaming);
                 Time("Import", ImportChecks);
+                Time("Ctfm", Ctfm);
                 Time("Checks", Checks);
                 Time("GainReadback", GainReadback);
                 Time("Pulser", Pulser);
@@ -210,6 +212,34 @@ static class GrabTests
             int p = Array.IndexOf(lines, "[Cycle:" + c + "\\Pulser]"), q = Array.IndexOf(lines, "[Cycle:" + c + "\\Receiver]");
             Check(p > 0 && lines[p + 2] == "Element.count=1" && lines[p + 3] == "Element_0=" + (24 + c) && lines[p + 5] == "Delay_0=0.000000 us", "设置文件：cycle " + c + " 单阵元发射、延时 0");
             Check(q > 0 && lines[q + 2] == "Element.count=16" && lines[q + 3] == "Element_0=24;25;26;27;28;29;30;31" && lines[q + 4] == "Element_8=32;33;34;35;36;37;38;39", "设置文件：cycle " + c + " 收整个子孔径");
+        }
+        // CTFM（tx_plan 1 / 4 / 3）：第 a 次发射同时发子孔径里 1 + 3a 起的 4 个阵元（探头上 25 + 3a 起）、延时全 0、脉宽同单阵元；(16 − 1 − 4) / 3 + 1 = 4 次 = 4 个 cycle，接收不变
+        Func<int, int, string> run = (from, count) => string.Join(";", Enumerable.Range(from, count));
+        set("TxFirst", 1); set("TxCount", 4); set("TfmStep", 3);
+        lines = ((string)t.GetMethod("Text").Invoke(s, null)).Split(new[] { "\r\n" }, StringSplitOptions.None);
+        int pc = Array.IndexOf(lines, "[Cycle:3\\Pulser]"), qc = Array.IndexOf(lines, "[Cycle:3\\Receiver]");
+        Check(lines.Contains("CycleCount=4") && pc > 0 && lines[pc + 2] == "Element.count=4" && lines[pc + 3] == "Element_0=" + run(34, 4) && lines[pc + 4] == "Delay.count=4;1"
+              && lines[pc + 5] == "Delay_0=0.000000;0.000000;0.000000;0.000000 us" && lines[pc + 6] == "Width.count=4" && lines[pc + 7] == "Width_0=0.100000;0.100000;0.100000;0.100000 us"
+              && qc > 0 && lines[qc + 2] == "Element.count=16" && lines[qc + 3] == "Element_0=" + run(24, 8),
+            "设置文件（CTFM 1 / 4 / 3）：4 个 cycle，cycle 3 同时发探头上 34–37 号、延时 0、脉宽 0.1 µs，收整个子孔径");
+        // 128 阵元、一次发 32 个、步进 16：7 次发射，每次两个 cycle（同样的发射，各收一半，同单阵元的 128 收）；发射阵元一行 8 个
+        set("Elements", 128); set("ElementOffset", 0); set("TxFirst", 0); set("TxCount", 32); set("TfmStep", 16);
+        lines = ((string)t.GetMethod("Text").Invoke(s, null)).Split(new[] { "\r\n" }, StringSplitOptions.None);
+        bool halves = lines.Contains("CycleCount=14");
+        for (int c = 2; c <= 3; c++)
+        {
+            int pp = Array.IndexOf(lines, "[Cycle:" + c + "\\Pulser]"), qq = Array.IndexOf(lines, "[Cycle:" + c + "\\Receiver]");
+            halves &= pp > 0 && lines[pp + 2] == "Element.count=32" && lines[pp + 3] == "Element_0=" + run(16, 8) && lines[pp + 6] == "Element_24=" + run(40, 8) && lines[pp + 7] == "Delay.count=32;1"
+                && qq > 0 && lines[qq + 2] == "Element.count=64" && lines[qq + 3] == "Element_0=" + run(c == 2 ? 0 : 64, 8);
+        }
+        Check(halves, "设置文件（128 阵元、CTFM 0 / 32 / 16）：14 个 cycle，第 1 次发射的两个 cycle 都发 16–47 号，分别收 0–63、64–127");
+        foreach (int[] bad in new[] { new[] { 0, 65, 1 }, new[] { 126, 4, 1 }, new[] { 0, 4, 0 } })
+        {
+            set("TxFirst", bad[0]); set("TxCount", bad[1]); set("TfmStep", bad[2]);
+            bool threw = false;
+            try { t.GetMethod("Text").Invoke(s, null); }
+            catch (TargetInvocationException e) { threw = e.InnerException is ArgumentOutOfRangeException; }
+            Check(threw, "设置文件：发射 " + string.Join(" / ", bad) + " 拒写（一次最多 64 个、不出子孔径、步进 ≥ 1）");
         }
         // 设置文件下载（真机 SdkSource.Write 走它）：每次一个新文件名，另一个进程这时下载不会换掉这一份；读完删，读的时候出错也删
         MethodInfo dl = t.GetMethod("Download", BindingFlags.Public | BindingFlags.Static);
@@ -286,8 +316,10 @@ static class GrabTests
         Check(Ok(r) && (bool)r["configured"] && checks.Count == CheckKeys.Length && CheckKeys.All(k => checks.ContainsKey(k) && (string)O(checks[k], "state") == "confirmed" && (string)O(checks[k], "source") == "mock"
                 && ((Dictionary<string, object>)checks[k]).ContainsKey("value") && ((Dictionary<string, object>)checks[k]).ContainsKey("expected") && O(checks[k], "note") != null && O(checks[k], "ok") == null)
             && (int)O(O(r["locked"], "probe"), "n_el") == 16, "status：八项检查（含 gain）都是 {state, value, expected, source, note}（mock = confirmed），没有旧的 ok 布尔；locked 是锁定的参数");
-        Check((int)O(O(checks["window"], "value"), "points") == 1001 && (int)O(O(checks["window"], "expected"), "device_point_factor") == 2 && ((object[])O(O(checks["ctfm_tx1"], "value"), "tx_elements")).Length == 16,
-            "status：window 读回 configure 写的 20 µs（1001 点、PointFactor 2），ctfm_tx1 逐 cycle 16 个发射阵元");
+        object tv = O(checks["tx_plan"], "value");
+        Check((int)O(O(checks["window"], "value"), "points") == 1001 && (int)O(O(checks["window"], "expected"), "device_point_factor") == 2
+              && (int)O(tv, "cycles") == 16 && (int)O(tv, "cycle") == 0 && string.Join(",", (object[])O(tv, "tx_elements")) == "0" && string.Join(",", (object[])O(tv, "delays_s")) == "0",
+            "status：window 读回 configure 写的 20 µs（1001 点、PointFactor 2），tx_plan 是单阵元全矩阵（16 个 cycle，cycle 0 发 0 号、延时 0）");
         // 延迟开窗
         r = Rq(D("cmd", "window", "t_s", new object[] { 0, 160e-6 }));
         Check(Ok(r) && !(bool)r["fits"] && (int)r["suggest_point_factor"] == 2 && N(r, "start_s") == 0 && (int)r["points"] == 4095, "window：[0, 160] µs 在 50 MHz 装不下，建议 point_factor 2");
@@ -608,6 +640,130 @@ static class GrabTests
             }
         }
         finally { Clean(dir); }
+    }
+
+    // CTFM（tx_plan，一组同时发、延时 0）：mock 的信号 = 这组单阵元行（无噪声）相加、噪声每次发射只加一次；文件形状 / 头 / tx_rx_map；
+    // 读回的 tx_plan 跟着请求换（设备序列重写）、强制 mismatch 拒采；不合法的 tx_plan 拒收；import 按头里的发法核对形状、TCG / 平均照旧拒收；不给 tx_plan 照旧
+    static void Ctfm()
+    {
+        string dir = TempDir("ctfm");
+        try
+        {
+            // 16 阵元、1 起、一次 4 个、步进 3：(16 − 1 − 4) / 3 + 1 = 4 次发射，各发 1–4、4–7、7–10、10–13 号
+            var plan = D("first", 1, "count", 4, "step", 3);
+            const int shots = 4;
+            int points = (int)Math.Round(40e-6 * Fs) + 1;
+            object[] noiseGate = { new object[] { 4e-6, 12e-6 } };   // 回波之前：只有噪声
+            Func<string, object, Dictionary<string, object>> grab = (name, tx) =>
+            {
+                // 22 dB：单阵元 40 dB 时平底孔约占满刻度的 20–80 %，低 18 dB 再四路叠加，门内也不削波（下面查 clip_gate = 0）
+                Dictionary<string, object> q = Shot("grab", 22);
+                q["frames"] = 8; q["dir"] = dir; q["name"] = name; q["batch"] = "b"; q["gates_s"] = noiseGate;
+                if (tx != null) q["tx_plan"] = tx;
+                return Rq(q);
+            };
+            Dictionary<string, object> one = grab("one", null), ctfm = grab("ctfm", plan);
+            Check(Ok(one) && Ok(ctfm), "grab（单阵元 / CTFM）：" + Err(one) + Err(ctfm));
+            if (!Ok(one) || !Ok(ctfm)) return;
+            object[] recs = (object[])ctfm["records"];
+            object rec = recs[0], map = O(rec, "tx_rx_map"), map1 = O(((object[])one["records"])[0], "tx_rx_map");
+            string path = Path.Combine(dir, (string)O(rec, "path"));
+            byte[] b = File.ReadAllBytes(path);
+            int hl = BitConverter.ToUInt16(b, 8);
+            Check(recs.Length == 8 && Encoding.ASCII.GetString(b, 10, hl).Contains("'shape': (16, 4, " + points + ")") && b.Length == 10 + hl + 2 * 16 * shots * points,
+                "CTFM 的 .npy：(接收 16, 发射 4, " + points + ") int16");
+            Dictionary<string, string> h = File.ReadAllLines(Path.ChangeExtension(path, ".txt")).Where(l => !l.StartsWith("#") && l.Contains("=")).ToDictionary(l => l.Substring(0, l.IndexOf('=')), l => l.Substring(l.IndexOf('=') + 1));
+            Check(h["rx"] == "16" && h["angles"] == "4" && h["mode"] == "ctfm" && h["tx_first"] == "1" && h["tx_count"] == "4" && h["tfm_step"] == "3" && h["element_offset"] == "0",
+                "CTFM 的 .txt 头：rx 16、angles 4、mode=ctfm、tx_first 1、tx_count 4、tfm_step 3（PaStudio 的键）");
+            Check(((Dictionary<string, object>)map).Count == 4 && (string)O(map, "kind") == "ctfm_group" && (int)O(map, "tx_first") == 1 && (int)O(map, "tx_count") == 4 && (int)O(map, "step") == 3
+                  && ((Dictionary<string, object>)map1).Count == 2 && (string)O(map1, "kind") == "ctfm_single_element" && (int)O(map1, "tx_first") == 0,
+                "tx_rx_map：CTFM 是 {ctfm_group, 1, 4, 3}；不给 tx_plan 照旧只有 {ctfm_single_element, 0}");
+            object tc = O(O(O(rec, "config"), "checks"), "tx_plan");
+            Check((string)O(tc, "state") == "confirmed" && (int)O(O(tc, "value"), "cycles") == shots && string.Join(",", (object[])O(O(tc, "value"), "tx_elements")) == "1,2,3,4",
+                "记录的 config.checks.tx_plan：4 个 cycle，cycle 0 发 1–4 号");
+
+            // 信号 = 这组单阵元行相加：两次 grab 各 8 帧平均，平底孔门内逐点比（全部发射 × 全部接收）
+            Func<Dictionary<string, object>, double[]> avg = r =>
+            {
+                object[] rs = (object[])r["records"];
+                double[] m = null;
+                foreach (object x in rs)
+                {
+                    short[] d = Npy(Path.Combine(dir, (string)O(x, "path")));
+                    if (m == null) m = new double[d.Length];
+                    for (int i = 0; i < d.Length; i++) m[i] += d[i] / (double)rs.Length;
+                }
+                return m;
+            };
+            double[] a1 = avg(one), ac = avg(ctfm);
+            int k0 = (int)Math.Ceiling((double)Gate[0] * Fs), k1 = (int)Math.Floor((double)Gate[1] * Fs);   // t0 = 0
+            double e2 = 0, s2 = 0;
+            for (int rx = 0; rx < 16; rx++)
+                for (int a = 0; a < shots; a++)
+                    for (int k = k0; k <= k1; k++)
+                    {
+                        double sum = 0, c = ac[(rx * shots + a) * points + k];
+                        for (int j = 0; j < 4; j++) sum += a1[(rx * 16 + 1 + 3 * a + j) * points + k];
+                        e2 += (c - sum) * (c - sum); s2 += c * c;
+                    }
+            double rel = Math.Sqrt(e2 / Math.Max(s2, 1e-300)), p1 = N(one["metrics"], "peak_gate"), pg = N(ctfm["metrics"], "peak_gate");
+            Check(N(ctfm["metrics"], "clip_gate") == 0 && pg > 2 * p1 && rel < 0.01,
+                "CTFM 信号 = 同一组单阵元行相加：门内相对误差 " + rel.ToString("0.0000") + "，门内峰值 " + p1.ToString("0") + " → " + pg.ToString("0") + " 计数，不削波");
+            double n1 = N(((object[])one["metrics_by_gate"])[1], "noise_rms"), nc = N(((object[])ctfm["metrics_by_gate"])[1], "noise_rms");
+            Console.WriteLine("  Ctfm：门内相对误差 " + rel.ToString("0.00000") + "，门内峰值 " + p1.ToString("0") + " → " + pg.ToString("0") + " 计数，回波前噪底 " + n1.ToString("0.000") + " → " + nc.ToString("0.000") + " 计数");
+            Check(Math.Abs(nc / n1 - 1) < 0.05, "CTFM 的噪声每次发射只加一次：回波前的帧间差分噪底 " + nc.ToString("0.000") + " ≈ 单阵元 " + n1.ToString("0.000") + " 计数（把四路带噪的行相加会大到约 2 倍）");
+
+            // 读回跟着请求换：设备里现在是 CTFM 那份序列；不给 tx_plan 的下一条整份重写回单阵元全矩阵
+            Func<object> txv = () => O(O(O(Rq(D("cmd", "status")), "checks"), "tx_plan"), "value");
+            object v = txv();
+            Check((int)O(v, "cycles") == shots && string.Join(",", (object[])O(v, "tx_elements")) == "1,2,3,4", "status：设备里是 CTFM 那份序列（4 个 cycle，cycle 0 发 1–4 号）");
+            Dictionary<string, object> pv = Rq(Shot("preview", 22));
+            v = txv();
+            Check(Ok(pv) && (int)O(v, "cycles") == 16 && string.Join(",", (object[])O(v, "tx_elements")) == "0", "不给 tx_plan 的 preview：序列重写回单阵元全矩阵（16 个 cycle）");
+            Dictionary<string, object> withPlan = Shot("preview", 22);
+            withPlan["tx_plan"] = plan;
+            pv = Rq(withPlan);
+            Check(Ok(pv) && (int)pv["element"] == 8 && ((object[])pv["ascan"]).Length == points, "CTFM preview：照常回 A 扫（8 号收、组中心离它最近的那次发射）：" + Err(pv));
+            foreach (object bad in new object[] { D("count", 0), D("first", 13, "count", 4), D("step", 0), D("first", 1.5), D("cnt", 2), "1,4,3" })
+            {
+                Dictionary<string, object> q = Shot("preview", 22);
+                q["tx_plan"] = bad;
+                Dictionary<string, object> r = Rq(q);
+                Check(!Ok(r) && Err(r).Contains("tx_plan"), "tx_plan " + Js.Serialize(bad) + " 拒收：" + Err(r));
+            }
+
+            // import：存下来的 CTFM 文件当一次 grab——数据逐字节相同、发法照头里的记、门内指标同 grab
+            var files = recs.Select(x => (object)Path.Combine(dir, (string)O(x, "path"))).ToArray();
+            Dictionary<string, object> im = Rq(D("cmd", "import", "files", files, "dir", Path.Combine(dir, "imp"), "name", "again", "gate_s", Gate, "gates_s", noiseGate));
+            object[] ir = Ok(im) ? (object[])im["records"] : new object[0];
+            Check(Ok(im) && ir.Length == 8 && Enumerable.Range(0, 8).All(k => (string)O(ir[k], "sha256") == (string)O(recs[k], "sha256") && Js.Serialize(O(ir[k], "tx_rx_map")) == Js.Serialize(map))
+                  && (int)im["n_el"] == 16 && N(im["metrics"], "peak_gate") == pg && Same(O(((object[])im["metrics_by_gate"])[1], "noise_rms"), nc)
+                  && File.ReadAllLines(Path.Combine(dir, "imp", Path.ChangeExtension((string)O(ir[0], "path"), ".txt"))).Contains("tx_count=4"),
+                "import CTFM 文件：数据逐字节相同、tx_rx_map = ctfm_group、门内指标同 grab、存的 .txt 照写发法：" + Err(im));
+            Func<string, Func<string, string>, string> variant = (tag, edit) =>
+            {
+                string dst = Path.Combine(dir, "v", tag + ".npy");
+                Directory.CreateDirectory(Path.GetDirectoryName(dst));
+                File.Copy(path, dst);
+                File.WriteAllLines(Path.ChangeExtension(dst, ".txt"), File.ReadAllLines(Path.ChangeExtension(path, ".txt")).Select(edit));
+                return dst;
+            };
+            string vo = Path.Combine(dir, "vo");
+            Dictionary<string, object> e1 = Import(variant("shape", l => l == "tx_count=4" ? "tx_count=3" : l), vo);
+            Check(!Ok(e1) && Err(e1).Contains("angles"), "import：头里的发法（tx_count 3 → 5 次发射）和数据的 4 次对不上 → 拒收：" + Err(e1));
+            Dictionary<string, object> e2r = Import(variant("tcg", l => l == "tcg_on_rf=0" ? "tcg_on_rf=1" : l), vo);
+            Dictionary<string, object> e3r = Import(variant("avg", l => l == "averaging_count=1" ? "averaging_count=4" : l), vo);
+            Check(!Ok(e2r) && Err(e2r).Contains("TCG") && !Ok(e3r) && Err(e3r).Contains("平均") && NoData(vo), "import CTFM：头里记着 TCG 作用在 RF 上 / 做了平均照旧拒收、不留文件");
+
+            // 强制读回 tx_plan 不符：preview、grab 都拒采并点名、不写文件；旧的检查键 ctfm_tx1 不再认
+            Check(Ok(Rq(Scene(checks: D("tx_plan", "mismatch")))), "scene：强制 tx_plan mismatch");
+            Dictionary<string, object> pm = Rq(withPlan), gq = Shot("grab", 22);
+            gq["frames"] = 2; gq["dir"] = Path.Combine(dir, "mm"); gq["name"] = "mm"; gq["tx_plan"] = plan;
+            Dictionary<string, object> gm = Rq(gq);
+            Check(!Ok(pm) && Err(pm).Contains("tx_plan") && !Ok(gm) && Err(gm).Contains("tx_plan") && NoData(Path.Combine(dir, "mm")), "读回 tx_plan 不符：preview、grab 都拒采、点名 tx_plan、不写文件：" + Err(pm));
+            Check(!Ok(Rq(Scene(checks: D("ctfm_tx1", "mismatch")))), "scene：旧的检查键 ctfm_tx1 不再认（换成 tx_plan）");
+        }
+        finally { Rq(Scene()); Clean(dir); }
     }
 
     // 读回检查三态：场景能强制；mismatch 时 preview / grab 拒采并点名、不写文件；unsupported 不拦

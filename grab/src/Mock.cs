@@ -1,6 +1,7 @@
 // --mock：用 bin\undt.dll 当「真机」的可编程合成源。确定性部分（缺陷、底面、晶粒散斑）调 undt_compute_v4 的标定线性幅值模式，
 // 真谱 S(f) 当整链复谱句柄传进去，所以数据和 Python 黄金模型是同一套物理（标定拟合能在 mock 数据上闭环）；
-// 逐帧只加噪声、量化、削波。场景（真谱、材料、试块）可编程：scene 请求或 --scene 文件，不给时用 DefaultScene；
+// 逐帧只加噪声、量化、削波。CTFM（tx_plan 一组同时发、延时 0）= 这组单阵元发射的无噪声行相加（线性叠加），噪声每次发射只加一次（不把带噪的行相加）。
+// 场景（真谱、材料、试块）可编程：scene 请求或 --scene 文件，不给时用 DefaultScene；
 // 场景的 checks（{键: "mismatch"|"unsupported"}）强制读回检查的状态，向导和测试拿它演拒采；shot.mock.frame_time_s 模拟设备出帧的节拍（测取消用）。
 // 场景的 device 模拟设备故障：fail_off（接下来几次关发射失败）、gain_step_db / gain_cycle_delta_db（增益读回量化 / 某个 cycle 不一样）。
 // 关发射的状态机同真机（SdkSource）：关不掉记 offPending，不再开发射，stop / 空闲定时器重试。
@@ -47,6 +48,7 @@ namespace TpacGrab
         long frameNo;
         double lastStart, lastRange = 20e-6;   // 「设备里」现在的窗：同真机，configure 写 0 / 20 µs，之后是最近一次采集的
         double lastGainA = 20, lastGainD;      // 「设备里」现在的增益：同真机，configure 写 20 + 0 dB
+        TxPlan lastTx = new TxPlan();          // 「设备里」现在的发法：同真机，configure 写单阵元全矩阵
         // 发射：同真机，预览之间一直开着，5 s 没人取帧自己关；关不掉（device.fail_off）记 offPending，空闲定时器每秒重试
         readonly object gate = new object();
         readonly Timer idle;
@@ -124,7 +126,7 @@ namespace TpacGrab
             lock (gate) StopLocked();   // 同真机：已经配置过时先关发射再换
             cfg = null;
             cache.Clear();
-            lastStart = 0; lastRange = 20e-6; lastGainA = 20; lastGainD = 0;
+            lastStart = 0; lastRange = 20e-6; lastGainA = 20; lastGainD = 0; lastTx = new TxPlan();
             BuildSpectrum(c);
             cfg = c;
         }
@@ -133,14 +135,18 @@ namespace TpacGrab
         public Dictionary<string, object> Checks()
         {
             if (cfg == null) throw new InvalidOperationException("先 configure");
-            var p = new PwSetup { Elements = cfg.NEl, ElementOffset = cfg.FirstElement, PointFactor = cfg.PointFactor, Start = lastStart, Range = lastRange };
+            var p = new PwSetup
+            {
+                Elements = cfg.NEl, ElementOffset = cfg.FirstElement, PointFactor = cfg.PointFactor, Start = lastStart, Range = lastRange,
+                TxFirst = lastTx.First, TxCount = lastTx.Count, TfmStep = lastTx.Step,
+            };
             int first, last;
             p.GroupRange(0, out first, out last);
             var want = new Dictionary<string, object>
             {
                 { "tgc_off", false }, { "averaging_off", false },
                 { "raw_rf", new Dictionary<string, object> { { "rectification", "csSigned" }, { "compression", "csDecimation" } } },
-                { "ctfm_tx1", new Dictionary<string, object> { { "fmc", true }, { "cycles", p.CycleCount }, { "tx_elements", Enumerable.Range(0, p.CycleCount).Select(c => cfg.FirstElement + c / p.CyclesPerAngle).ToArray() } } },
+                { "tx_plan", Readback.Tx(true, p.CycleCount, 0, p.TxElements(0), new double[p.TxCount]) },
                 { "rx_aperture", new Dictionary<string, object> { { "count", last - first + 1 }, { "first", cfg.FirstElement + first }, { "last", cfg.FirstElement + last }, { "aperture_max", PwSetup.MaxRx } } },
                 { "window", Readback.Window(p.Start, p.Range, p.Points + 1, 2 * p.PointFactor) },
                 { "high_voltage_v", cfg.VoltageV },
@@ -216,11 +222,28 @@ namespace TpacGrab
             }).ToArray();
         }
 
-        // 一个（试块、位置、窗、PRF 倍数）的确定性 FMC 窗内切片（0 dB、耦合 1 下的计数，[接收][发射][采样]）：内核算一次，之后逐帧只加噪声
-        float[] Deterministic(string id, object sp, double x, double y, int i0, int points, double prf)
+        // 一个（试块、位置、窗、PRF 倍数、发法）的确定性 FMC 窗内切片（0 dB、耦合 1 下的计数，[接收][发射][采样]）：内核算一次，之后逐帧只加噪声
+        float[] Deterministic(string id, object sp, double x, double y, int i0, int points, double prf, TxPlan plan)
         {
             string key = string.Join("|", new object[] { id, x, y, cfg.PointFactor, i0, points, prf }.Select(v => Convert.ToString(v, CultureInfo.InvariantCulture)));
             float[] hit;
+            if (!plan.IsDefault)
+            {
+                // 一组同时发、延时 0 = 这组单阵元发射的线性叠加：无噪声的单阵元行相加（单阵元切片照旧缓存，换发法不再调内核）
+                string gk = key + "|tx " + plan;
+                if (cache.TryGetValue(gk, out hit)) return hit;
+                float[] one = Deterministic(id, sp, x, y, i0, points, prf, new TxPlan());
+                int ne = cfg.NEl, shots = plan.Shots(ne);
+                var g = new float[ne * shots * points];
+                Parallel.For(0, ne, rx =>
+                {
+                    for (int a = 0; a < shots; a++)
+                        for (int j = 0, dst = (rx * shots + a) * points; j < plan.Count; j++)
+                            for (int i = 0, src = (rx * ne + plan.FirstOf(a) + j) * points; i < points; i++) g[dst + i] += one[src + i];
+                });
+                if (cache.Count >= 64) cache.Clear();
+                return cache[gk] = g;
+            }
             if (cache.TryGetValue(key, out hit)) return hit;
             object mats = Json.Get(scene, "materials");
             UndtMaterial part = Material(mats, Json.Str(sp, "material"));
@@ -319,10 +342,10 @@ namespace TpacGrab
         void Frames(GrabShot shot, int frames, Action<GrabFrame> sink, string id, object sp, double frameTime)
         {
             double fs = cfg.Fs;
-            int points = (int)Math.Round(shot.Range * fs) + 1, k0 = (int)Math.Round(shot.Start * fs), n = cfg.NEl;
+            int points = (int)Math.Round(shot.Range * fs) + 1, k0 = (int)Math.Round(shot.Start * fs), n = cfg.NEl, shots = shot.Tx.Shots(n);
             int seed = (int)Truth("seed", 1);
-            // 同真机：设置「写进设备」、读回，有 mismatch 不开发射；增益按读回的记、按读回的合成（设备量化后实际用的是它）
-            lastStart = shot.Start; lastRange = shot.Range; lastGainA = shot.GainAnalog; lastGainD = shot.GainDigital;
+            // 同真机：设置（含发法）「写进设备」、读回，有 mismatch 不开发射；增益按读回的记、按读回的合成（设备量化后实际用的是它）
+            lastStart = shot.Start; lastRange = shot.Range; lastGainA = shot.GainAnalog; lastGainD = shot.GainDigital; lastTx = shot.Tx;
             Dictionary<string, object> checks = Checks();
             string bad = Readback.Mismatch(checks);
             if (bad != null) throw new InvalidOperationException("设备读回和设置不符，不开发射：" + bad);
@@ -332,7 +355,7 @@ namespace TpacGrab
             pulsing = true;
             // 可编程的故障：延迟窗对时偏差（只在 start > 0 时）、增益步进误差（每 6 dB 多出这么多）
             int i0 = k0 + (k0 > 0 ? (int)Truth("timing_error_samples", 0) : 0);
-            float[] det = Deterministic(id, sp, Json.Num(shot.Mock, "x_m", 0), Json.Num(shot.Mock, "y_m", 0), i0, points, shot.PrfScale);
+            float[] det = Deterministic(id, sp, Json.Num(shot.Mock, "x_m", 0), Json.Num(shot.Mock, "y_m", 0), i0, points, shot.PrfScale, shot.Tx);
             object mount = Json.Get(shot.Mock, "mount");
             int mh = seed * 7919;
             foreach (char ch in Convert.ToString(mount ?? 0, CultureInfo.InvariantCulture)) mh = mh * 31 + ch;
@@ -353,8 +376,9 @@ namespace TpacGrab
                 var data = new short[det.Length];
                 Parallel.For(0, n, rx =>
                 {
+                    // 噪声按（接收、发射）每行加一次：一组同时发也只有一次接收噪声（单阵元时 shots = n，和原来逐位相同）
                     var rng = new Random(unchecked(seed * 1000003 + (int)no * 8191 + rx));
-                    for (int i = rx * n * points, e = i + n * points; i < e; i += 2)
+                    for (int i = rx * shots * points, e = i + shots * points; i < e; i += 2)
                     {
                         // Box–Muller 一次出两个
                         double u = Math.Sqrt(-2 * Math.Log(1 - rng.NextDouble())) * sigma, a = 2 * Math.PI * rng.NextDouble();
@@ -364,7 +388,7 @@ namespace TpacGrab
                 });
                 sink(new GrabFrame
                 {
-                    N = n, Samples = points, T0 = k0 / fs, Dt = 1 / fs, GainAnalog = ga, GainDigital = gd, GainReadback = gainRead,
+                    N = n, Shots = shots, Tx = shot.Tx, Samples = points, T0 = k0 / fs, Dt = 1 / fs, GainAnalog = ga, GainDigital = gd, GainReadback = gainRead,
                     Data = data, Seq = no, Hardware = "OEMPAmini", Serial = "MOCK", Simulated = true, EffectiveBits = 14, Checks = checks,
                 });
             }

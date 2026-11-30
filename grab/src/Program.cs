@@ -12,25 +12,35 @@
 // 命令（请求里带 address 时先连接、带 probe 时先配置，一次性模式一条命令就能采：grab --json @请求.json）：
 //   connect   {address, hardware="OEMPAmini"} → {hardware, serial, elements, aperture, sdk_version, simulated, max_points, fs_max_hz}
 //   configure {probe:{n_el, pitch, width, f0, bw, elevation=0, first_element=0}, point_factor=1|2, voltage_v?, pulse_width_s?}
-//             → 锁定的参数 {probe, point_factor, fs_hz, voltage_v, pulse_width_s, mode:"ctfm", tx_count:1, rectification:"signed"}。
+//             → 锁定的参数 {probe, point_factor, fs_hz, voltage_v, pulse_width_s, mode:"ctfm", tx_count:1, rectification:"signed"}
+//             （tx_count:1 是 configure 写进设备的默认发法；每条 preview / grab 可以用 tx_plan 换）。
 //             已经配置过时先关发射再换（换 25 MHz 就这样）；失败后算没配置。每个 cycle 要收的阵元数超过设备的 aperture 时报错。
 //   status    → {connected, configured, simulated, hardware, serial, fs_hz, max_points, locked, checks, emission_off_pending}。checks（没配置时 null）：
-//             tgc_off、averaging_off、raw_rf、ctfm_tx1、rx_aperture、window、high_voltage_v、gain 各一个 {state: confirmed|mismatch|unsupported, value, expected,
+//             tgc_off、averaging_off、raw_rf、tx_plan、rx_aperture、window、high_voltage_v、gain 各一个 {state: confirmed|mismatch|unsupported, value, expected,
 //             source: readback|setup_file|mock, note}（见 Readback），逐 cycle 的项查全部 cycle。有 mismatch 时 preview / grab 拒采，error 里点名
 //             （源在开发射前查；这里对每一帧再查一道）。gain：value / expected = {analog_db, digital_db}；各 cycle 读回不同 = mismatch，
 //             都相同但和设的不同（设备量化）= confirmed、记录读回值（preview / grab 回的 gain_analog_db / gain_digital_db 也是它）。
 //             emission_off_pending = 关发射还没确认（见 stop）。
-//   window    {t_s:[起, 止], margin_s=4e-6, point_factor?} → {start_s, range_s, points, fs_hz, fits, suggest_point_factor}。不碰设备，连接前就能用：
+//             tx_plan：每个 cycle 发的阵元 = 这一次发射的组（探头上的绝对号）、发射延时 0（读得回时）；FMC 开着、cycle 数 = 发射次数 × 每次的 cycle 数。
+//             value / expected = {fmc, cycles, cycle, tx_elements, delays_s}，cycle = 第一个不符的 cycle（都符时 0），tx_elements / delays_s 是那个 cycle 的。
+//   window   {t_s:[起, 止], margin_s=4e-6, point_factor?} → {start_s, range_s, points, fs_hz, fits, suggest_point_factor}。不碰设备，连接前就能用：
 //             point_factor 不给时用已配置的，再没有就 1；没连接时按 4095 点。
-//   preview   {gain_analog_db, gain_digital_db=0, start_s, range_s, prf_scale=1, element=n_el/2, gate_s?, gates_s?, mock?}
+//   preview   {gain_analog_db, gain_digital_db=0, start_s, range_s, prf_scale=1, element=n_el/2, tx_plan?, gate_s?, gates_s?, mock?}
 //             → {t0_s, dt_s, full_scale, ascan, element, gain_analog_db, gain_digital_db, gain_readback, peak_gate, clip_gate, clip_any,
 //                rms_gate, peak_gate_by_gate, clip_gate_by_gate, rms_gate_by_gate, seq}（单帧，by_gate 按门的顺序）
+//             tx_plan = {first=0, count=1, step=1}（CTFM，同 PaStudio）：第 a 次发射 = 子孔径里 first + a·step … first + a·step + count − 1 号阵元同时发、延时 0、脉宽同前，
+//             每次都收整个子孔径（> 64 个阵元时同单阵元：每次两个 cycle 各收一半）；发射次数 = (n_el − first − count) // step + 1；count ≤ 64（且不超过设备的 aperture）。
+//             不给 = 单阵元全矩阵，行为和文件同原来。ascan = element 收、组中心离它最近的那次发射（单阵元时 = 自发自收）。
 //   grab      preview 的字段 + {frames=32, dir, name, batch?} → {t0_s, dt_s, full_scale, ascan, element, gain_analog_db, gain_digital_db, gain_readback,
 //             records, metrics, metrics_by_gate, batch}。文件 <name>_<batch>_<NNN>.npy + .txt（batch 不给时生成：时间 + 计数）；先写 .part 再改名，
 //             从不覆盖（同名已有就报错）；半路失败 / 取消时删掉这一批写过的。接不接受这一批由客户端定，不要的它自己删。
+//             .npy 是 PaStudio 布局 (n_rx, n_shots, n_t) int16（axis_order "pastudio"，undt.pastudio 解成 (发射, 接收, 采样)）；.txt 头 rx = n_rx、angles = n_shots、
+//             mode=ctfm、tx_first、tx_count、tfm_step（同 PaStudio）。记录的 tx_rx_map：count > 1 或 step > 1 时 {kind:"ctfm_group", tx_first, tx_count, step}，
+//             否则 {kind:"ctfm_single_element", tx_first}；阵元号都是子孔径里的（探头上的起点在 config.element_offset）。
 //   import    {files:[.npy 路径], dir, name, batch?, element?, gate_s?, gates_s?, gain_analog_db?, gain_digital_db?}
 //             → {t0_s, dt_s, full_scale, ascan, gain_analog_db, gain_digital_db, gain_readback, n_el, records, metrics, metrics_by_gate, batch}：
 //             把已有的 .npy + 同名 .txt 当一次 grab（不碰设备，存法同 grab）。.npy 头逐项查（GrabFile.ReadNpy）；mode 只收 ctfm（ctfm_wedge 等拒收）；
+//             发法按头里的 tx_first / tx_count / tfm_step（没写 = 0 / 1 / 1，同 tx_plan 的规矩），angles 要正好是它的发射次数、rx = 子孔径阵元数；
 //             bit_size 只收线性的 Bits8 / 12 / 16；effective_bits 文件头有就用（1–16 的整数），没有按 bit_size + 型号（同 pastudio.py）；
 //             tcg_on_rf / averaging_count 文件头有且不是 0 / 1 拒收，没有（PaStudio 的 .mat 不记）照收、记成不知道：config.readback 的那项
 //             value = null、state = unsupported、source = file_header_missing（记录的 tcg_on_rf / averaging 是契约必填，照写 false / 1），存的 .txt 也不写这两个键；
@@ -43,13 +53,15 @@
 //   quit      → {bye:true}
 // 门：gate_s（一个）在前、gates_s（[[起, 止], …]）接着；闭区间：第 k 个采样在门里当且仅当 起 ≤ t0 + k·dt ≤ 止。metrics = 第一个门（没给门时整个窗）
 //   + clip_any；metrics_by_gate 每个门一份 {clip_gate, peak_gate, rms_gate, snr_gate_db, frame_corr_min, jitter_samples, noise_rms}（没给门时 []）。
-//   rms_gate = 平均帧门内全部发收对的 RMS（计数）；noise_rms = 帧间差分估的单帧噪声（≥ 2 帧才有，否则 null）。
+//   rms_gate = 平均帧门内全部发收对（全部发射 × 全部接收）的 RMS（计数）；noise_rms = 帧间差分估的单帧噪声（≥ 2 帧才有，否则 null）；
+//   jitter_samples 读每次发射「自发自收」那一道（收发射组正中间的阵元）。
 // 门内指标流式算（只累加和、削波数），≥ 2 帧的帧间相关 / 抖动 / 噪声从已落盘的帧读第二遍；采样范围相同的门只算一份。
 // 记录（契约 v2 record）：tcg_on_rf = 读回值（读不回时是设置文件保证的 false；import 的文件头没记时是不知道，见 import），averaging = {1, none}；来源在 record.config：
 //   {readback:{tcg_on_rf, averaging: {value, state, source}, gain_analog_db, gain_digital_db: {value, source}}, checks（grab：整份读回检查）,
 //    element_offset, hardware, serial, batch, seq, source_*（import）}。
-// 每条 preview / grab 都是新的帧边界：收到请求之前就开始拼的帧不要（同一组设置连着预览时不交出旧帧）；改了设置（增益 / 窗 / PRF）后的第一帧也不要。
-// 强制接触式单阵元全矩阵（CTFM、TxCount = 1）、原始 RF、不开 TGC / DAC、不平均；configure 之后只有增益、窗（start / range）、PRF 倍数能变。
+// 每条 preview / grab 都是新的帧边界：收到请求之前就开始拼的帧不要（同一组设置连着预览时不交出旧帧）；改了设置（增益 / 窗 / PRF / 发法）后
+// 设备序列整份重写、重新读回检查，第一帧也不要。
+// 强制接触式 CTFM（默认单阵元全矩阵，tx_plan 可以一组同时发）、原始 RF、不开 TGC / DAC、不平均；configure 之后只有增益、窗（start / range）、PRF 倍数、发法能变。
 // 真机部分在 bin\TpacGrabSdk.dll（有 ext\tpac\ 或 UNDT_TPAC_SDK 时 build.bat 才编），运行时加载；没有它 --mock 照常能用。
 using System;
 using System.Collections.Concurrent;
@@ -309,7 +321,7 @@ namespace TpacGrab
             if (c.PointFactor != 1 && c.PointFactor != 2) throw new ArgumentException("point_factor 只能是 1（50 MHz）或 2（25 MHz）");
             if (c.VoltageV <= 0 || c.PulseWidthS <= 0) throw new ArgumentException("voltage_v、pulse_width_s 要大于 0");
             // 一个 cycle 收的阵元数（> 64 时分两半收，PwSetup.RxGroup）不能超过设备一次能收的（ApertureCount）
-            int rx = new PwSetup { Elements = c.NEl }.RxGroup, ap = info != null && info.ContainsKey("aperture") ? Convert.ToInt32(info["aperture"], CultureInfo.InvariantCulture) : 0;
+            int rx = new PwSetup { Elements = c.NEl }.RxGroup, ap = Aperture();
             if (ap > 0 && rx > ap) throw new ArgumentException("n_el = " + c.NEl + "：每个 cycle 要收 " + rx + " 个阵元，设备一次最多收 " + ap + " 个（ApertureCount）");
             cfg = null;          // 再配置时：源先关发射；失败了就算没配置，不留半新半旧的参数
             cfgEcho = null;
@@ -323,6 +335,9 @@ namespace TpacGrab
             };
             return new Dictionary<string, object>(cfgEcho);
         }
+
+        // 设备报的 ApertureCount（一次能激发 / 接收的阵元数）；还没连接、没报时 0 = 不查
+        static int Aperture() { return info != null && info.ContainsKey("aperture") ? Convert.ToInt32(info["aperture"], CultureInfo.InvariantCulture) : 0; }
 
         // 一次 grab / import 的批号：请求给了就用（只查是不是合法的文件名片段），不给时生成（时间 + 进程内计数）；不覆盖由 GrabFile.Save 保证
         static string Batch(Dictionary<string, object> q)
@@ -379,8 +394,11 @@ namespace TpacGrab
                     string mode = opt("mode");
                     if (mode != "ctfm")
                         throw new InvalidDataException(fn + "：mode = " + (mode ?? "（没写）") + "，只收接触式单阵元全矩阵（mode = ctfm）" + (mode != null && mode.StartsWith("ctfm") ? "；" + mode + " 不是接触式 CTFM，不能记成接触式数据" : ""));
-                    if (need("dtype") != "int16" || rx != shots || num("tx_first", 0) != 0 || num("tx_count", 1) != 1 || num("tfm_step", 1) != 1 || num("fmc", 1) != 1)
-                        throw new InvalidDataException(fn + "：不是单阵元发射的方阵 FMC（要 int16、rx = angles、tx_first = 0、tx_count = 1、tfm_step = 1、fmc = 1）");
+                    if (need("dtype") != "int16" || num("fmc", 1) != 1) throw new InvalidDataException(fn + "：不是 int16 的全矩阵数据（要 dtype = int16、fmc = 1）");
+                    // 发法照头里的写法（PaStudio 的键），规矩同请求的 tx_plan；数据形状要和它对得上：angles = 发射次数，不能多一次少一次
+                    TxPlan tx = TxPlan.Make(num("tx_first", 0), num("tx_count", 1), num("tfm_step", 1), rx, fn + " 的 tx_first / tx_count / tfm_step");
+                    if (shots != tx.Shots(rx))
+                        throw new InvalidDataException(fn + "：angles = " + shots + "，按 rx = " + rx + "、tx_first = " + tx.First + "、tx_count = " + tx.Count + "、tfm_step = " + tx.Step + " 应该是 " + tx.Shots(rx) + " 次发射");
                     if (num("tcg_on_rf", 0) != 0 || num("averaging_count", 1) != 1) throw new InvalidDataException(fn + "：文件头记着 TCG 作用在 RF 上或做了平均，不是原始 RF");
                     short[] data = GrabFile.ReadNpy(path, rx, shots, ns);
                     string hw = opt("hardware") ?? "", bitSize = opt("bit_size") ?? "Bits16";
@@ -392,7 +410,7 @@ namespace TpacGrab
                     string sa = Gain(h, q, "gain_analog_db", fn, out ga), sd = Gain(h, q, "gain_digital_db", fn, out gd);
                     var f = new GrabFrame
                     {
-                        N = rx, Samples = ns, T0 = double.Parse(need("t0_s"), CultureInfo.InvariantCulture) + num("time_zero_s", 0), Dt = 1 / double.Parse(need("fs_hz"), CultureInfo.InvariantCulture),
+                        N = rx, Shots = shots, Tx = tx, Samples = ns, T0 = double.Parse(need("t0_s"), CultureInfo.InvariantCulture) + num("time_zero_s", 0), Dt = 1 / double.Parse(need("fs_hz"), CultureInfo.InvariantCulture),
                         GainAnalog = ga, GainDigital = gd, Data = data, Hardware = hw, Serial = opt("serial") ?? "", BitSize = bitSize, Seq = (long)num("seq", 0),
                         Simulated = num("simulated", 0) != 0, GainReadback = sa == "file_header" && sd == "file_header", EffectiveBits = bits,
                     };
@@ -448,7 +466,9 @@ namespace TpacGrab
             {
                 GainAnalog = Json.Need(q, "gain_analog_db"), GainDigital = Json.Num(q, "gain_digital_db", 0), Start = Json.Need(q, "start_s"), Range = Json.Need(q, "range_s"),
                 PrfScale = Json.Num(q, "prf_scale", 1), Mock = Json.Get(q, "mock") as Dictionary<string, object>, ReceivedTicks = ticks, Cancelled = cancelled,
+                Tx = TxPlan.Parse(Json.Get(q, "tx_plan"), cfg.NEl),
             };
+            if (Aperture() > 0 && shot.Tx.Count > Aperture()) throw new ArgumentException("tx_plan：一次发 " + shot.Tx.Count + " 个阵元，设备一次最多激发 " + Aperture() + " 个（ApertureCount）");
             if (shot.Start < 0 || !(shot.Range > 0)) throw new ArgumentException("start_s 不能为负，range_s 要大于 0");
             if (!(shot.PrfScale > 0 && shot.PrfScale <= 1)) throw new ArgumentException("prf_scale 要在 (0, 1]（0.5 = PRF 减半）");
             if (Math.Abs(shot.GainAnalog) > 120 || Math.Abs(shot.GainDigital) > 120) throw new ArgumentException("增益超出 ±120 dB");

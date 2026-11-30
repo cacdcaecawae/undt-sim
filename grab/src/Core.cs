@@ -11,7 +11,7 @@ using System.Web.Script.Serialization;
 
 namespace TpacGrab
 {
-    /// <summary>configure 锁定的参数：之后只有增益、窗（start / range）、PRF 倍数能变（换 point_factor 要再发一次 configure）。</summary>
+    /// <summary>configure 锁定的参数：之后只有增益、窗（start / range）、PRF 倍数、发法（tx_plan）能变（换 point_factor 要再发一次 configure）。</summary>
     public sealed class GrabConfig
     {
         public int NEl, FirstElement, PointFactor = 1;
@@ -24,6 +24,7 @@ namespace TpacGrab
     public sealed class GrabShot
     {
         public double GainAnalog, GainDigital, Start, Range, PrfScale = 1;
+        public TxPlan Tx = new TxPlan();
         public Dictionary<string, object> Mock;     // {specimen, x_m, y_m, mount, frame_time_s}：只有 --mock 看
         /// <summary>收到这条请求的时刻（Stopwatch 计数）：在它之前就开始拼的帧是旧帧，不交出去。</summary>
         public long ReceivedTicks;
@@ -32,10 +33,48 @@ namespace TpacGrab
         public void ThrowIfCancelled() { if (Cancelled != null && Cancelled()) throw new OperationCanceledException("已取消"); }
     }
 
-    /// <summary>一帧 FMC：Data 按 [接收][发射][采样]（C 顺序，PaStudio 的布局）。</summary>
+    /// <summary>
+    /// 发法（preview / grab 的 tx_plan，import 读文件头的 tx_first / tx_count / tfm_step，同 PaStudio 的 CTFM）：第 a 次发射 = 子孔径里
+    /// First + a·Step … First + a·Step + Count − 1 号阵元同时发（延时 0），每次都收整个子孔径；Shots = (n_el − First − Count) / Step + 1。默认 {0, 1, 1} = 单阵元全矩阵。
+    /// </summary>
+    public sealed class TxPlan
+    {
+        public int First, Count = 1, Step = 1;
+        public bool IsDefault { get { return First == 0 && Count == 1 && Step == 1; } }
+        public int Shots(int nEl) { return (nEl - First - Count) / Step + 1; }
+        public int FirstOf(int a) { return First + a * Step; }
+        /// <summary>第 a 次发射当「自发自收」用的接收阵元：发射组正中间那个（单阵元时就是它自己，抖动照旧读对角线）。</summary>
+        public int Self(int a) { return FirstOf(a) + (Count - 1) / 2; }
+        /// <summary>接收阵元 el 的 A 扫取哪次发射：组中心离 el 最近的那次（单阵元时就是第 el 次）。</summary>
+        public int ShotOf(int el, int shots) { return Math.Max(0, Math.Min(shots - 1, (int)Math.Round((el - First - (Count - 1) / 2.0) / Step))); }
+        public bool Same(TxPlan o) { return o.First == First && o.Count == Count && o.Step == Step; }
+        public override string ToString() { return First + "," + Count + "," + Step; }
+
+        /// <summary>整数、First ≥ 0、Count 1–64（设备一次最多激发 64 个）、Step ≥ 1、组不出 nEl 个阵元的子孔径；不合格抛 ArgumentException（what 开头）。</summary>
+        public static TxPlan Make(double first, double count, double step, int nEl, string what)
+        {
+            Func<double, bool> whole = v => v == Math.Floor(v) && Math.Abs(v) < 1e6;
+            if (!whole(first) || !whole(count) || !whole(step) || first < 0 || count < 1 || count > PwSetup.MaxTx || step < 1 || first + count > nEl)
+                throw new ArgumentException(string.Format(CultureInfo.InvariantCulture, "{0}：first = {1}、count = {2}、step = {3}，要整数、first ≥ 0、count 1–{4}（设备一次最多激发 {4} 个）、step ≥ 1、first + count ≤ {5}（子孔径的阵元数）",
+                    what, first, count, step, PwSetup.MaxTx, nEl));
+            return new TxPlan { First = (int)first, Count = (int)count, Step = (int)step };
+        }
+
+        /// <summary>请求里的 tx_plan：没给 = 单阵元全矩阵；只认 first / count / step 三个键（写错的键不悄悄当默认）。</summary>
+        public static TxPlan Parse(object v, int nEl)
+        {
+            if (v == null) return new TxPlan();
+            var d = v as Dictionary<string, object>;
+            if (d == null || d.Keys.Any(k => k != "first" && k != "count" && k != "step")) throw new ArgumentException("tx_plan 要是 {first, count, step}（都可省，默认 0 / 1 / 1）");
+            return Make(Json.Num(d, "first", 0), Json.Num(d, "count", 1), Json.Num(d, "step", 1), nEl, "tx_plan");
+        }
+    }
+
+    /// <summary>一帧 FMC：Data 按 [接收][发射][采样]（C 顺序，PaStudio 的布局）：N 个接收阵元（整个子孔径）× Shots 次发射（Tx 的发法）。</summary>
     public sealed class GrabFrame
     {
-        public int N, Samples;
+        public int N, Shots, Samples;
+        public TxPlan Tx = new TxPlan();
         public double T0, Dt, GainAnalog, GainDigital;
         public short[] Data;
         public long Seq;
@@ -45,7 +84,7 @@ namespace TpacGrab
         /// <summary>采这一帧时那份设置的读回检查（Readback.Item 的表）：有 mismatch 的帧不进统计、不落盘。</summary>
         public Dictionary<string, object> Checks;
         public double FullScale { get { return 1 << (EffectiveBits - 1); } }
-        public int Index(int tx, int rx, int i) { return (rx * N + tx) * Samples + i; }
+        public int Index(int tx, int rx, int i) { return (rx * Shots + tx) * Samples + i; }
     }
 
     /// <summary>采集源：--mock（undt.dll 合成）或真机（bin\TpacGrabSdk.dll，运行时加载）。</summary>
@@ -71,7 +110,7 @@ namespace TpacGrab
     /// </summary>
     public static class Readback
     {
-        public static readonly string[] Keys = { "tgc_off", "averaging_off", "raw_rf", "ctfm_tx1", "rx_aperture", "window", "high_voltage_v", "gain" };
+        public static readonly string[] Keys = { "tgc_off", "averaging_off", "raw_rf", "tx_plan", "rx_aperture", "window", "high_voltage_v", "gain" };
         public static readonly string[] States = { "confirmed", "mismatch", "unsupported" };
 
         public static Dictionary<string, object> Item(string state, object value, object expected, string source, string note)
@@ -107,6 +146,12 @@ namespace TpacGrab
         public static IOException OffUnconfirmed(Exception e)
         {
             return new IOException("关发射没确认（" + e.GetBaseException().Message + "）：发射可能还开着，确认关掉之前不开发射；发 stop 重试（空闲时每秒也自动重试），一直不行就断开设备、断高压", e);
+        }
+
+        /// <summary>tx_plan 项的值：FMC 开关、cycle 数、第 cycle 个 cycle（不符时是第一个不符的）发的阵元（探头上的绝对号）和各自的发射延时（读不回为 null）。</summary>
+        public static Dictionary<string, object> Tx(object fmc, object cycles, int cycle, object elements, object delays)
+        {
+            return new Dictionary<string, object> { { "fmc", fmc }, { "cycles", cycles }, { "cycle", cycle }, { "tx_elements", elements }, { "delays_s", delays } };
         }
 
         /// <summary>window 项的值：A 扫起点、范围、点数（含两头）、设备的 PointFactor（= 2 × point_factor）。</summary>
@@ -249,14 +294,14 @@ namespace TpacGrab
         readonly int element;
         int[] k0, k1;                        // 每个门的采样范围，闭区间 [k0, k1]
         int[] of;                            // 第 g 个门用第 of[g] 份统计（采样范围和前面的门相同时指向那一个）
-        double[][] sum;                      // 每份：门内各点（[发收对][门内采样]）逐帧累加；算指标时就地除成平均帧
+        double[][] sum;                      // 每份：门内各点（[发收对][门内采样]，发收对 = 全部接收 × 全部发射）逐帧累加；算指标时就地除成平均帧
         long[] clip;
         Dictionary<string, object>[] res;
         readonly List<string> files = new List<string>();   // 每帧落盘的 .npy：第二遍从这里读
-        int n, samples, frames;
+        int n, shots, samples, frames;       // n 个接收 × shots 次发射
         double fullScale;
         long clipAny, total;
-        double[] self;                       // element 自发自收那一道，逐帧累加（整个窗）
+        double[] self;                       // element 收、离它最近的那次发射（单阵元时 = 自发自收）那一道，逐帧累加（整个窗）
         public GrabFrame First;
 
         public GateStats(double[][] gates, int element) { this.gates = gates; this.element = element; }
@@ -267,7 +312,7 @@ namespace TpacGrab
             if (First == null)
             {
                 First = f;
-                n = f.N; samples = f.Samples; fullScale = f.FullScale;
+                n = f.N; shots = f.Shots; samples = f.Samples; fullScale = f.FullScale;
                 int g = gates == null ? 1 : gates.Length;
                 k0 = new int[g]; k1 = new int[g]; of = new int[g]; sum = new double[g][]; clip = new long[g];
                 for (int i = 0; i < g; i++)
@@ -282,13 +327,13 @@ namespace TpacGrab
                     }
                     of[i] = i;
                     for (int j = 0; j < i; j++) if (k0[j] == k0[i] && k1[j] == k1[i]) { of[i] = j; break; }
-                    if (of[i] == i) sum[i] = new double[n * n * (k1[i] - k0[i] + 1)];
+                    if (of[i] == i) sum[i] = new double[n * shots * (k1[i] - k0[i] + 1)];
                 }
                 self = new double[samples];
             }
-            else if (f.N != n || f.Samples != samples || f.T0 != First.T0 || f.Dt != First.Dt || f.GainAnalog != First.GainAnalog || f.GainDigital != First.GainDigital)
-                throw new InvalidOperationException("帧的形状、采集窗或增益中途变了（一次 grab / import 的帧要同一组设置）");
-            int pairs = n * n;
+            else if (f.N != n || f.Shots != shots || !f.Tx.Same(First.Tx) || f.Samples != samples || f.T0 != First.T0 || f.Dt != First.Dt || f.GainAnalog != First.GainAnalog || f.GainDigital != First.GainDigital)
+                throw new InvalidOperationException("帧的形状、发法、采集窗或增益中途变了（一次 grab / import 的帧要同一组设置）");
+            int pairs = n * shots;
             double lim = 0.98 * fullScale;
             short[] d = f.Data;
             for (int g = 0; g < k0.Length; g++)
@@ -303,7 +348,7 @@ namespace TpacGrab
             }
             for (int i = 0; i < d.Length; i++) if (Math.Abs((int)d[i]) >= lim) clipAny++;
             total += d.Length;
-            int e0 = f.Index(element, element, 0);
+            int e0 = f.Index(f.Tx.ShotOf(element, shots), element, 0);
             for (int i = 0; i < samples; i++) self[i] += d[e0 + i];
             files.Add(file);
             frames++;
@@ -356,23 +401,23 @@ namespace TpacGrab
                 foreach (string file in files)
                 {
                     if (file == null) throw new InvalidOperationException("多帧的统计要从落盘的帧读第二遍，这一帧没有落盘");
-                    short[] d = GrabFile.ReadNpy(file, n, n, samples);
+                    short[] d = GrabFile.ReadNpy(file, n, shots, samples);
                     for (int g = 0; g < G; g++)
                     {
                         if (of[g] != g) continue;
                         double[] mean = sum[g];
                         int nw = k1[g] - k0[g] + 1, a = k0[g];
                         double sm = 0, sq = 0, e2 = dd[g];
-                        for (int p = 0, i = 0; p < n * n; p++)
+                        for (int p = 0, i = 0; p < n * shots; p++)
                             for (int k = 0, o = p * samples + a; k < nw; k++, i++) { short v = d[o + k]; double e = v - mean[i]; e2 += e * e; sm += v * mean[i]; sq += (double)v * v; }
                         dd[g] = e2;
                         corr[g] = Math.Min(corr[g], sm / Math.Sqrt(Math.Max(sq * mm[g], 1e-300)));
-                        // 抖动：自发自收各道与平均帧的互相关，滞后 −3 … 3 采样里的峰，抛物线细化
+                        // 抖动：每次发射「自发自收」那一道（收的是发射组正中间的阵元，单阵元时就是对角线、顺序同原来）与平均帧的互相关，滞后 −3 … 3 采样里的峰，抛物线细化
                         var c = new double[7];
                         for (int L = -3; L <= 3; L++)
-                            for (int e = 0; e < n; e++)
+                            for (int e = 0; e < shots; e++)
                             {
-                                int o = (e * n + e) * nw, so = (e * n + e) * samples + a;
+                                int pe = First.Tx.Self(e) * shots + e, o = pe * nw, so = pe * samples + a;
                                 for (int i = Math.Max(0, -L); i < Math.Min(nw, nw - L); i++) c[L + 3] += d[so + i + L] * mean[o + i];
                             }
                         int b = Array.IndexOf(c, c.Max());
@@ -414,13 +459,14 @@ namespace TpacGrab
             var s = new StringBuilder();
             s.Append("# FMC 数据，TpacGrab 写（格式同 PaStudio PwFile）。数组按 C 顺序 [接收阵元][发射][采样]，小端\r\n");
             s.Append("data=" + file + "\r\ndtype=int16\r\n");
-            s.Append("rx=" + d.N + "\r\nangles=" + d.N + "\r\nsamples=" + d.Samples + "\r\n");
+            s.Append("rx=" + d.N + "\r\nangles=" + d.Shots + "\r\nsamples=" + d.Samples + "\r\n");
             s.Append("fs_hz=" + Inv(fs) + "\r\nt0_s=" + Inv(d.T0) + "\r\ndt_s=" + Inv(d.Dt) + "\r\n");
             s.Append("bit_size=" + d.BitSize + "\r\nfmc=1\r\nseq=" + d.Seq + "\r\n");
             s.Append("time=" + DateTime.Now.ToString("yyyy-MM-ddTHH:mm:ss", CultureInfo.InvariantCulture) + "\r\n");
             s.Append("hardware=" + d.Hardware + "\r\nserial=" + d.Serial + "\r\nsimulated=" + (d.Simulated ? 1 : 0) + "\r\n");
-            // 子孔径：文件里只有这 n × n，阵元从 0 编号（tx_first=0，pastudio.py 现有读法直接能读）；探头上的起始阵元另记在 element_offset
-            s.Append("pitch_m=" + Inv(cfg.Pitch) + "\r\ntx_first=0\r\ntx_count=1\r\ntime_zero_s=0\r\nmode=ctfm\r\ntfm_step=1\r\n");
+            // 子孔径：文件里只有这 n 个接收阵元，阵元从 0 编号；探头上的起始阵元另记在 element_offset。
+            // 发法的键同 PaStudio：「发射」维第 a 次从 tx_first + a·tfm_step 号起（子孔径里的号）连发 tx_count 个；单阵元全矩阵写 0 / 1 / 1（同原来，pastudio.py 现有读法直接能读）
+            s.Append("pitch_m=" + Inv(cfg.Pitch) + "\r\ntx_first=" + d.Tx.First + "\r\ntx_count=" + d.Tx.Count + "\r\ntime_zero_s=0\r\nmode=ctfm\r\ntfm_step=" + d.Tx.Step + "\r\n");
             s.Append("gain_analog_db=" + Inv(d.GainAnalog) + "\r\ngain_digital_db=" + Inv(d.GainDigital) + "\r\nelement_offset=" + cfg.FirstElement + "\r\n");
             // 以下是后加的键（pastudio.py 不用、不冲突）：有效位数、批次、读回来源——再 import 时原样带回记录。
             // tcg_on_rf、averaging_count 只在知道时写（import 的源文件没记时 value 是 null）：不把「不知道」写成「关 / 1」
@@ -462,7 +508,10 @@ namespace TpacGrab
                 { "path", file }, { "sha256", sha }, { "format", "pastudio_npy" }, { "format_version", 1 }, { "frames", new[] { 0, 0 } },
                 { "encoding", new Dictionary<string, object> { { "dtype", "int16" }, { "effective_bits", d.EffectiveBits } } },
                 { "axis_order", "pastudio" },
-                { "tx_rx_map", new Dictionary<string, object> { { "kind", "ctfm_single_element" }, { "tx_first", 0 } } },
+                // 一组同时发 / 跳着发 = ctfm_group；每次一个阵元、挨个发 = 原来的 ctfm_single_element（tx_first 默认 0）
+                { "tx_rx_map", d.Tx.Count > 1 || d.Tx.Step > 1
+                    ? new Dictionary<string, object> { { "kind", "ctfm_group" }, { "tx_first", d.Tx.First }, { "tx_count", d.Tx.Count }, { "step", d.Tx.Step } }
+                    : new Dictionary<string, object> { { "kind", "ctfm_single_element" }, { "tx_first", d.Tx.First } } },
                 { "fs_hz", fs }, { "t_first_sample_s", d.T0 },
                 { "gain_analog_db", gain(d.GainAnalog) }, { "gain_digital_db", gain(d.GainDigital) },
                 // 契约要布尔：不知道时（import 的源文件没记）也写 false，config.readback.tcg_on_rf 写明 value = null、source = file_header_missing
@@ -476,7 +525,7 @@ namespace TpacGrab
         // 同 PwFile.Npy：NumPy 1.0 头，连同魔数对齐到 64 字节。CreateNew：临时名也不覆盖
         static void Npy(GrabFrame d, string path)
         {
-            string dict = "{'descr': '<i2', 'fortran_order': False, 'shape': (" + d.N + ", " + d.N + ", " + d.Samples + "), }";
+            string dict = "{'descr': '<i2', 'fortran_order': False, 'shape': (" + d.N + ", " + d.Shots + ", " + d.Samples + "), }";
             int len = 10 + dict.Length + 1;
             dict = dict.PadRight(dict.Length + (64 - len % 64) % 64) + "\n";
             using (var f = new FileStream(path, FileMode.CreateNew))
