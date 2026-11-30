@@ -2523,6 +2523,18 @@ class UiSmokeTest
         cs.Elements = 16; cs.Pitch = 0.6e-3;
         double te50 = 2 * 50e-3 / 5900, cov16 = cs.Coverage(50, false, te50, new[] { te50 - 1.5e-6, te50 + 2.5e-6 });
         Check(cov128 < 0.6 && cov16 == 1, "门盖住的收发对：128 阵元 25 mm 深 " + cov128.ToString("P0") + "、16 阵元 50 mm 深 " + cov16.ToString("P0"));
+        // 底面 / 台阶面按两平面镜像（GPT 审查 2026-11-30）：F13 Φ50 × 45 配 64 阵元 0.6 mm → 0.14 µs（按点算 1.00 µs）；CTFM 的覆盖率按发法遍历：
+        // 64 阵元 0.8 mm、25 mm 深的孔、一组 1 个间隔 32 → 79.69 %（全矩阵 91.99 %；Python 独立算的同样两个数）
+        var cpl = new CalibSession { Elements = 64, Pitch = 0.6e-3, Cl = 5900 };
+        double sdPlane = cpl.SideDelay(45, 25, 0, true) * 1e6, sdPoint = cpl.SideDelay(45, 25) * 1e6;
+        cpl.Pitch = 0.8e-3;
+        double covFull = cpl.Coverage(25, false, te25, new[] { te25 - 1.5e-6, te25 + 2.5e-6 }), covCtfm = cpl.Coverage(25, false, te25, new[] { te25 - 1.5e-6, te25 + 2.5e-6 }, 1, 32);
+        Check(Math.Abs(sdPlane - 0.140) < 0.002 && Math.Abs(sdPoint - 1.00) < 0.01 && Math.Abs(covFull - 0.9199) < 0.0005 && Math.Abs(covCtfm - 0.7969) < 0.0005,
+            "底面的侧壁护栏线按两平面镜像 " + sdPlane.ToString("F3") + " µs（按点 " + sdPoint.ToString("F2") + "）；CTFM 门覆盖率 " + covCtfm.ToString("P2") + "（全矩阵 " + covFull.ToString("P2") + "）");
+        // 导入噪底：从 2.5 µs 起要有完整的 2 µs，装不下不收（以前 0–3 µs 的文件把门退到 1–3 µs、压在主声脉冲上，还先换掉了上一组，GPT 审查 2026-11-30）
+        double[] q0 = CalibWizard.ImportNoiseGate(0, 10.5e-6), q1 = CalibWizard.ImportNoiseGate(0, 3e-6), q2 = CalibWizard.ImportNoiseGate(5e-6, 9e-6), q3 = CalibWizard.ImportNoiseGate(5e-6, 6e-6);
+        Check(q0 != null && q0[0] == 2.5e-6 && Math.Abs(q0[1] - 4.5e-6) < 1e-15 && q1 == null && q2 != null && q2[0] == 5e-6 && q3 == null,
+            "导入噪底门：0–10.5 µs 取 2.5–4.5、0–3 µs 不收、5–9 µs 从窗头取 2 µs、5–6 µs 不收");
         // 合成 A 扫纵轴按这次对准见过的最大峰、只涨不缩（挪探头找最大回波时看得出变小，GPT 审查 #8）；换对准（Clear）重来
         var sc = new WizardScope();
         sc.Set(new[] { 0, 1000, 0 }, 0, 1e-8, 8192, true); sc.Set(new[] { 0, 500, 0 }, 0, 1e-8, 8192, true);
@@ -2647,6 +2659,10 @@ class UiSmokeTest
             {
                 double tq = w.S.Time(w.QcPicked.Height) / 0.997;
                 Check(w.CurrentGate[0] < tq && tq < w.CurrentGate[1], "体检门框在体检样件「" + w.qcPick.Item(0) + "」的底波（" + (tq * 1e6).ToString("F1") + " µs）上");
+                // 实时预览来了一帧、门里回波没了（挪了探头、耦合掉了）：到时灯不能还按对准时的峰亮绿，跟着峰画的护栏线撤掉（GPT 审查 2026-11-30）
+                object[] zeros = Enumerable.Repeat((object)0, w.Scope.Trace.Length).ToArray();
+                w.Show(new System.Collections.Generic.Dictionary<string, object> { { "t0_s", w.Scope.T0 }, { "dt_s", w.Scope.Dt }, { "full_scale", 8192.0 }, { "ascan", zeros }, { "ascan_sum", zeros } });
+                Check(w.LArrive.Text.StartsWith("到时待确认") && w.LArrive.State == 2 && double.IsNaN(w.Scope.Guard), "实时预览里回波没了：到时灯「到时待确认」、护栏线撤掉：" + w.LArrive.Text);
             }
             await Step(w.CheckTiming, "延迟窗对时");
             await Step(w.CheckNoise, "噪底");
@@ -2782,6 +2798,8 @@ class UiSmokeTest
                         Check(len() < 1200 && w.winInfo.Text.Contains("按试块建议"), "「按试块建议」恢复：" + len() + " 点");
                     }
                     await Step(w.GrabPlane, w.S.Blocks[k].Id + " 台阶面 / 底波");
+                    if (files != null && k == 0 && m == 0)
+                        Check(w.Scope.Trace != null && !double.IsNaN(w.Scope.GateFrom), "导入第 ② 步：采完照样画着这次的 A 扫和门（以前采完刷新当成换了块、清屏，GPT 审查 2026-11-30）");
                     if (files == null && k == 0 && m == 0)
                         Check(w.Scope.Caption.Contains("台阶面") && !w.Scope.Caption.Contains("平底孔"), "采完台阶面 / 底波：标题还说屏上这一帧（台阶面），不改回平底孔（GPT 审查 #4）：" + w.Scope.Caption);
                 }
@@ -3064,11 +3082,22 @@ class UiSmokeTest
             Shot(w, Path.Combine(bin, "ui_calib_narrow.png"));
             w.Go(2);
             for (int t = 0; t < 100 && w.Busy; t++) await Task.Delay(30);
-            // #13 侧壁太近：最早侧壁波离底波不到一个脉冲 → 这个位置不能定量，不登记，也不硬留一段门放行
+            // #13 侧壁太近（直径 4 mm：侧壁距 2 mm）：孔——最早侧壁波离回波不到一个脉冲，这个位置不能定量，不登记，也不硬留一段门放行；
+            // 底面——两平面镜像的侧壁波躲不开，不拦，门留一个脉冲（收到护栏线就切进回波），对准时橙字说幅值混着侧壁波（GPT 审查 2026-11-30）
             w.Batch.Selected = 1;
-            w.tgtSide.Text = "4"; w.tgtSide.Commit();   // 直径 4 mm：侧壁距 2 mm
-            Check(!await w.Do(w.GrabTargetBackwall) && w.LastError.Contains("不能用于定量") && w.S.Count("tgt-bw") == 0, "#13 侧壁距 2 mm：门里装不下一个脉冲，报「不能用于定量」、不登记：" + w.LastError.Split('\n')[0]);
+            w.tgtSide.Text = "4"; w.tgtSide.Commit();
+            for (int t = 0; t < 400 && w.Busy; t++) await Task.Delay(30);   // 改了尺寸自动重新对准：等它做完
+            double pulse = 1 / (w.S.Bw * w.S.F0);
+            Check(await w.Do(w.GrabTargetBackwall) && w.S.Count("tgt-bw") == 1 && w.CurrentGate[1] - w.CurrentGate[0] >= 1.5e-6 + pulse - 1e-9,
+                "#13 底面侧壁距 2 mm：不拦、照样采，门至少留一个脉冲：" + w.Status.Text);
+            w.holdDia.Text = "2"; w.holdDia.Commit();
+            w.Go(3);
+            for (int t = 0; t < 400 && w.Busy; t++) await Task.Delay(30);
+            int hold0 = w.S.Count("hold");
+            Check(!await w.Do(w.GrabHoldout) && w.LastError.Contains("不能用于定量") && w.S.Count("hold") == hold0, "#13 留出孔侧壁距 2 mm：门里装不下一个脉冲，报「不能用于定量」、不登记：" + w.LastError.Split('\n')[0]);
+            w.Go(2);
             w.tgtSide.Text = "80"; w.tgtSide.Commit();
+            for (int t = 0; t < 400 && w.Busy; t++) await Task.Delay(30);
             w.bgFrames.Value = 400;                                 // 一组 400 帧：够关窗时还在采
             Task<bool> longGrab = w.Do(w.GrabBackground);
             for (int t = 0; t < 100 && !w.Busy; t++) await Task.Delay(20);
