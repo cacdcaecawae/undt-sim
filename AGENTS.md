@@ -35,6 +35,27 @@
 - PowerShell 5.1 链式命令用 `;`，不用 `&&`。PowerShell 里 `cmd /c` 不继承当前目录，调 `.bat` 写全路径。
 - 中文路径：Git Bash 的 `cmd //c` 传中文路径会乱，调批处理用 PowerShell。
 
+### 真机远程测试（`ssh td-test-2`）
+- **环境**：已配免密 SSH 别名 `td-test-2`（Windows 10，默认 `cmd.exe`，用户 `admin`，SFTP / SCP 根目录 `C:\Users\admin`）。连着真实 TPAC 设备：`hardware = OEMPAmini`、`address = 192.168.1.11:5001`（`SystemType = 64:128`，FMC 上限 4095 点）。远程无 VS / Git / Python，只有 .NET 4.8 运行时，因此**本地编好再上传二进制**。
+- **SDK 路径**：
+  - 本地编译 `TpacGrabSdk.dll`：设 `UNDT_TPAC_SDK=F:\我的工作\TPAC\software\bin\sdk`（或整目录拷到 `ext\tpac\`，必须含 `factory\`，不入库）后跑 `build.bat grab`（或 `build.bat`），才会同时产出 `bin\TpacGrab.exe` 与 `bin\TpacGrabSdk.dll`。
+  - 远程运行真机：只读引用远程已有的 `UNDT_TPAC_SDK=C:\Users\admin\Desktop\PaStudio\bin\sdk`（含 `csDriverOEMPA*.dll` 与 `factory\`），不用每次传 SDK。
+- **上传与调用**（只写远程独立目录 `C:\Users\admin\undt-sim-test\`，不动桌面 `PaStudio` 或 `C:\TPAC*`）：
+  - 建目录并上传采集程序（测桌面端再带上 `bin\UndtSim.exe`、`bin\undt.dll`）：
+    `ssh td-test-2 "if not exist C:\Users\admin\undt-sim-test\bin mkdir C:\Users\admin\undt-sim-test\bin"`
+    `scp bin\TpacGrab.exe bin\TpacGrabSdk.dll td-test-2:undt-sim-test/bin/`
+  - 单条命令：上传 `req.json`，跑一次性模式（请求里带 `address` 先连接、带 `probe` 先配置，一条就能读回 / 采）；注意 `cmd.exe` 下 `set` 与 `&&` 之间**不能留空格**（否则变量值多出尾随空格）：
+    `ssh td-test-2 "set UNDT_TPAC_SDK=C:\Users\admin\Desktop\PaStudio\bin\sdk&& C:\Users\admin\undt-sim-test\bin\TpacGrab.exe status --json @C:\Users\admin\undt-sim-test\req.json"`
+  - 一个会话里依次走 `connect → configure → status → preview/grab → stop → quit`：上传 `grab\session.ps1` 和每行一个请求的 `req.jsonl`，它一行请求等一行回、每条记耗时，结束时关 stdin（TpacGrab 关发射、读回确认后退出）：
+    `ssh td-test-2 "set UNDT_TPAC_SDK=C:\Users\admin\Desktop\PaStudio\bin\sdk&& cd /d C:\Users\admin\undt-sim-test&& powershell -NoProfile -ExecutionPolicy Bypass -File session.ps1 -Requests req.jsonl"`（`-Mock` 走模拟设备，不碰真机）。
+    **不要**把请求文件整个管道进 `serve`：读线程一下子读完，末尾的 `quit` / EOF 把还排着的全部取消（2026-11-30 实测只做了 `connect`）。
+  - 本机发远程命令用 Git Bash 的 `ssh`：PowerShell 5.1 传参数时吃掉内层引号，远程 `cmd.exe` 就把 `|`、`&` 当成自己的。
+  - 拉回采集结果或日志：`scp -r td-test-2:undt-sim-test/out/ <本地目录>`。
+- **真机安全与独占规矩**：
+  - **单连接独占**：OEMPA 同一时间只接一个 TCP 连接；调用前先确认 `td-test-2` 没有残留 `TpacGrab` / `PaStudio` / `PhasedScan` 进程，否则 `connect` 会拒连或卡住。
+  - **先读回、测完必关发射**：首次联调先走不开发射的 `connect → configure → status → quit`，逐项核对 `grab\sdk\SdkSource.cs` 文件头列出的待验证项；凡涉及 `preview` / `grab` 必须发 `stop` 并确认 `emission_off_pending == false` 后再 `quit`，不得把采集留在后台无人值守。
+  - 仅在文档和脚本里使用 SSH 别名 `td-test-2`，不把隧道端口、账号密码或私钥路径写进仓库。
+
 ## 3. 物理与代码铁律
 
 1. **坐标**：x 沿工件上表面向右；z 垂直向下为正；上表面 z = 0，底面 z = T，楔块在 z < 0；阵元长度（出平面）方向为 y。
@@ -133,7 +154,9 @@
   （同 PaStudio 的 A 扫起点 / 范围；点「应用」或回车才生效，边打边生效时先改起点窗会短暂盖不住门、被退回；框里和正在用的窗不一样时橙字「已改，未应用」、「应用」变橙；
   框只在窗本身变了（对准、应用、按试块建议）时重写，实时预览每来一帧都重写会把打了一半的数盖掉；改了没应用就点别的动作 = 先按框里的数应用，不合格这次不做、红字说原因；
   落在采样格上、不超过设备一条 A 扫的点数、要盖住门；按回波记，下一次耦合、重采照用，「按试块建议」恢复；应用了实时预览下一帧就按新窗采），A 扫画整个窗；噪底、母材背景框的窗按区域算、不在这里改。
-  不满窗：td-test-2 上 128 阵元满窗（4095 点）一帧 134 MB，实时 A 扫 3–5 s 才刷一次、一次采集约 20 s（传帧 2.7 s，其余是下发设置、逐 cycle 读回、扔帧、写盘，没拆开量），用户的 PaStudio 开 20 µs 很顺；多录的点本来就不进计算。
+  不满窗：td-test-2 上 128 阵元满窗（4095 点）一帧 134 MB，设备按吞吐（约 50 MB/s）把 cycle 时隙拉到 10.48 ms、256 个 cycle 一帧 2.7 s（20 µs 窗 2.56 ms、0.66 s），用户的 PaStudio 开 20 µs 很顺；多录的点本来就不进计算。
+  2026-11-30 用 `grab\session.ps1` 实测：设置没变时 preview 满窗 5.4–5.9 s、20 µs 1.3–1.5 s（约两帧：等下一个完整帧）；改了增益或窗的第一次 16–22 s，其中逐 cycle 整份读回约 12.3 s（单发一条 `status` 就是 12.3 s），
+  其余 2.6–3.7 s 是写设置、扔第一帧（推算）；grab 设置没变 5.4 s（满窗 1 帧）、变了 17.8 s（20 µs 3 帧）；`configure` 14.8 s；PaStudio 刚放开时 `connect` 123 s。
   动作进行中状态条写「在做什么 … N s」走秒，做完写结果；一次采集请求的开销第一次采完按实测记，底栏的按住时间加上它（没采过写「≥」）。
   连采默认帧数：噪底 8（8 和 32 帧差 ≤ 0.1 %；8 是帧间独立性检查到 lag 4 的最少帧数）、母材每处 16（晶粒比单帧噪声弱 ≤ 12 dB 时 8 帧就和 32 帧一样，弱 24 dB 时 8 帧有 10–30 % 掉成 below_detection、16 帧全认出）、留出缺陷第一次 8（公式估：孔比单帧噪声高 20 dB 时剩约 0.22 dB，没模拟）；合成数据实测，现场晶粒很弱时可以加帧。底栏写这一步约多少数据、最长按住多久、数据盘剩多少，采之前再查一次盘够不够。
   认回波：对准孔、台阶面之前先低增益看一眼这块自己的底面（窗里最强），定到时比例 = 实测 / 手册声速预测，按「预测 × 比例 ± 0.5 %（至少 3 个脉冲长）」找峰——F13-380 的孔底、沉孔底、底面只差 4 % / 1.3 %，
