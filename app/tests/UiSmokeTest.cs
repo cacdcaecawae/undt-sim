@@ -2361,6 +2361,16 @@ class UiSmokeTest
             int sug = mm != null && mm.Success ? int.Parse(mm.Groups[1].Value) : 0;
             cw.S.Elements = sug > 0 ? sug : 128;
             Check(sug >= 8 && sug < 128 && cw.ApertureAdvice() == null && cw.apertureNote.Text == adv, "128 阵元 0.8 mm 对 Φ50 的 F13 太宽：第 ① 步就提示，建议中间 " + sug + " 个（按它算放得下）：" + adv);
+            // 量衰减的底面和侧壁波分不开（GPT 审查 2026-11-30）：td-test-2 那根 Φ160 × 420 当目标件（不同批）、128 阵元 0.8 mm、2.25 MHz 70 % →
+            // 橙字「要量准衰减用中间 80 个」（几何：a ≤ 31.8 mm），按它算分得开；导入的名义门照样留声速容差：声速慢 0.86 %（5850 / 5900）的底波还在门里
+            cw.S.Elements = 128; cw.S.F0 = 2.25e6; cw.S.Bw = 0.7; cw.S.SameBatch = false; cw.S.TargetT = 420; cw.S.TargetSide = 80;
+            string padv = cw.PlaneAdvice();
+            var pm = padv == null ? null : System.Text.RegularExpressions.Regex.Match(padv, "用中间 (\\d+) 个阵元");
+            int psug = pm != null && pm.Success ? int.Parse(pm.Groups[1].Value) : 0;
+            double[] ig = cw.NominalGate(420, 80, 1, true);
+            cw.S.Elements = psug > 0 ? psug : 128;
+            Check(psug == 80 && cw.PlaneAdvice() == null && ig[1] > cw.S.Time(420) * 1.0086 + 0.3e-6,
+                "目标件 Φ160 × 420 的底面和侧壁波分不开：建议中间 " + psug + " 个（按它算分得开）；导入门止于 " + (ig[1] * 1e6).ToString("F2") + " µs（名义 " + (cw.S.Time(420) * 1e6).ToString("F2") + "）：" + padv);
         }
         using (var ww = new CalibWizard(f, null, new WeldSetup { Elements = 64 }))
             Check(ww.nEl.Value != 64, "楔块探头的工程不改向导的探头（向导只标接触式）：阵元数 " + ww.nEl.Value);

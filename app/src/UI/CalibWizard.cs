@@ -1129,7 +1129,9 @@ namespace UndtSim
         {
             if (building || IsDisposed) return;
             summary.Text = S.ProbeId + " · " + S.Elements + " 阵元 · " + Theme.Num(S.F0 / 1e6, "0.##") + " MHz · " + (rate.Selected == 0 ? "50" : "25") + " MHz 采样 · " + S.MaterialName;
-            apertureNote.Text = ApertureAdvice() ?? "";
+            string hard = ApertureAdvice();   // 孔：到了那一步会被拦（红）；只有底面 / 台阶面和侧壁波分不开：照样采、衰减不准（橙）
+            apertureNote.Text = hard ?? PlaneAdvice() ?? "";
+            apertureNote.ForeColor = hard != null ? Theme.Red : Theme.Orange;
             apertureNote.Visible = apertureNote.Text.Length > 0;
             depthNote.Text = DepthAdvice() ?? "";
             depthNote.Visible = depthNote.Text.Length > 0;
@@ -1193,6 +1195,23 @@ namespace UndtSim
                            : "阵列比它还宽、伸到侧壁外");
             return s + (best > 0 ? "。用中间 " + best + " 个阵元（起始阵元 " + (S.FirstElement + (S.Elements - best) / 2) + "，「修改参数」里改；已连接的先断开）"
                                  : "。用中间几个阵元也不行：换更宽的试块");
+        }
+
+        /// <summary>量衰减用的底面（目标件底面——不同批时；只有底面的阶梯试块）和侧壁波分不开：最外的阵元经侧壁、底面两次反射（SideDelay plane）比底波晚得装不下一个脉冲。
+        /// 照样能采、到时照用，但幅值混着侧壁波，求解端把衰减降成表观值（undtcal._sidewall_downgrade）。孔放得下时（ApertureAdvice 没话说）在第 ① 步橙字说，并按同一规则算出
+        /// 「要量准衰减用中间几个阵元」：Φ160 × 420 配 128 阵元 0.8 mm、2.25 MHz 最多 80 个（几何推算）。有孔的试块的底面、台阶面只用到时，不算（GPT 审查 2026-11-30）。</summary>
+        internal string PlaneAdvice()
+        {
+            var planes = S.Blocks.Where(b => b.Side > 0 && b.Kind == "plane" && b.Backwall).Select(b => Tuple.Create(b.Id + " 的底面", b.Height, b.Side)).ToList();
+            if (!S.SameBatch && !double.IsNaN(S.TargetT) && S.TargetSide > 0) planes.Add(Tuple.Create("目标件底面", S.TargetT, S.TargetSide));
+            double need = 1 / (S.Bw * S.F0);
+            Func<int, Tuple<string, double, double>> mixed = k => planes.FirstOrDefault(f => S.SideDelay(f.Item2, f.Item3, k, true) - 0.3e-6 < need);
+            var bad = mixed(S.Elements);
+            if (bad == null) return null;
+            int best = 0;
+            for (int k = S.Elements - 1; k >= 8 && best == 0; k--) if (mixed(k) == null) best = k;
+            return bad.Item1 + "（直径 " + Theme.Num(2 * bad.Item3, "0.#") + " mm）和侧壁波分不开：最外的阵元经侧壁、底面两次反射只晚 " + Theme.Num(S.SideDelay(bad.Item2, bad.Item3, 0, true) * 1e6, "0.00")
+                + " µs，照样能采、到时照用，衰减只是表观值" + (best > 0 ? "。要量准衰减用中间 " + best + " 个阵元（起始阵元 " + (S.FirstElement + (S.Elements - best) / 2) + "，「修改参数」里改）" : "。用中间几个阵元也分不开");
         }
 
         /// <summary>试块清单的孔、台阶面 / 底面是不是都挤在一个深度（同类声程差 &lt; 10 %，同求解端）：那样声速和零点分不开，求解沿用手册声速，衰减也标不准。
@@ -1682,10 +1701,13 @@ namespace UndtSim
 
         /// <summary>按名义声速的预测到时定的门：前后各放 3 %（手册声速的误差）再留 1.5 / 2.5 µs，不越过护栏线。导入模式、和同一窗里第二个特征（底面）用它。
         /// k：这块按底面定的到时比例（没定就是 1）。</summary>
-        double[] NominalGate(double depthMm, double sideMm, double k = 1, bool plane = false)
+        internal double[] NominalGate(double depthMm, double sideMm, double k = 1, bool plane = false)
         {
             double tp = S.Time(depthMm) * k, side = S.SideDelay(depthMm, sideMm, 0, plane);
-            double end = double.IsInfinity(side) ? tp + 0.03 * tp + 2.5e-6 : Math.Min(tp + 0.03 * tp + 2.5e-6, GateEnd(tp, side, plane));
+            // 平面和侧壁波分不开时 GateEnd 只留一个脉冲：名义到时后面照样留手册声速的 3 %，不然声速差 1 % 时深的底波整个落在门外
+            // （GPT 审查 2026-11-30：导入 Φ160 × 420、实际 5850 m/s，底波峰 143.59 µs，门止于 143.01 µs，照样登记）
+            bool mixed = plane && !double.IsInfinity(side) && side - 0.3e-6 < 1 / (S.Bw * S.F0);
+            double end = double.IsInfinity(side) ? tp + 0.03 * tp + 2.5e-6 : Math.Min(tp + 0.03 * tp + 2.5e-6, GateEnd(mixed ? 1.03 * tp : tp, side, plane));
             return new[] { 0.97 * tp - 1.5e-6, end };
         }
 
@@ -2026,8 +2048,8 @@ namespace UndtSim
         {
             if (target == null || !target.ContainsKey("_te")) return;
             double te = (double)target["_te"], tp = (double)target["_tp"];
-            if ((bool)target["_amb"]) LArrive.Set(2, "两个回波差不多高：拖门确认");
-            else if (double.IsNaN(te)) LArrive.Set(2, "到时待确认：门里没认出回波");
+            if (double.IsNaN(te)) LArrive.Set(2, "到时待确认：门里没认出回波");   // 先看这一帧丢没丢回波：丢了就不再说「两个回波差不多高」
+            else if ((bool)target["_amb"]) LArrive.Set(2, "两个回波差不多高：拖门确认");
             else LArrive.Set(Math.Abs(te / tp - 1) < 0.01 ? 1 : 2, "到时差 " + Theme.Num(100 * (te / tp - 1), "+0.0;-0.0") + " %（提示）");
         }
 
