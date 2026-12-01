@@ -1691,8 +1691,8 @@ namespace UndtSim
         }
 
         /// <summary>把预览对准一块试块（b）或目标件（b = null，specimen "target"）上某个深度的回波：算窗（按试块建议，自己设过这个回波的窗就用自己的），预览一帧，在预测到时附近找峰，门 = 峰前 1.5 µs 到 GateEnd。
-        /// 找峰：对准底面本身时按手册声速 ±10 %（底面是窗里最强的，顺手记下这块的到时比例）；对准孔、台阶面时先按这块的底面定比例（Scale），
-        /// 预测 × 比例 ±0.5 %（至少 3 个脉冲长）——深块上孔底、沉孔底、底面只差 1–4 %，手册声速 ±3 % 会锁到更强的那个；定不出比例时照旧 ±3 %。
+        /// 找峰：对准底面本身时按手册声速 ±10 %（底面是窗里最强的，顺手记下这块的到时比例）；试块的孔按手册声速 ±3 %（不够到台阶面），找到了记下比例；
+        /// 台阶面按比例（孔定的，没有就按底面定，Scale）预测 × 比例 ±0.5 %（至少 3 个脉冲长，不够到相邻回波，SearchTol）——深块上孔底、沉孔底、底面只差 1–4 %，手册声速 ±3 % 会锁到更强的那个。
         /// 范围里还有一个差不多高（≥ 70 %）的回波就记下 _amb（到时差灯变橙、请人在 A 扫上拖门确认）；拖过的门（manualGates）照用。</summary>
         async Task Aim(CalBlock b, double depthMm, double gain, string specimen = null, double zTo = double.NaN, double sideMm = double.NaN, int mount = 0, string caption = null)
         {
@@ -1701,14 +1701,18 @@ namespace UndtSim
             await SyncScene();
             double wall = b != null ? b.Height : S.TargetT;
             bool atWall = Math.Abs(depthMm - wall) < 1e-6;
-            double k = atWall ? double.NaN : await Scale(b, specimen, mount), kk = double.IsNaN(k) ? 1 : k;
+            bool plane = atWall || b != null && b.Step > 0 && Math.Abs(depthMm - b.Step) < 1e-6;   // 底面、台阶面按平面对齐，孔按一个点
+            // 试块上的孔按手册声速找（±3 %，不够到相邻回波），找到的孔定这块的到时比例，台阶面、底面再按它找。以前孔也先按底面定比例（WallPeak）：
+            // 128 阵元放在 F13-380 上，底面后面 1.64 µs 的侧壁角反射让比例认成 1.030 / 1.084（对的 1.016），孔的门框到了底面上（td-test-2 2026-12-01）；
+            // 2026-11-30 那次比例没定出来、退回手册声速 ±3 %，孔反倒找对了。孔是一个点，后面没有角反射，用它定比例不会认错配对
+            bool blockHole = b != null && !plane;
+            double k = atWall || blockHole ? double.NaN : await Scale(b, specimen, mount), kk = double.IsNaN(k) ? 1 : k;
             double tp = S.Time(depthMm) * kk;
             string key = EchoKey(b, depthMm);
             double[] sug = await WindowT(tp, S.Time(double.IsNaN(zTo) ? depthMm : zTo) * kk, "深度 " + Theme.Num(depthMm, "0.#") + "–" + Theme.Num(double.IsNaN(zTo) ? depthMm : zTo, "0.#") + " mm 的回波"), mine;
             double[] w = manualWindows.TryGetValue(key, out mine) ? mine : sug;   // 自己设过这个回波的窗就用自己的
-            bool plane = atWall || b != null && b.Step > 0 && Math.Abs(depthMm - b.Step) < 1e-6;   // 底面、台阶面按平面对齐，孔按一个点
             double pulse = 1 / (S.Bw * S.F0);
-            double tol = atWall ? Math.Max(1e-6, 0.1 * tp) : double.IsNaN(k) ? Math.Max(1e-6, 0.03 * tp) : SearchTol(S, b, depthMm, kk);
+            double tol = atWall ? Math.Max(1e-6, 0.1 * tp) : double.IsNaN(k) ? SearchTol(S, b, depthMm, 1, Math.Max(1e-6, 0.03 * tp)) : SearchTol(S, b, depthMm, kk, Math.Max(3 * pulse, 0.005 * tp));
             double[] manual;
             bool hand = manualGates.TryGetValue(key, out manual);
             double lo = hand ? manual[0] : tp - tol, hi = hand ? manual[1] : tp + tol;
@@ -1735,7 +1739,7 @@ namespace UndtSim
             bool amb = !hand && km >= 0 && !(kw >= 0 && tStep > 0) && TwoPeaks(a, k0, k1, km, (int)Math.Ceiling(2 * pulse / dt), floor);   // 台阶面已经按位置认开了，不算「两个差不多高」
             double sideAt = double.IsNaN(sideMm) ? (b == null ? 0 : b.Side) : sideMm;
             double te = none || km < 0 ? tp : t0 + km * dt, side = S.SideDelay(depthMm, sideAt, 0, plane);
-            if (atWall && !none) KeepScale(b, te / tp);   // 对准底面本身：顺手记下到时比例
+            if ((atWall || blockHole) && !none) KeepScale(b, te / tp);   // 对准底面本身、试块的孔（含拖过的门）：记下这块的到时比例
             Scope.Clear();
             Scope.Guard = double.IsInfinity(side) ? double.NaN : te - S.Lead + side;   // 先画护栏线：门越过它时也看得到为什么
             double[] gate = hand ? (double[])manual.Clone() : new[] { te - 1.5e-6, GateEnd(te, side, plane) };
@@ -1870,12 +1874,11 @@ namespace UndtSim
             return km >= 0 && Math.Abs(a[km]) > floor ? km : -1;
         }
 
-        /// <summary>定了到时比例 k 以后，在这块上找某个回波的半宽：预测 × k ± 0.5 %（至少 3 个脉冲长），但不超过到这块上最近的另一个回波（孔、台阶面、底面）的一半。
+        /// <summary>在这块上找某个回波的半宽：tol（比例定了是 ± 0.5 %、至少 3 个脉冲长；没定是手册声速 ± 3 %），但不超过到这块上最近的另一个回波（孔、台阶面、底面）的一半。
         /// 3 个脉冲（2.25 MHz 70 % 是 1.9 µs）比 F13-380 台阶面到底面的 1.69 µs 还宽：比例认对了，找台阶面也会框到比它强 4 倍的底面上
-        /// （td-test-2 2026-11-30 台阶面的门 136.22–137.73 µs 就在台阶面峰 136.16 µs 之后）。</summary>
-        internal static double SearchTol(CalibSession s, CalBlock b, double depthMm, double k)
+        /// （td-test-2 2026-11-30 台阶面的门 136.22–137.73 µs 就在台阶面峰 136.06 µs 之后）。按手册声速找 F13-380 的孔：±2.55 µs（到台阶面一半），实测慢 2 % 以内找得到。</summary>
+        internal static double SearchTol(CalibSession s, CalBlock b, double depthMm, double k, double tol)
         {
-            double tol = Math.Max(3 / (s.Bw * s.F0), 0.005 * s.Time(depthMm) * k);
             if (b != null)
                 foreach (double f in new[] { b.Kind == "plane" ? 0 : b.Depth, b.Step, b.Backwall ? b.Height : 0 })
                     if (f > 0 && Math.Abs(f - depthMm) > 1e-6) tol = Math.Min(tol, Math.Abs(s.Time(f) - s.Time(depthMm)) * k / 2);

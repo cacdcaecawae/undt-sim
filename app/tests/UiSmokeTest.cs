@@ -2531,10 +2531,13 @@ class UiSmokeTest
         // 比例认对了以后找台阶面的范围不能够到底面（F13-380 只差 1.69 µs，3 个脉冲 1.9 µs 会框到比它强 4 倍的底面）；找孔照旧 ±3 个脉冲
         var s380 = new CalibSession { Cl = 5900, F0 = 2.25e6, Bw = 0.7 };
         var b380 = new CalBlock { Depth = 380, Dia = 2, Height = 400, Side = 62.5, Step = 395 };
-        double tolStep = CalibWizard.SearchTol(s380, b380, 395, 1.018), tolHole = CalibWizard.SearchTol(s380, b380, 380, 1.018);
+        double pulse380 = 3 / (0.7 * 2.25e6);
+        double tolStep = CalibWizard.SearchTol(s380, b380, 395, 1.018, Math.Max(pulse380, 0.005 * s380.Time(395) * 1.018));
         double stepTo = s380.Time(395) * 1.018 + tolStep, wallLead = s380.Time(400) * 1.018 - 0.32e-6;
-        Check(stepTo < wallLead && Math.Abs(tolHole - 3 / (0.7 * 2.25e6)) < 1e-12,
-            "找台阶面的范围到 " + (stepTo * 1e6).ToString("F2") + " µs、够不到底面（起跳 " + (wallLead * 1e6).ToString("F2") + " µs）；找孔 ±" + (tolHole * 1e6).ToString("F2") + " µs");
+        // 孔按手册声速 ±3 % 找、够不到台阶面（td-test-2 2026-12-01：孔 130.88、台阶面 136.06 µs，手册预测 128.81 / 133.90 µs）
+        double tolHole = CalibWizard.SearchTol(s380, b380, 380, 1, 0.03 * s380.Time(380)), holeLo = s380.Time(380) - tolHole, holeHi = s380.Time(380) + tolHole;
+        Check(stepTo < wallLead && holeLo < 130.88e-6 && holeHi > 130.88e-6 && holeHi < 136.06e-6 - 0.32e-6,
+            "找台阶面的范围到 " + (stepTo * 1e6).ToString("F2") + " µs、够不到底面（起跳 " + (wallLead * 1e6).ToString("F2") + " µs）；找孔 " + (holeLo * 1e6).ToString("F2") + "–" + (holeHi * 1e6).ToString("F2") + " µs");
         // 侧壁护栏线按孔径最外的阵元算（GPT 审查 #6）：64 阵元 0.6 mm、孔深 25、侧壁距 25 mm → 合成 A 扫上 1.45 µs（只按中心声轴是 5.24 µs）；
         // td-test-2 的 128 阵元 0.8 mm 放在 F13-5-380-2（Φ125）上、380 mm 深 → 0.64 µs；阵列够到墙 → 0
         var cs = new CalibSession { Elements = 64, Pitch = 0.6e-3, Cl = 5900 };
@@ -2795,10 +2798,10 @@ class UiSmokeTest
                     if (files == null && k == 0 && m == 0)
                     {
                         // 采集窗不再满窗（128 阵元满窗一帧 134 MB，真机预览 3–5 s 一刷）：按试块建议 = 孔底到底面，前后留到时的 10 %（至少 6 µs）；
-                        // 先按块25 的底面定了到时比例（模拟「真机」声速 0.997 倍、链路延时 0.3 µs → 约 1.02）
+                        // 孔按手册声速找到以后，按它定了块25 的到时比例（模拟「真机」声速 0.997 倍、链路延时 0.3 µs → 约 1.02–1.04）
                         double sk = w.ScaleOf(w.S.Blocks[0]);
                         Func<int> len = () => w.Scope.Trace == null ? 0 : w.Scope.Trace.Length;
-                        Check(len() > 0 && len() < 1200 && sk > 1.0 && sk < 1.05 && w.winInfo.Text.Contains("按试块建议"), "块25 孔：采集窗按试块建议 " + len() + " 点（" + w.winInfo.Text + "）；对准孔之前按底面定的到时比例 " + sk.ToString("F4"));
+                        Check(len() > 0 && len() < 1200 && sk > 1.0 && sk < 1.05 && w.winInfo.Text.Contains("按试块建议"), "块25 孔：采集窗按试块建议 " + len() + " 点（" + w.winInfo.Text + "）；按孔定的到时比例 " + sk.ToString("F4"));
                         double[] shown = w.Scope.Shown;
                         Check(shown[0] <= w.Scope.GateFrom && shown[1] >= w.Scope.Guard, "块25 孔：A 扫画整个采集窗，门和护栏线都在里面：" + (shown[0] * 1e6).ToString("F1") + "–" + (shown[1] * 1e6).ToString("F1") + " µs");
                         // 护栏线：块25 的侧壁距 25 mm，按孔径最外的阵元（16 × 0.6 mm，离墙 20.5 mm）算最早侧壁波比孔晚 (√((2e − a)² + z²) − √(a² + z²))/c ≈ 4.5 µs
