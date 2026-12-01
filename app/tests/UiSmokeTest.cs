@@ -2558,6 +2558,13 @@ class UiSmokeTest
             for (int t = 0; t < 400 && w.Busy; t++) await Task.Delay(30);
             if (!await w.Do(act)) throw new InvalidOperationException("向导「" + what + "」失败：" + w.LastError);
         }
+        // 数据目录里那份清单引用的采集组：每采完一组就自动写，不点求解也在盘上（以前只在求解时写，关向导就丢了文件和试块、门的对应）
+        string[] ManGroups()
+        {
+            string p = Path.Combine(w.S.Dir, "wizard-" + Path.GetFileName(w.S.Dir) + ".undtset.json");
+            return File.Exists(p) ? UndtJson.Arr(UndtJson.Read(File.ReadAllText(p)), "acquisition_groups").Select(g => UndtJson.Str(g, "group_id")).OrderBy(x => x).ToArray() : new string[0];
+        }
+        bool ManMatches() { return ManGroups().SequenceEqual(w.S.Acqs.Select(a => a.Group).Distinct().OrderBy(x => x)); }
         // 一遍流程：files = null 用模拟源；否则是导入模式，按采集顺序给文件
         async Task Run(System.Collections.Generic.Queue<string[]> files, bool shots)
         {
@@ -2683,6 +2690,7 @@ class UiSmokeTest
                 double[] ng = w.S.Acqs.Single(q => q.Purpose == "noise").Gate;
                 Check(Math.Abs(ng[0] - 3.5e-6) < 1e-12 && Math.Abs(ng[1] - 5.5e-6) < 1e-12 && w.LNoise.State == 1 && w.Scope.GateFrom == 3.5e-6,
                     "噪底的门可拖、重采照用：" + (ng[0] * 1e6).ToString("F2") + "–" + (ng[1] * 1e6).ToString("F2") + " µs，" + w.LNoise.Text);
+                Check(ManMatches() && ManGroups().Contains("noise-hi") && ManGroups().Contains("lin-0"), "没点求解，清单已经在数据目录里、引用的就是现在这几组：" + string.Join(",", ManGroups()));
             }
             await Step(w.CheckGhost, "PRF 鬼波");
             if (files == null)
@@ -2816,6 +2824,7 @@ class UiSmokeTest
                 Check(w.Status.Text.Contains("作废、要重采"), "#5 按新尺寸自动重新对准做完，状态条还说有采集作废（以前被「处理中」和对准结果盖掉）：" + w.Status.Text);
                 w.bDepth.Text = "75"; w.bDepth.Commit();
                 Check(!w.S.Acqs.Any(q => q.Block == w.S.Blocks[2]), "#5 改回原值也不复活：要重采");
+                Check(ManMatches() && !ManGroups().Any(g => g.StartsWith("块75")), "#5 作废之后清单马上重写，不再引用块75 那几组（文件挪进 superseded\\）：" + string.Join(",", ManGroups()));
                 await Step(w.GrabHole, "块75 孔（重采）");
                 await Step(w.GrabPlane, "块75 台阶面 / 底波（重采）");
                 // 作废、重采换下来的批次不删：挪进 superseded\（原始 RF 归档要全），清单只引用新的那批
@@ -3054,6 +3063,7 @@ class UiSmokeTest
             w.Close();
             await Task.Delay(300);
             Check(f.Wizard == null && System.Diagnostics.Process.GetProcessesByName("TpacGrab").Length == 0, "向导关掉后没有残留的 TpacGrab 进程");
+            Check(ManGroups().Contains("lin-0"), "没求解就关向导：清单留在数据目录里，引用这次导入的组：" + string.Join(",", ManGroups()));
             foreach (string d in new[] { dir1, dir2 }) if (Directory.Exists(d)) Directory.Delete(d, true);
 
             // 窄屏 1366×768 的向导；#1 读回明确不符就不算连上；#2 连接前预检改 25 MHz、连上后受控切 25 MHz；#3 采集中途关向导：先取消（关发射）再关，不留进程

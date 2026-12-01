@@ -860,7 +860,7 @@ namespace UndtSim
             }
             base.OnFormClosing(e);
         }
-        protected override void OnFormClosed(FormClosedEventArgs e) { live.Stop(); Grab.Dispose(); foreach (NumBox n in AllNum()) n.Commit(); SavePrefs(); base.OnFormClosed(e); }   // 只在「修改参数」里改了、没连接就关窗：也记住
+        protected override void OnFormClosed(FormClosedEventArgs e) { live.Stop(); Grab.Dispose(); foreach (NumBox n in AllNum()) n.Commit(); SavePrefs(); SaveManifest(); base.OnFormClosed(e); }   // 只在「修改参数」里改了、没连接就关窗：也记住
 
         // ---------------- 布局 ----------------
 
@@ -1076,7 +1076,22 @@ namespace UndtSim
             ReadSetup();
             ReadTarget();
             Expire();
+            SaveManifest();
             Sync();
+        }
+
+        /// <summary>清单跟着采集组走：登记、重采、作废之后（Changed，每个动作做完都走）内容一变就原子重写一次。以前只在点「开始求解」时写：
+        /// td-test-2 上求解 64 分钟，不想等就只能不求解关向导——原始帧还在，但哪个文件是哪块试块哪次耦合、门、几何都只在内存里，关窗就没了。
+        /// 还没采过不写；写不出来（盘满、没权限）橙字说，不拦采集，下次再写。</summary>
+        void SaveManifest()
+        {
+            if (S.Acqs.Count == 0 && writtenPrint == null || !Directory.Exists(S.Dir)) return;
+            string id = DatasetId, print = S.Fingerprint(id);
+            if (print == writtenPrint) return;
+            try { S.WriteManifest(Path.Combine(S.Dir, id + ".undtset.json"), id); }
+            catch (Exception e) when (e is IOException || e is UnauthorizedAccessException)
+            { Say("清单没写出（" + e.Message + "）：采到的帧还在 " + S.Dir + "，下次采完再写", Theme.Orange); return; }
+            manifestVersion++; writtenPrint = print; writtenAt = DateTime.Now;
         }
 
         static string N(double v) { return CalibPython.Num(v); }
