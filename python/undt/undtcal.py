@@ -439,9 +439,51 @@ def _half_t(probe, rd, vel, L, c):
     return max(rd["k_pulse"] / (probe.bw * probe.f0), float(u))
 
 
+def _lead(probe):
+    """回波前沿比到时（峰）早多少：半个脉宽，至少 0.3 µs——同向导 GateEnd 的护栏线余量，两边判「侧壁波进没进门」用同一个数。"""
+    return max(0.3e-6, 0.5 / (probe.bw * probe.f0))
+
+
+def _sidewall_keep(fe, probe, part, mode, t, e, end, frames, half):
+    """显式门越过护栏线时逐收发对查（门是按原始时间套在每一道上的）：第 (i, j) 对最早的侧壁波 = 直达 t_ij + 两腿里绕侧壁多走的较短那一截
+    （孔：一腿按侧壁镜像的缺陷，√((2X − x_f − x_k)² + z²) − √((x_f − x_k)² + z²)；底面 / 台阶面：经侧壁、平面的角反射
+    √((2X − x_i − x_j)² + 4z²) − √((x_i − x_j)² + 4z²)；X = ±e 是侧壁）。实测比几何晚 echo_delay 那么多（零点 + 声速误差）。
+    侧壁波前沿（提前 _lead）落在门尾 end 之前的对、阵元在侧壁上或侧壁外的对是脏的；有脏的就连同自己的回波被门截断的对（峰在门尾前 _lead 之后）一起去掉，
+    实测和模型同一组对（门的第三项，expcal._gated / _rf）——用全孔径采、只用干净的对标 S(f) 和参考幅值，档案照样是全孔径的。
+    td-test-2（2026-11-30）：128 阵元 0.8 mm 放在 F13-5-380-2（Φ125）上，门收在峰后 0.95 µs（向导 GateEnd）时剩约 82 % 的对（几何推算）；以前按一条护栏线判整条观测混了侧壁波。
+    返回 (keep, 去掉的对数)：keep = None 是没有脏的（照旧）；全是脏的返回全 False。CTFM（帧上 meta["tx"]）：组里任何一个阵元那一对脏，这次发射对这个接收阵元就脏。
+    shortcut: 接触式、侧壁在探头中心 ±e（探头放在端面正中）、只算阵列平面里的侧壁（阵元长度方向的侧壁波晚得多）；CTFM 不估实测延迟、不查截断，
+    用到楔块 + 侧壁或 CTFM 门很紧时再按 Fermat 声线、分组的到时算。"""
+    c, pulse, lead = part.c(mode), 1 / (probe.bw * probe.f0), _lead(probe)
+    x = probe.elements()[:, 0] - probe.x_center
+    if fe["kind"] in HOLES:
+        xf, z = fe["center_m"][0] - probe.x_center, fe["center_m"][1]
+        d = np.min([np.hypot(2 * w - xf - x, z) for w in (e, -e)], 0) - np.hypot(xf - x, z)
+        extra = np.minimum(d[:, None], d[None, :])
+    else:
+        z, s = fe["thickness_m"] if fe["kind"] == "backwall" else fe["depth_m"], x[:, None] + x[None, :]
+        extra = np.min([np.hypot(2 * w - s, 2 * z) for w in (e, -e)], 0) - np.hypot(x[:, None] - x[None, :], 2 * z)
+    off = np.abs(x) >= e
+    tx = frames[0].meta.get("tx") if frames else None
+    shift = 0.0
+    if tx is None and frames:
+        dt, edge = echo_delay(frames, t, half + pulse)
+        shift = 0.0 if edge else dt
+    dirty = (t + shift + extra / c - lead < end) | off[:, None] | off[None, :]
+    if not dirty.any():
+        return None, 0
+    if tx is None:
+        dirty |= t + shift > end - lead
+    else:
+        first, count, step = tx
+        dirty = np.array([dirty[first + a * step:first + a * step + count].any(0) for a in range(tx_shots(probe.n_el, tx))])
+    return ~dirty, int(dirty.sum())
+
+
 def _prep(o, fr, probe, wedge, part, mode, rd, vel, warns, reject=True, step=None):
     """一条观测 → 时间门、读数框、缺陷对象、预测到时。gate：要同时加在实测和模型上的门（显式 gate_s，或被侧壁护栏线收紧了的自动门；
-    None = 不加，各算法按预测到时 + 脉宽自己开窗）；window：削波检查用的时段（显式门、自动门、背景框成像要用的时段）。
+    None = 不加，各算法按预测到时 + 脉宽自己开窗；显式门越过侧壁护栏线时多一项 (N_tx, N_rx) 的布尔 keep，去掉的收发对两边都置 0，_sidewall_keep）；
+    window：削波检查用的时段（显式门、自动门、背景框成像要用的时段）。
     背景框成像要用的时段 = 框的成像网格（步长 step，缺省 rd["step_m"]）上每个点、每个收发对的走时 t_i + t_j 的范围 ± 一个名义脉宽
     1/(bw·f0)：显式门或任何一帧的采集窗盖不住就报错（窗外按 0 成像，晶粒和噪底都会偏低）。
     reject：window 里任何一帧削波（≥ 98 % 满刻度）就拒收——只查门内（闭区间，expcal._gate_slice），门外后方的台阶面 / 底波削波是正常的。
@@ -482,10 +524,16 @@ def _prep(o, fr, probe, wedge, part, mode, rd, vel, warns, reject=True, step=Non
                 if into:    # 外侧收发对的直达回波还没过完侧壁波就到了：自动门切进了回波
                     warns.append(f"观测 {oid}：最早侧壁波 {guard * 1e6:.2f} µs（护栏线，按离侧壁最近的最外端阵元算）落在外侧收发对的直达回波里"
                                  f"（到 {(t.max() + 1 / (probe.bw * probe.f0)) * 1e6:.2f} µs），自动门切掉了一部分回波：少用几个阵元或离侧壁远一点")
-            elif gate is not None and gate[1] > guard:
-                p["sidewall_mixed"] = True
-                warns.append(f"观测 {oid}：门的末端 {gate[1] * 1e6:.2f} µs 越过最早侧壁波 {guard * 1e6:.2f} µs（护栏线，按离侧壁最近的最外端阵元算），"
-                             "门里可能混进模型外的回波")
+            elif gate is not None and gate[1] > guard - _lead(probe):   # 侧壁波前沿比护栏线（按到时）早 _lead，同 _sidewall_keep
+                keep, n = _sidewall_keep(fe, probe, part, mode, t, e, gate[1], fr, half) if wedge is None else (np.zeros(1, bool), -1)
+                if keep is not None and keep.any():
+                    gate = (gate[0], gate[1], keep)
+                    warns.append(f"观测 {oid}：{n} / {keep.size} 对收发的侧壁波进了门（或回波被门截断、阵元在侧壁外），实测和模型都去掉这几对，"
+                                 f"只用剩下的 {int(keep.sum())} 对")
+                elif keep is not None:
+                    p["sidewall_mixed"] = True
+                    warns.append(f"观测 {oid}：门的末端 {gate[1] * 1e6:.2f} µs 越过最早侧壁波 {guard * 1e6:.2f} µs（护栏线，按离侧壁最近的最外端阵元算），"
+                                 "门里可能混进模型外的回波" + ("" if n < 0 else "，而且每一对收发都混着：收紧门或少用几个阵元"))
         win = gate or tuple(auto)
         p.update(t_ij=t, path=L, half=half, box=rd["box_m"] if "box_m" in rd else 0.5 * c * half,
                  flaw=_flaw(fe) if fe["kind"] in HOLES else None)
@@ -505,7 +553,8 @@ def _prep(o, fr, probe, wedge, part, mode, rd, vel, warns, reject=True, step=Non
     if reject and win is not None:
         for d in fr:
             fsc = d.meta.get("full_scale")
-            if fsc and _peak_abs(d.rf[..., _gate_slice(d.rf.shape[-1], d.fs, d.t0, win)]) >= 0.98 * fsc:
+            x = d.rf[..., _gate_slice(d.rf.shape[-1], d.fs, d.t0, win)]
+            if fsc and _peak_abs(x if len(win) < 3 else x[win[2]]) >= 0.98 * fsc:   # 去掉的收发对（_sidewall_keep）不用，削不削波不管
                 raise ValueError(f"观测 {oid}：门内（{win[0] * 1e6:.1f}–{win[1] * 1e6:.1f} µs）削波（≥ 98 % 满刻度），幅值和频谱不可信，"
                                  f"降增益重采（记录 {d.meta.get('record_id')}）")
     if gate is not None:                               # 门只挂在帧上（expcal._rf 用到时才置 0），不复制原始帧
@@ -684,11 +733,22 @@ def _combine(fits, warns):
     return out
 
 
+def _to_full(amp, p, probe, wedge, part, mode, step):
+    """孔的读数在去掉了受侧壁影响的收发对（门的第三项，_sidewall_keep）时只来自剩下的对：按模型（同一个门、不去掉）补回全孔径——
+    引擎、公平基线按全孔径算，各次耦合去掉的对也不一定一样。S(f) 是所有收发对共用的一条，补回的比例只靠几何和指向性；
+    外侧的对和中间的对一样灵敏是假设，盲测考它。没去掉的照旧。"""
+    g = p["gate"]
+    if g is None or len(g) < 3:
+        return amp
+    f = lambda gg: _predict(probe, wedge, part, mode, p["flaw"], p["box"], step, p["frames"][0].fs, gg)   # noqa: E731
+    return amp * f(g[:2]) / f(g)
+
+
 def _level_db(p, probe, wedge, part, mode, rd, G):
-    """一条观测在参考增益下的电平（dB）：孔 = 读数框里的 TFM 峰值；平面 = 门内 RF 能量。重耦合散差用它。"""
+    """一条观测在参考增益下的电平（dB）：孔 = 读数框里的 TFM 峰值（去掉了侧壁对的补回全孔径）；平面 = 门内 RF 能量。重耦合散差用它。"""
     mean = _mean_frame(p["frames"], [], G)
     if p["flaw"] is not None:
-        return 20 * np.log10(_read(mean, probe, wedge, part, mode, p["flaw"], p["box"], rd["step_m"]))
+        return 20 * np.log10(_to_full(_read(mean, probe, wedge, part, mode, p["flaw"], p["box"], rd["step_m"]), p, probe, wedge, part, mode, rd["step_m"]))
     return 10 * np.log10((_gated(np.asarray(mean.rf, float), mean.fs, mean.t0, p["window"]) ** 2).sum())
 
 
@@ -851,7 +911,8 @@ def fit(manifest, out=None, system=None, fix_n="manifest"):
                                         else (holes if shots else []) + one if x.method == "joint" else one)
                 if w:
                     rep.warnings.append(w)
-            amps =[_read(_mean_frame(r["frames"], warns, G), probe, wedge, part, mode, r["flaw"], r["box"], rd["step_m"]) for r in refs]
+            amps = [_to_full(_read(_mean_frame(r["frames"], warns, G), probe, wedge, part, mode, r["flaw"], r["box"], rd["step_m"]),
+                             r, cal, wedge, part, mode, rd["step_m"]) for r in refs]
             a_ref = float(np.mean(amps))                # 重耦合各次的平均：S_cal 的幅值跟着它，不绑在某一次耦合上
             cal = replace(cal, s_cal=cal.s_cal * a_ref / amps[0])
             sp = rep.spectrum
@@ -1069,13 +1130,15 @@ def validate(snapshot, manifest, out=None):
         if tx is not None and fr[0].rf.shape[1] != nominal_probe.n_el:
             raise ValueError(f"盲测 {o['observation_id']}：CTFM 记录收 {fr[0].rf.shape[1]} 道，清单探头 {nominal_probe.n_el} 个阵元")
         if p["flaw"] is not None:
-            # CTFM：实测、预测、基线同一读法（发射腿按孔径中心的点源，同引擎）；预测 = 单阵元模型行的分组和，不加噪声
+            # CTFM：实测、预测、基线同一读法（发射腿按孔径中心的点源，同引擎）；预测 = 单阵元模型行的分组和，不加噪声。
+            # 去掉了受侧壁影响的收发对时（门的第三项）基线也只用剩下的对，和实测同一组
             fl, mean = p["flaw"], _mean_frame(fr, [], G)
             model = _model(cal, wedge, part, mode, fl, p["box"], mean.fs, p["gate"], tx)
             row = _row(o, mid, "hole_amplitude", _read(mean, nominal_probe, wedge, part, mode, fl, p["box"], rd["step_m"], tx),
                        _read(model, cal, wedge, part, mode, fl, p["box"], rd["step_m"], tx),
                        None if Bl["gain"] is None else Bl["gain"] * _predict(nominal_probe, wedge, Material(**M["nominal"]), mode, fl,
-                                                                            p["box"], rd["step_m"], mean.fs, tx=tx), 20, acc["hole_amplitude_db"])
+                                                                            p["box"], rd["step_m"], mean.fs, p["gate"] if p["gate"] is not None and len(p["gate"]) > 2 else None,
+                                                                            tx=tx), 20, acc["hole_amplitude_db"])
             half, t_ij = p["half"] + 4 / (cal.bw * cal.f0), p["t_ij"]
             if tx is not None:                         # 叠画按每次发射的点源到时（τ_src,a + τ_el,j）对齐：_arrival 的对角线是 2τ
                 t_ij = (np.diag(_arrival(fe, tx_sources(nominal_probe, tx), wedge, part, mode)[0])[:, None] + np.diag(t_ij)[None, :]) / 2

@@ -479,8 +479,11 @@ def test_sidewall_guard_for_a_plane_is_the_corner_echo():
 
     gate, t, w = prep(64)
     assert gate is None and len(w) == 1 and "分不开" in w[0] and "只晚 0.14 µs" in w[0]
-    _, _, w = prep(64, gate_s=[t.min() - 1e-6, t.min() + 0.7e-6])
-    assert len(w) == 1 and "越过最早侧壁波" in w[0]
+    # 显式门越线：逐对查（_sidewall_keep），去掉角反射进门的对（离侧壁近的两头），中间的对照用，不再整条记成混了侧壁波
+    gate, t, w = prep(64, gate_s=[t.min() - 1e-6, t.min() + 0.7e-6])
+    keep = gate[2]
+    assert len(w) == 1 and f"只用剩下的 {int(keep.sum())} 对" in w[0] and 0 < keep.sum() < keep.size
+    assert not keep[0, 0] and not keep[63, 63] and keep[31, 32]
     gate, t, w = prep(8)
     a = 7 * 0.6e-3 / 2
     assert gate[1] - t.min() == pytest.approx(2 * (np.hypot(25e-3 - a, 45e-3) - 45e-3) / part.cl, rel=1e-9) and not w
@@ -516,11 +519,57 @@ def test_sidewall_guard_accounts_for_the_outermost_element():
     gate, t, w = prep(128, 0.38, 62.5e-3)
     assert gate[1] - t.min() == pytest.approx(1.216e-6, abs=1e-9) and (np.hypot(0.38, 0.125) - 0.38) / part.cl == pytest.approx(3.395e-6, abs=1e-9)
     assert len(w) == 1 and "最外端阵元" in w[0] and "切掉了一部分回波" in w[0]
-    _, _, w = prep(128, 0.38, 62.5e-3, gate_s=[t.min() - 1e-6, t.min() + 2e-6])   # 显式门越线：告警写明按最外端阵元算
-    assert len(w) == 1 and "越过最早侧壁波 130.03 µs" in w[0] and "最外端阵元" in w[0]
+    # 显式门越线：逐对去掉侧壁波进门的对，中心的对照用（中心一腿绕侧壁要多走 3.39 µs）
+    gate, _, w = prep(128, 0.38, 62.5e-3, gate_s=[t.min() - 1e-6, t.min() + 2e-6])
+    assert len(w) == 1 and "只用剩下的" in w[0] and gate[2][63, 64] and not gate[2][0, 0] and not gate[2][127, 127]
     # a ≥ e：阵列伸到侧壁上，护栏线 = 最早直达
     gate, t, w = prep(128, 0.38, 50e-3)
     assert gate[1] == t.min() and len(w) == 1
+
+
+def test_sidewall_pairs_are_dropped_from_the_reference_fit():
+    """全孔径采、只用干净的收发对标 S(f)：离侧壁近的那几对，侧壁波进了门（这里拿延时 0.2 µs、0.8 倍的回波副本当侧壁波），
+    门带上 keep（_sidewall_keep）后实测、模型同一组对，S(f) 和没有侧壁波时一样；不去掉的话 S(f) 被带偏。用户 2026-11-30：
+    128 阵元放在 F13-380（Φ125）上采，仿真要用全部阵元——以前只能整条记成混了侧壁波，或者少用阵元、档案就不是 128 阵元的。"""
+    from undt.expcal import EnvironmentReport, _calibrate_ref
+    part, z, e = TRUE["A"], 20e-3, 10e-3
+    fe = dict(kind="fbh", center_m=[0.0, z], diameter_m=3e-3, sidewall_e_m=e)
+    t = undtcal._arrival(fe, PROBE, None, part, "L")[0]
+    keep, n = undtcal._sidewall_keep(fe, PROBE, part, "L", t, e, t.min() + 0.6e-6, [], 1e-6)
+    # 最早的是一头靠墙（绕墙那腿短）、一头在中间（直达那腿最短）的对：门尾早时只去掉它们，两头都靠墙的、都在中间的照用
+    assert n == 8 and not keep[0, 7] and not keep[15, 8] and keep[0, 0] and keep[15, 15] and keep[7, 8]
+    gate = (t.min() - 0.5e-6, t.min() + 0.7e-6)
+    keep, n = undtcal._sidewall_keep(fe, PROBE, part, "L", t, e, gate[1], [], 1e-6)
+    assert n == 100 and keep.sum() == 156 and keep[7, 8]
+    flaw, t0 = undtcal._flaw(fe), t.min() - 3e-6
+    clean = simulate_fmc(PROBE, None, part, None, [flaw], "L", FS, 512, t0=t0)
+    dirty = clean.copy()
+    dirty[~keep] += 0.8 * np.roll(clean[~keep], int(round(0.2e-6 * FS)), axis=-1)
+
+    def s_db(rf, g):
+        pc =_calibrate_ref((FMCData(rf, FS, t0, meta=dict(gain_db=0.0)), flaw, g), PROBE, None, part, "L", EnvironmentReport(), 0.0)[0]
+        s_nom = PROBE.spectrum(pc.f_cal)
+        band = np.abs(s_nom) > 0.5 * np.abs(s_nom).max()
+        return float(np.mean(20 * np.log10(np.abs(pc.s_cal[band] / s_nom[band]))))
+    ref, kept, mixed = s_db(clean, gate), s_db(dirty, gate + (keep,)), s_db(dirty, gate)
+    assert abs(ref) < 0.1 and abs(kept - ref) < 0.01 and abs(mixed - ref) > 0.2
+
+
+def test_dropped_sidewall_pairs_keep_the_full_aperture_reference(blocks):
+    """参考孔去掉了受侧壁影响的收发对：S(f) 只用剩下的对标，参考幅值按标定后的模型补回全孔径（引擎、公平基线都按全孔径算）——
+    合成数据本来没有侧壁波，去不去掉，参考幅值、自回放都该一样。"""
+    m = json.loads(blocks["man"].read_text(encoding="utf-8"))
+    o = next(o for o in m["observations"] if o["observation_id"] == "o-ref")
+    z = o["feature"]["center_m"][1]
+    o["feature"]["sidewall_e_m"] = 10e-3
+    o["gate_s"] = [o["gate_s"][0], 2 * z / TRUE["A"].cl + 0.9e-6]       # 实测比几何晚约 0.21 µs（零点 + 平底孔的群延时）：门尾在实测峰后约 0.7 µs
+    man = blocks["dir"] / "ref-sidewall.undtset.json"
+    man.write_text(json.dumps(m, ensure_ascii=False), encoding="utf-8")
+    snap, _ = undtcal.fit(man)
+    assert any("o-ref" in w and "只用剩下的" in w for w in snap["warnings"])
+    a, a0 = (s["system"]["reference"]["amplitude"] for s in (snap, blocks["snap"]))
+    fit = {r["observation_id"]: r["error_db"] for r in snap["fit_results"]}
+    assert abs(20 * np.log10(a / a0)) < 0.2 and abs(fit["o-ref"]) < 0.2
 
 
 def test_golden_examples_are_real_and_self_consistent():

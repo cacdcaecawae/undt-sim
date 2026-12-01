@@ -78,12 +78,15 @@ def _covers(fmc, span, what):
 
 
 def _gated(rf, fs, t0, gate):
-    """时间门 gate = (t_a, t_b)（s，相对触发，闭区间见 _gate_slice）之外的样点置 0；gate = None 原样返回。实测和模型用同一个门（观测算子的一部分）。"""
+    """时间门 gate = (t_a, t_b)（s，相对触发，闭区间见 _gate_slice）之外的样点置 0；gate = None 原样返回。实测和模型用同一个门（观测算子的一部分）。
+    门可以多一项 (N_tx, N_rx) 的布尔 keep：False 的收发对整条置 0（侧壁波进了门的对，undtcal._sidewall_keep）。"""
     if gate is None:
         return rf
     s = _gate_slice(rf.shape[-1], fs, t0, gate)
     out = np.zeros(rf.shape, np.result_type(rf, 0.0))
     out[..., s] = rf[..., s]
+    if len(gate) > 2:
+        out *= gate[2][..., None]
     return out
 
 
@@ -96,6 +99,8 @@ def _rf(d):
         s = _gate_slice(x.shape[-1], d.fs, d.t0, g)
         x[..., :s.start] = 0.0
         x[..., s.stop:] = 0.0
+        if len(g) > 2:                         # 门带的收发对 keep（同 _gated）
+            x *= g[2][..., None]
     return x
 
 
@@ -567,7 +572,8 @@ def fit_attenuation_backwall(fmc, probe, wedge, part0, T, mode="L", orders=(1, 2
         pad = min([3 / (probe.bw * probe.f0)] + [0.5 * (q.min() - p[0].max()) for p, q in zip(path, nxt)])
         windows = [(p[0].min() - pad, p[0].max() + pad) for p in path]
     cuts = []
-    for (_, t, n), d, (a, b) in zip(echoes, data, windows):
+    for (_, t, n), d, w in zip(echoes, data, windows):
+        a, b = w[0], w[1]                      # 窗可以多一项收发对 keep（同 _gated：侧壁波进了门的对，实测已置 0，模型、噪声扣除也不算）
         c = _gate_slice(d.rf.shape[-1], fs, d.t0, (a, b))
         if (a - d.t0) * fs < -1e-6 or (b - d.t0) * fs > d.rf.shape[-1] - 1 + 1e-6 or c.stop - c.start < 2:
             raise ValueError(f"T = {t * 1e3:g} mm 第 {n} 次底面回波窗 {a * 1e6:.2f}–{b * 1e6:.2f} µs 超出采集时间窗")
@@ -578,15 +584,19 @@ def fit_attenuation_backwall(fmc, probe, wedge, part0, T, mode="L", orders=(1, 2
     P_e, P_s, Lb = [], [], []
     for (fr, t, n), d, (_, L, _), w, c, s in zip(echoes, data, path, windows, cuts, nz):
         m_ = c.stop - c.start
-        _clipped(fr[0], *w, warns, f"T = {t * 1e3:g} mm 第 {n} 次底面回波")
+        _clipped(fr[0], w[0], w[1], warns, f"T = {t * 1e3:g} mm 第 {n} 次底面回波")
         E = np.fft.rfft(np.asarray(d.rf, float)[..., c], n=n_w)
         # 模型只算这一次回波、只算窗前后各一个窗长（至少 4 个脉宽）：回波整个在算的这段里，不会绕回；频点少几倍
         pad = max(m_, int(np.ceil(4 * fs / (probe.bw * probe.f0))))
         m = backwall_fmc(probe, wedge, part_0, t, mode, fs, sfft.next_fast_len(m_ + 2 * pad), d.t0 + (c.start - pad) / fs, (n,),
                          top_load, interface)
         B = np.abs(np.fft.rfft(m[..., pad:pad + m_], n=n_w)) ** 2
+        pairs = d.rf.shape[0] * d.rf.shape[1]
+        if len(w) > 2:
+            B *= w[2][..., None]
+            pairs = int(w[2].sum())
         g2 = _gain(d, ref_gain_db, warns, f"T = {t * 1e3:g} mm 的采集") ** 2 if stepped or absolute else 1.0
-        noise = 0 if s is None else d.rf.shape[0] * d.rf.shape[1] * m_ * s ** 2 / len(fr)   # 平均帧里噪声功率 1/M
+        noise = 0 if s is None else pairs * m_ * s ** 2 / len(fr)   # 平均帧里噪声功率 1/M
         P_e.append(((np.abs(E) ** 2).sum((0, 1)) - noise) * g2)
         P_s.append(B.sum((0, 1)))
         Lb.append((B * L[..., None]).sum((0, 1)) / np.maximum(P_s[-1], 1e-300))
@@ -1053,21 +1063,24 @@ def _trend(x, y):
     return float(b * np.ptp(x)), float(abs(b) / se) if se > 0 else (np.inf if b else 0.0)
 
 
-def _pair_report(db, angle, tol_db, warns, what):
+def _pair_report(db, angle, tol_db, warns, what, keep=None):
     """逐收发对复增益的 dB (N, N) → 按发射阵元、接收阵元、入射角（angle：各阵元的角度 (N,)，一对取平均，分 5 档）的分项，
-    对阵元序号、入射角做直线回归，跨全程变化 > tol_db 且 t > 3 时告警（系统趋势不静默吸收）。"""
+    对阵元序号、入射角做直线回归，跨全程变化 > tol_db 且 t > 3 时告警（系统趋势不静默吸收）。keep：只算这些收发对（一对都没有的阵元写 NaN）。"""
     i, j = np.meshgrid(np.arange(db.shape[0]), np.arange(db.shape[1]), indexing="ij")
-    out = dict(pair_db=db, tx_db=db.mean(1), rx_db=db.mean(0), trends={})
+    k = np.ones(db.shape, bool) if keep is None else np.asarray(keep, bool)
+    z = np.where(k, db, 0.0)
+    mean = lambda ax: np.divide(z.sum(ax), k.sum(ax), out=np.full(db.shape[1 - ax], np.nan), where=k.sum(ax) > 0)   # noqa: E731
+    out = dict(pair_db=np.where(k, db, np.nan), tx_db=mean(1), rx_db=mean(0), trends={})
     axes = dict(tx=(i, "发射阵元"), rx=(j, "接收阵元"))
     if angle is not None:
         a = (angle[:, None] + angle[None, :]) / 2
         edges = np.linspace(a.min(), a.max(), 6)
         b = np.clip(np.digitize(a, edges) - 1, 0, 4)
         out["angle_deg"] = 0.5 * (edges[:-1] + edges[1:])
-        out["angle_db"] = np.array([db[b == q].mean() if (b == q).any() else np.nan for q in range(5)])
+        out["angle_db"] = np.array([db[(b == q) & k].mean() if ((b == q) & k).any() else np.nan for q in range(5)])
         axes["angle"] = (a, "入射角")
     for name, (x, label) in axes.items():
-        span, t = _trend(x, db)
+        span, t = _trend(x[k], db[k])
         out["trends"][name] = dict(span_db=span, t=t)
         if abs(span) > tol_db and t > 3:
             warns.append(f"{what}：随{label}有系统趋势，跨全程 {span:+.2f} dB（t = {t:.0f}）；公共 S(f) 只是平均，"
@@ -1075,11 +1088,12 @@ def _pair_report(db, angle, tol_db, warns, what):
     return out
 
 
-def spectrum_diagnostics(fmc, probe, wedge, part, T, flaws, mode="T", views=None, tol_db=1.0, band_db=-20.0, ref_gain_db=None):
+def spectrum_diagnostics(fmc, probe, wedge, part, T, flaws, mode="T", views=None, tol_db=1.0, band_db=-20.0, ref_gain_db=None, keep=None):
     """S(f) 标定后的分通道残差（v3 第 6 节）：用标定后的 probe（CalibratedProbe）正演同几何，在实测频带（总功率在峰值 band_db 以内）里
     逐对比较实测 A 与模型 B：复增益 g_ij = Σ_f B*A / Σ_f |B|²（理想 0 dB）、残差能量比 Σ|A − B|²/Σ|A|²；按发射阵元、接收阵元、
     入射角（阵元到第一个缺陷中心的声线在工件里的折射角）汇总，有系统趋势时告警——S(f) 是所有收发对共用的一条曲线，
-    阵元灵敏度、指向性、楔块参数的系统偏差会被它平均吸收掉。fmc 可为重复帧（线性平均）；ref_gain_db 给了先把实测换到这个增益。"""
+    阵元灵敏度、指向性、楔块参数的系统偏差会被它平均吸收掉。fmc 可为重复帧（线性平均）；ref_gain_db 给了先把实测换到这个增益。
+    keep：(N, N) 布尔，False 的收发对不算（标 S(f) 时去掉的侧壁对），逐对的量写 NaN。"""
     warns = []
     d = _mean_frame(fmc, warns, ref_gain_db)
     rf, fs = np.asarray(d.rf, float), d.fs
@@ -1095,8 +1109,10 @@ def spectrum_diagnostics(fmc, probe, wedge, part, T, flaws, mode="T", views=None
         ang = np.degrees(np.arctan2(c[0] - el[:, 0], c[1] - el[:, 1]))
     else:
         ang = np.degrees(np.arcsin(np.clip(fermat(el, c[None], wedge.cl, part.c(mode))["sin2"], -1, 1)))
-    out = _pair_report(20 * np.log10(np.maximum(np.abs(g), 1e-300)), ang, tol_db, warns, "S(f) 残差")
-    out.update(residual=(np.abs(A - B) ** 2).sum(-1) / np.maximum((np.abs(A) ** 2).sum(-1), 1e-300), warnings=warns)
+    out = _pair_report(20 * np.log10(np.maximum(np.abs(g), 1e-300)), ang, tol_db, warns, "S(f) 残差", keep)
+    pa = np.maximum((np.abs(A) ** 2).sum(-1), 1e-300)
+    res = (np.abs(A - B) ** 2).sum(-1) / pa if keep is None else np.divide((np.abs(A - B) ** 2).sum(-1), pa, out=np.full(pa.shape, np.nan), where=keep)
+    out.update(residual=res, warnings=warns)
     return out
 
 
@@ -1680,6 +1696,9 @@ def _calibrate_ref(ref, probe, wedge, part, mode, rep, ref_gain_db, box=4e-3):
     s = _gate_slice(d0.rf.shape[-1], fs, t0, (ta, tb_))   # 模型只算这一段：门（闭区间）就是这段的两端，实测和模型同一个
     k0, k1 = s.start, s.stop
     seg = _stack(fr, g, rep.warnings, "参考反射体", lambda x: x[..., s])[0]     # 逐帧只留门里这一段
+    keep = gate[2] if gate is not None and len(gate) > 2 else None              # 去掉的收发对（侧壁波进了门）：实测、模型、诊断都不算它们
+    if keep is not None:
+        seg *= keep[..., None]
     crop = FMCData(seg.mean(0), fs, t0 + k0 / fs, meta=dict(gain_db=g))
     kw = {}
     A = (np.abs(np.fft.rfft(crop.rf)) ** 2).sum((0, 1))
@@ -1690,7 +1709,7 @@ def _calibrate_ref(ref, probe, wedge, part, mode, rep, ref_gain_db, box=4e-3):
         kw["eps"] = max(1e-5, float(np.median((np.abs(Am - Am.mean(0)) ** 2).sum(0).mean((0, 1)))) / (len(fr) - 1) / len(fr) / A.max())
     elif rep.noise is not None and g is not None:
         kw["eps"] = max(1e-5, (k1 - k0) * rep.noise.rms_at(g) ** 2 / A.max())
-    pc = calibrate_system_spectrum(crop, probe, wedge, part, None, [flaw], mode, **kw)
+    pc = calibrate_system_spectrum(crop, probe, wedge, part, None, [flaw], mode, keep=keep, **kw)
     if g is None:
         rep.warnings.append("参考反射体采集没有 gain_db，标定的 S(f) 按参考增益算")
         g = ref_gain_db
@@ -1699,7 +1718,7 @@ def _calibrate_ref(ref, probe, wedge, part, mode, rep, ref_gain_db, box=4e-3):
     on = np.abs(pc.s_cal) > 1e-3 * np.abs(pc.s_cal).max()
     tau = float(np.polyfit(pc.f_cal[on], np.unwrap(np.angle(pc.s_cal[on])), 1, w=np.abs(pc.s_cal[on]))[0] / (2 * np.pi))
     pc = replace(pc, s_cal=pc.s_cal * 10 ** ((ref_gain_db - g) / 20), interp_delay=tau)   # e^{-iωt}：延时 τ ↔ 相位 +ωτ
-    diag = spectrum_diagnostics(crop, pc, wedge, part, None, [flaw], mode, ref_gain_db=ref_gain_db)
+    diag = spectrum_diagnostics(crop, pc, wedge, part, None, [flaw], mode, ref_gain_db=ref_gain_db, keep=keep)
     diag.update(fs=fs, n_t=k1 - k0)
     return pc, diag
 

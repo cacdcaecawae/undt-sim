@@ -16,7 +16,7 @@ from .probe import CalibratedProbe, WedgeArray
 FS = 25e6
 
 
-def calibrate_system_spectrum(fmc, probe, wedge, part, T, flaws, mode="T", views=None, eps=1e-4):
+def calibrate_system_spectrum(fmc, probe, wedge, part, T, flaws, mode="T", views=None, eps=1e-4, keep=None):
     """用一个已知参考反射体（如标准深度的 SDH）的实测 FMCData 标定复数系统函数 S(f)，返回 CalibratedProbe。
 
     同几何、同时间窗用名义探头仿真 B，实测为 A，对全部收发对做最小二乘频域反卷积（Tikhonov 正则）：
@@ -25,9 +25,12 @@ def calibrate_system_spectrum(fmc, probe, wedge, part, T, flaws, mode="T", views
     S_cal 吸收激励、电声转换、电缆和测量模型里的频率相关常数：之后用 CalibratedProbe 仿真别的反射体，
     绝对幅值和波形直接对应实测。前提：参考体的几何、材料声速和衰减已知（衰减标定见 blocks/），时间窗包住参考回波。
     eps 按实测信噪比取（≈ 噪声功率 / 参考回波频带功率）：无噪声闭环里 eps = 1e-3/1e-4/1e-5 时预测幅值偏差 0.21/0.06/0.015 dB。
+    keep：(N, N) 布尔，只用这些收发对（实测里去掉的对已置 0，模型这边同样去掉，不然分母多算了它们，S 偏低）。
     """
     n_t = fmc.rf.shape[-1]
     B = np.fft.rfft(simulate_fmc(probe, wedge, part, T, flaws, mode, fmc.fs, n_t, t0=fmc.t0, views=views))
+    if keep is not None:
+        B *= keep[..., None]
     A = np.fft.rfft(fmc.rf)
     den = (np.abs(B) ** 2).sum((0, 1))
     H = (np.conj(B) * A).sum((0, 1)) / (den + eps * den.max())
