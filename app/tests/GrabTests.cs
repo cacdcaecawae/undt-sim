@@ -225,18 +225,27 @@ static class GrabTests
             Type gs = a.GetType("TpacGrab.GateStats", true), gf = a.GetType("TpacGrab.GrabFrame", true);
             object plane = a.GetType("TpacGrab.SumSpec", true).GetMethod("Parse").Invoke(null, new object[] { D("kind", "plane", "z_m", 0.01, "c_mps", 5900.0) });
             const int nn = 16, ns = 400;
-            Func<object, double> clipGate = spec =>
+            Func<object, Action<short[]>, double> clipGate2 = (spec, fill) =>
             {
                 var data = new short[nn * nn * ns];
-                data[(15 * nn + 0) * ns + 135] = 8191;   // 发 0 收 15（最远的一对，平面 10 mm、0.8 mm 间距挪 28 个采样）：原始门 [100, 120] 外，挪过的门 [128, 148] 里
+                fill(data);
                 object f = Activator.CreateInstance(gf);
                 foreach (var kv in new Dictionary<string, object> { { "N", nn }, { "Shots", nn }, { "Samples", ns }, { "T0", 0.0 }, { "Dt", 20e-9 }, { "Data", data } }) gf.GetField(kv.Key).SetValue(f, kv.Value);
                 object st = Activator.CreateInstance(gs, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, new object[] { new[] { new[] { 100 * 20e-9, 120 * 20e-9 } }, 0, spec, 0.8e-3, 2.25e6, 0.7 }, null);
                 gs.GetMethod("Add").Invoke(st, new object[] { f, null });
                 return Convert.ToDouble(((Dictionary<string, object>)gs.GetMethod("Metrics").Invoke(st, null))["clip_gate"]);
             };
+            // 发 0 收 15（最远的一对，平面 10 mm、0.8 mm 间距挪 28 个采样）：原始门 [100, 120] 外，挪过的门 [128, 148] 里
+            Func<object, double> clipGate = spec => clipGate2(spec, d => d[(15 * nn + 0) * ns + 135] = 8191);
             double withSum = clipGate(plane), raw = clipGate(null);
             Check(withSum > 0 && raw == 0, "合成 A 扫门里挪进来的外侧收发对削波算门内削波（clip_gate " + withSum + "）；不做合成 A 扫照旧只查原始门（" + raw + "）");
+            // 带通核两边各用 BandHalf 个样点（2.25 MHz、70 %、20 ns 是 42 个）：发 0 收 0（不挪）紧挨着门外的第 99 点削波也算；第 300 点够不着；
+            // 全帧削顶 clip_gate = 1（以前分母只算原始门，报 1.26，GPT 审查 2026-11-30）
+            double edge = clipGate2(plane, d => d[99] = 8191), edgeRaw = clipGate2(null, d => d[99] = 8191), far = clipGate2(plane, d => d[300] = 8191);
+            double full = clipGate2(plane, d => { for (int i = 0; i < d.Length; i++) d[i] = 8191; });
+            int half = (int)a.GetType("TpacGrab.SumSpec", true).GetMethod("BandHalf").Invoke(null, new object[] { 20e-9, 2.25e6, 0.7 });
+            Check(half == 42 && edge > 0 && edgeRaw == 0 && far == 0 && Math.Abs(full - 1) < 1e-12,
+                "合成 A 扫的削波连带通核用到的门边样点一起查（半宽 " + half + "）：门外第 99 点 " + edge + "、不做合成 A 扫 " + edgeRaw + "、第 300 点 " + far + "；全削顶 clip_gate " + full);
         }
         Type t = a.GetType("TpacGrab.PwSetup", true);
         object s = Activator.CreateInstance(t);

@@ -100,10 +100,13 @@ namespace TpacGrab
         /// 底面 111 倍；带通后孔 10.5 倍（对回波前的噪声）、底面 399 倍（PaStudio 存的一帧，CTFM 单阵元，2026-11-30）。PaStudio 成像前也有预处理。
         /// 窗两头当 0 补。
         /// </summary>
+        /// <summary>Band 核的半宽（采样）：±3.5σ。门里的滤波输出用到门两边各这么多个原始样点（2.25 MHz、70 %、50 MHz 是 42 个，0.83 µs；同 Python expcal._band_half）。</summary>
+        public static int BandHalf(double dt, double f0, double bw) { return (int)Math.Ceiling(3.5 * 2.355 / (2 * Math.PI * bw * f0) / dt); }
+
         public static double[] Band(double[] s, double dt, double f0, double bw)
         {
             double st = 2.355 / (2 * Math.PI * bw * f0);   // 时域高斯的 σ（s）
-            int h = (int)Math.Ceiling(3.5 * st / dt);
+            int h = BandHalf(dt, f0, bw);
             var k = new double[2 * h + 1];
             double norm = 0;
             for (int j = -h; j <= h; j++)
@@ -384,7 +387,8 @@ namespace TpacGrab
         int[] k0, k1;                        // 每个门的采样范围，闭区间 [k0, k1]
         int[] of;                            // 第 g 个门用第 of[g] 份统计（采样范围和前面的门相同时指向那一个）
         double[][] sum;                      // 每份：门内各点（[发收对][门内采样]，发收对 = 全部接收 × 全部发射）逐帧累加；算指标时就地除成平均帧
-        long[] clip;
+        long[] clip, seen;                   // 每份门：削波的样点数、查过的样点数（带合成 A 扫时比原始门多：挪过的段 + 带通核两边，clip_gate = clip / seen）
+        int half;                            // 合成 A 扫带通核的半宽（采样），没有合成 A 扫时 0
         Dictionary<string, object>[] res;
         readonly List<string> files = new List<string>();   // 每帧落盘的 .npy：第二遍从这里读
         int n, shots, samples, frames;       // n 个接收 × shots 次发射
@@ -413,7 +417,7 @@ namespace TpacGrab
                 First = f;
                 n = f.N; shots = f.Shots; samples = f.Samples; fullScale = f.FullScale;
                 int g = gates == null ? 1 : gates.Length;
-                k0 = new int[g]; k1 = new int[g]; of = new int[g]; sum = new double[g][]; clip = new long[g];
+                k0 = new int[g]; k1 = new int[g]; of = new int[g]; sum = new double[g][]; clip = new long[g]; seen = new long[g];
                 for (int i = 0; i < g; i++)
                 {
                     k0[i] = 0; k1[i] = samples - 1;
@@ -433,6 +437,7 @@ namespace TpacGrab
                 {
                     syn = new double[samples];
                     shift = new int[n * shots];
+                    half = SumSpec.BandHalf(f.Dt, f0, bw);
                     Func<double, double> x = e => (e - (n - 1) / 2.0) * pitch;
                     for (int r = 0; r < n; r++)
                         for (int a = 0; a < shots; a++)
@@ -449,16 +454,21 @@ namespace TpacGrab
                 if (of[g] != g) continue;
                 int nw = k1[g] - k0[g] + 1;
                 double[] s = sum[g];
-                long c = 0;
+                long c = 0, m = 0;
                 for (int p = 0; p < pairs; p++)
                 {
                     for (int i = 0, o = p * samples + k0[g], q = p * nw; i < nw; i++) { short v = d[o + i]; s[q + i] += v; if (Math.Abs((int)v) >= lim) c++; }
-                    // 合成 A 扫门里用到的是每一对「门 + 它挪的采样数」那一段：挪出原始门的那部分也查削波（以前只查原始门，浅平面配宽孔径时
-                    // 外侧收发对晚到原始门外、削波了没人查，增益线性照样合格，GPT 审查 2026-11-30）
-                    if (shift != null)
-                        for (int i = Math.Max(k1[g] + 1, k0[g] + shift[p]), e = Math.Min(samples - 1, k1[g] + shift[p]), o = p * samples; i <= e; i++) if (Math.Abs((int)d[o + i]) >= lim) c++;
+                    m += nw;
+                    // 合成 A 扫门里用到的是每一对「门 + 它挪的采样数」那一段、带通核两边再各多用 half 个：原始门外的这些样点也查削波
+                    // （以前只查原始门：浅平面配宽孔径时外侧收发对晚到原始门外、削波了没人查，增益线性照样合格；又漏了紧挨着门外、滤波核用得到的样点，
+                    // F13 的沉孔底只比底面门早 0.2 µs，GPT 审查 2026-11-30）
+                    if (shift == null) continue;
+                    int lo = Math.Max(0, k0[g] + shift[p] - half), hi = Math.Min(samples - 1, k1[g] + shift[p] + half), o0 = p * samples;
+                    for (int i = lo, e = Math.Min(hi, k0[g] - 1); i <= e; i++, m++) if (Math.Abs((int)d[o0 + i]) >= lim) c++;
+                    for (int i = Math.Max(lo, k1[g] + 1); i <= hi; i++, m++) if (Math.Abs((int)d[o0 + i]) >= lim) c++;
                 }
                 clip[g] += c;
+                seen[g] += m;
             }
             for (int i = 0; i < d.Length; i++) if (Math.Abs((int)d[i]) >= lim) clipAny++;
             total += d.Length;
@@ -513,7 +523,8 @@ namespace TpacGrab
                 mm[g] = m2; peaks[g] = peak;
                 r[g] = new Dictionary<string, object>
                 {
-                    { "clip_gate", clip[g] / ((double)len * M) }, { "peak_gate", peak }, { "rms_gate", Math.Sqrt(m2 / len) },
+                    // clip_gate 按真查过的样点数（以前分母只算原始门，带合成 A 扫时全削顶报 1.26）
+                    { "clip_gate", clip[g] / (double)seen[g] }, { "peak_gate", peak }, { "rms_gate", Math.Sqrt(m2 / len) },
                     { "snr_gate_db", null }, { "frame_corr_min", null }, { "jitter_samples", null }, { "noise_rms", null },
                 };
             }
