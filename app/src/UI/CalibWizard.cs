@@ -1708,7 +1708,7 @@ namespace UndtSim
             double[] w = manualWindows.TryGetValue(key, out mine) ? mine : sug;   // 自己设过这个回波的窗就用自己的
             bool plane = atWall || b != null && b.Step > 0 && Math.Abs(depthMm - b.Step) < 1e-6;   // 底面、台阶面按平面对齐，孔按一个点
             double pulse = 1 / (S.Bw * S.F0);
-            double tol = atWall ? Math.Max(1e-6, 0.1 * tp) : double.IsNaN(k) ? Math.Max(1e-6, 0.03 * tp) : Math.Max(3 * pulse, 0.005 * tp);
+            double tol = atWall ? Math.Max(1e-6, 0.1 * tp) : double.IsNaN(k) ? Math.Max(1e-6, 0.03 * tp) : SearchTol(S, b, depthMm, kk);
             double[] manual;
             bool hand = manualGates.TryGetValue(key, out manual);
             double lo = hand ? manual[0] : tp - tol, hi = hand ? manual[1] : tp + tol;
@@ -1857,13 +1857,29 @@ namespace UndtSim
             bool flat = false;
             for (double k = 0.9; k <= 1.1; k += dk)
             {
-                int s = amp(peak(k * tWall, q)) + (tStep > 0 ? amp(peak(k * tStep, q)) : 0);
+                int sw = amp(peak(k * tWall, q)), ss = tStep > 0 ? amp(peak(k * tStep, q)) : 0, s = sw + ss;
+                // 「台阶面」那处比「底面」那处强得多的 k 不算：沉孔底那一圈比整个底面小，削波时一样高。宽孔径放在细试块上，底面后面跟着侧壁、底面夹角的角反射
+                // （中间的阵元晚 2·(√(e² + z²) − z)/c，F13-380 是 1.64 µs，和台阶面到底面的 1.69 µs 几乎一样）：k 偏大 1.2 % 时台阶面落在底面上、底面落在角反射上，
+                // 分数比对的还高（td-test-2 2026-12-01，128 阵元：比例认成 1.030、对的是 1.018，孔、台阶面、底面的门全跟着偏后，孔的门框到了底面上）
+                if (ss > sw + sw / 4) { flat = false; continue; }
                 if (s > bestScore) { bestScore = s; k1 = k2 = k; flat = true; }
                 else if (s == bestScore && flat) k2 = k;
                 else flat = false;
             }
             int km = peak((k1 + k2) / 2 * tWall, h);   // 削波、宽回波时分数在一段 k 上一样高：取这一段的中间，不取边
             return km >= 0 && Math.Abs(a[km]) > floor ? km : -1;
+        }
+
+        /// <summary>定了到时比例 k 以后，在这块上找某个回波的半宽：预测 × k ± 0.5 %（至少 3 个脉冲长），但不超过到这块上最近的另一个回波（孔、台阶面、底面）的一半。
+        /// 3 个脉冲（2.25 MHz 70 % 是 1.9 µs）比 F13-380 台阶面到底面的 1.69 µs 还宽：比例认对了，找台阶面也会框到比它强 4 倍的底面上
+        /// （td-test-2 2026-11-30 台阶面的门 136.22–137.73 µs 就在台阶面峰 136.16 µs 之后）。</summary>
+        internal static double SearchTol(CalibSession s, CalBlock b, double depthMm, double k)
+        {
+            double tol = Math.Max(3 / (s.Bw * s.F0), 0.005 * s.Time(depthMm) * k);
+            if (b != null)
+                foreach (double f in new[] { b.Kind == "plane" ? 0 : b.Depth, b.Step, b.Backwall ? b.Height : 0 })
+                    if (f > 0 && Math.Abs(f - depthMm) > 1e-6) tol = Math.Min(tol, Math.Abs(s.Time(f) - s.Time(depthMm)) * k / 2);
+            return tol;
         }
 
         /// <summary>已经定了的到时比例（没定、定不出来都是 1）：同一窗里第二个特征（底面）的名义门跟着它。</summary>

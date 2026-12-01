@@ -2521,6 +2521,20 @@ class UiSmokeTest
         Check(Math.Abs(CalibWizard.NoiseOf(nz) / 100 - 1) < 0.1 && Math.Abs(CalibWizard.NoiseOf(tail) / 100 - 1) < 0.1 && CalibWizard.NoiseOf(new int[0]) == 0,
             "噪声按分段 RMS 的下四分位估（夹三个回波 / 后 40 % 全是回波）：" + CalibWizard.NoiseOf(nz).ToString("0.0") + " / " + CalibWizard.NoiseOf(tail).ToString("0.0") + "，应约 100");
         Check(kd >= 0 && Math.Abs(kd * 40e-9 / 135.59e-6 - 1.02) < 0.002, "认底面 F13-5/380/3（沉孔底离底面 1.7 µs、孔底也在范围里，都削波）：比例 " + (kd * 40e-9 / 135.59e-6).ToString("F4") + "，应为 1.0200");
+        // 128 阵元放在 F13-5-380-2（Φ125）上（td-test-2 2026-12-01 实测的相对强弱）：台阶面 0.23、底面 1、底面后 1.64 µs 的侧壁角反射 0.55，都晚 1.8 %；
+        // 以前「台阶面→底面、底面→角反射」那一对分数更高，比例认成 1.030
+        int[] corner = new int[4500];
+        foreach (var e in new[] { Tuple.Create(133.90e-6 * 1.018, 1900), Tuple.Create(135.59e-6 * 1.018, 8000), Tuple.Create(135.59e-6 * 1.018 + 1.64e-6, 4400) })
+            for (int i = -8; i <= 8; i++) corner[(int)Math.Round(e.Item1 / 40e-9) + i] = (int)(e.Item2 * Math.Cos(Math.PI * i / 8.0) * ((i & 1) == 0 ? 1 : -1));
+        int kc = CalibWizard.WallPeak(corner, 0, 40e-9, 135.59e-6, 133.90e-6, 0.635e-6, floor);
+        Check(kc >= 0 && Math.Abs(kc * 40e-9 / 135.59e-6 - 1.018) < 0.002, "认底面：底面后面跟着侧壁角反射（比台阶面强）时不错位：比例 " + (kc * 40e-9 / 135.59e-6).ToString("F4") + "，应为 1.0180");
+        // 比例认对了以后找台阶面的范围不能够到底面（F13-380 只差 1.69 µs，3 个脉冲 1.9 µs 会框到比它强 4 倍的底面）；找孔照旧 ±3 个脉冲
+        var s380 = new CalibSession { Cl = 5900, F0 = 2.25e6, Bw = 0.7 };
+        var b380 = new CalBlock { Depth = 380, Dia = 2, Height = 400, Side = 62.5, Step = 395 };
+        double tolStep = CalibWizard.SearchTol(s380, b380, 395, 1.018), tolHole = CalibWizard.SearchTol(s380, b380, 380, 1.018);
+        double stepTo = s380.Time(395) * 1.018 + tolStep, wallLead = s380.Time(400) * 1.018 - 0.32e-6;
+        Check(stepTo < wallLead && Math.Abs(tolHole - 3 / (0.7 * 2.25e6)) < 1e-12,
+            "找台阶面的范围到 " + (stepTo * 1e6).ToString("F2") + " µs、够不到底面（起跳 " + (wallLead * 1e6).ToString("F2") + " µs）；找孔 ±" + (tolHole * 1e6).ToString("F2") + " µs");
         // 侧壁护栏线按孔径最外的阵元算（GPT 审查 #6）：64 阵元 0.6 mm、孔深 25、侧壁距 25 mm → 合成 A 扫上 1.45 µs（只按中心声轴是 5.24 µs）；
         // td-test-2 的 128 阵元 0.8 mm 放在 F13-5-380-2（Φ125）上、380 mm 深 → 0.64 µs；阵列够到墙 → 0
         var cs = new CalibSession { Elements = 64, Pitch = 0.6e-3, Cl = 5900 };
