@@ -364,6 +364,34 @@ namespace UndtSim
             return inside / (double)(shots * n);
         }
 
+        /// <summary>回波前沿比峰早多少（s）：半个脉宽，至少 0.3 µs。向导的门、求解端去掉收发对（undtcal._lead）判「侧壁波进没进门」用同一个数。</summary>
+        public double Lead { get { return Math.Max(0.3e-6, 0.5 / (Bw * F0)); } }
+
+        /// <summary>求解时还用得上的收发对占多少（0–1）：同 undtcal._sidewall_keep——第 (i, j) 对的回波比合成 A 扫的峰晚 d_ij 到（同 Coverage），侧壁波再晚绕墙那一截
+        /// （孔：两腿里绕墙多走的较短那一截，一腿按侧壁镜像的缺陷；平面：经侧壁、平面的角反射）。侧壁波前沿（提前 Lead）落在门尾前、阵元伸出端面的对是脏的；
+        /// 有脏的就连同回波被门截断（峰在门尾前 Lead 之后）的对一起去掉，没有脏的一对都不去掉。end：门尾离峰多远（s）。walls：有没有因为侧壁去掉的对。
+        /// 孔在声轴上、探头放在端面正中。宽孔径放在细试块上照样采，求解端只用剩下的对，档案照样是全孔径的（2026-11-30 用户：128 阵元在 F13-380 上采、仿真要全部阵元）。</summary>
+        public double Clean(double depthMm, double sideMm, bool plane, double end, out bool walls, int elements = 0)
+        {
+            int n = elements > 0 ? elements : Elements;
+            double z = depthMm / 1e3, e = sideMm / 1e3, lead = Lead;
+            Func<double, double, double> h = (a, b) => Math.Sqrt(a * a + b * b);
+            var x = Enumerable.Range(0, n).Select(k => (k - (n - 1) / 2.0) * Pitch).ToArray();
+            var leg = x.Select(xk => Math.Min(h(2 * e - xk, z), h(2 * e + xk, z)) - h(xk, z)).ToArray();   // 孔：这个阵元那一腿绕墙多走多少
+            int dirty = 0, cut = 0;
+            for (int i = 0; i < n; i++)
+                for (int j = 0; j < n; j++)
+                {
+                    double d = (plane ? h(x[i] - x[j], 2 * z) : h(x[i], z) + h(x[j], z)) - 2 * z;
+                    double w = plane ? Math.Min(h(2 * e - x[i] - x[j], 2 * z), h(2 * e + x[i] + x[j], 2 * z)) - h(x[i] - x[j], 2 * z) : Math.Min(leg[i], leg[j]);
+                    if (!(e > 0)) w = double.PositiveInfinity;
+                    if (e > 0 && (Math.Abs(x[i]) >= e || Math.Abs(x[j]) >= e) || (d + w) / Cl - lead < end) dirty++;
+                    else if (d / Cl > end - lead) cut++;
+                }
+            walls = dirty > 0;
+            return 1 - (dirty + (walls ? cut : 0)) / (double)(n * n);
+        }
+
         /// <summary>登记一次已验收的采集（grab / import 的响应）：一个采集组 + 它这一批的记录。同名的组是重采：引用换成新的这一批
         /// （采集程序按批次号写新文件、从不覆盖，上一批的文件留在盘上；没验收的批次由调用方删掉，见 DeleteFiles）。</summary>
         public CalAcq Add(Dictionary<string, object> resp, CalAcq a, string specimen, string material)

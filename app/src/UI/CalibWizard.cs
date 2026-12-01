@@ -1129,9 +1129,7 @@ namespace UndtSim
         {
             if (building || IsDisposed) return;
             summary.Text = S.ProbeId + " · " + S.Elements + " 阵元 · " + Theme.Num(S.F0 / 1e6, "0.##") + " MHz · " + (rate.Selected == 0 ? "50" : "25") + " MHz 采样 · " + S.MaterialName;
-            string hard = ApertureAdvice();   // 孔：到了那一步会被拦（红）；只有底面 / 台阶面和侧壁波分不开：照样采、衰减不准（橙）
-            apertureNote.Text = hard ?? PlaneAdvice() ?? "";
-            apertureNote.ForeColor = hard != null ? Theme.Red : Theme.Orange;
+            apertureNote.Text = ApertureAdvice() ?? "";   // 只是提示（照样能采），不拦
             apertureNote.Visible = apertureNote.Text.Length > 0;
             depthNote.Text = DepthAdvice() ?? "";
             depthNote.Visible = depthNote.Text.Length > 0;
@@ -1158,60 +1156,41 @@ namespace UndtSim
 
         // ---------------- 探头孔径、试块深度：采之前就能看出来标不准的 ----------------
 
-        /// <summary>要用到的反射体（名字、深 mm、侧壁距 e mm、是不是平面）：体检样件底面、试块清单的孔 / 台阶面 / 底面、目标件底面和留出缺陷；没有侧壁（e = 0）的不列。</summary>
+        /// <summary>求解时要按幅值用、会逐对去掉侧壁对的反射体（名字、深 mm、侧壁距 e mm、是不是平面）：试块清单的孔、只有底面的阶梯块的底面、
+        /// 量衰减的目标件底面（不同批）、留出缺陷；没有侧壁（e = 0）的不列。体检样件（门画在合成 A 扫上，不去掉对）、有孔试块的台阶面 / 底面（只当到时）不算。</summary>
         IEnumerable<Tuple<string, double, double, bool>> SideFeatures()
         {
-            CalBlock q = QcPicked;
-            if (q != null && q.Side > 0) yield return Tuple.Create(q.Id + " 的底面", q.Height, q.Side, true);
             foreach (CalBlock b in S.Blocks.Where(b => b.Side > 0))
             {
                 if (b.Kind != "plane") yield return Tuple.Create(b.Id + " 的孔", b.Depth, b.Side, false);
-                if (b.Step > 0) yield return Tuple.Create(b.Id + " 的台阶面", b.Step, b.Side, true);
-                if (b.Backwall) yield return Tuple.Create(b.Id + " 的底面", b.Height, b.Side, true);
+                else if (b.Backwall) yield return Tuple.Create(b.Id + " 的底面", b.Height, b.Side, true);
             }
             if (!double.IsNaN(S.TargetT) && S.TargetSide > 0)
             {
-                yield return Tuple.Create("目标件底面", S.TargetT, S.TargetSide, true);
+                if (!S.SameBatch) yield return Tuple.Create("目标件底面", S.TargetT, S.TargetSide, true);
                 if (!double.IsNaN(S.Holdout.Depth)) yield return Tuple.Create("留出缺陷", S.Holdout.Depth, S.TargetSide, false);
             }
         }
 
-        /// <summary>探头孔径对哪块试块 / 工件太宽：最外的阵元离侧壁太近，侧壁波（SideDelay）比回波晚得装不下一个脉冲（同 GateEnd：护栏线前要放得下 1 / 带宽），
-        /// 到了那一步对准时就会拦（「侧壁太近」）。采之前在第 ① 步就说，并按同一规则算出「用中间几个阵元」都放得下——连上设备后探头参数锁死，到第 ② 步才发现要重来。
-        /// td-test-2（2026-11-30）：128 阵元 0.8 mm（102 mm）放在 F13-5-380-2（Φ125）上，最外的阵元离侧壁 11.7 mm，孔的侧壁波只晚 0.64 µs；参考孔回放偏 −5 ~ −13 dB。</summary>
+        /// <summary>探头孔径对哪块试块 / 工件偏宽到不划算：照样能采——侧壁波进门、回波被门截断、伸出端面的收发对求解时逐对去掉（Clean，同 undtcal._sidewall_keep），
+        /// 档案照样是全孔径的；剩下的不到三成时在第 ① 步橙字说（S、幅值只靠这一点对，噪声大），并按同一个量算出用中间几个阵元就都过三成（二分，Sync 里算得快）。
+        /// 以前侧壁一近就红字、对准时拦，宽孔径只能少用阵元，档案就不是全孔径的（2026-11-30 用户：128 阵元在 F13-380 上采、仿真要全部阵元）。
+        /// 几何推算（128 阵元 0.8 mm、2.25 MHz 70 %，门按 GateEnd）：F13-5-380（Φ125）的孔还剩 82 %、F13-5-255（Φ100）52 %、Φ160 × 420 的孔 100 %、它的底面 66 %；
+        /// Φ50 的 F13（5 MHz）只剩 3–8 %。</summary>
         internal string ApertureAdvice()
         {
             var feats = SideFeatures().ToList();
-            double need = 1 / (S.Bw * S.F0);
-            // 孔：护栏线前装不下一个脉冲，对准时就拦（GateEnd）。平面不拦（两平面镜像的侧壁波躲不开，对准时橙字），只在阵列伸出侧壁、根本放不上时算太宽
-            Func<int, Tuple<string, double, double, bool>> worst = k => feats.FirstOrDefault(f => f.Item4 ? S.SideDelay(f.Item2, f.Item3, k, true) <= 0 : S.SideDelay(f.Item2, f.Item3, k) - 0.3e-6 < need);
-            var bad = worst(S.Elements);
-            if (bad == null) return null;
-            int best = 0;
-            for (int k = S.Elements - 1; k >= 8 && best == 0; k--) if (worst(k) == null) best = k;
-            double a = (S.Elements - 1) * S.Pitch * 1e3, gap = bad.Item3 - a / 2;
-            string s = "探头孔径 " + Theme.Num(a, "0.#") + " mm（" + S.Elements + " 阵元）对 " + bad.Item1 + "（直径 " + Theme.Num(2 * bad.Item3, "0.#") + " mm）太宽："
-                + (gap > 0 ? "最外的阵元离侧壁 " + Theme.Num(gap, "0.#") + " mm，侧壁波只比回波晚 " + Theme.Num(S.SideDelay(bad.Item2, bad.Item3) * 1e6, "0.00") + " µs，门里装不下一个脉冲"
-                           : "阵列比它还宽、伸到侧壁外");
-            return s + (best > 0 ? "。用中间 " + best + " 个阵元（起始阵元 " + (S.FirstElement + (S.Elements - best) / 2) + "，「修改参数」里改；已连接的先断开）"
-                                 : "。用中间几个阵元也不行：换更宽的试块");
-        }
-
-        /// <summary>量衰减用的底面（目标件底面——不同批时；只有底面的阶梯试块）和侧壁波分不开：最外的阵元经侧壁、底面两次反射（SideDelay plane）比底波晚得装不下一个脉冲。
-        /// 照样能采、到时照用，但幅值混着侧壁波，求解端把衰减降成表观值（undtcal._sidewall_downgrade）。孔放得下时（ApertureAdvice 没话说）在第 ① 步橙字说，并按同一规则算出
-        /// 「要量准衰减用中间几个阵元」：Φ160 × 420 配 128 阵元 0.8 mm、2.25 MHz 最多 80 个（几何推算）。有孔的试块的底面、台阶面只用到时，不算（GPT 审查 2026-11-30）。</summary>
-        internal string PlaneAdvice()
-        {
-            var planes = S.Blocks.Where(b => b.Side > 0 && b.Kind == "plane" && b.Backwall).Select(b => Tuple.Create(b.Id + " 的底面", b.Height, b.Side)).ToList();
-            if (!S.SameBatch && !double.IsNaN(S.TargetT) && S.TargetSide > 0) planes.Add(Tuple.Create("目标件底面", S.TargetT, S.TargetSide));
-            double need = 1 / (S.Bw * S.F0);
-            Func<int, Tuple<string, double, double>> mixed = k => planes.FirstOrDefault(f => S.SideDelay(f.Item2, f.Item3, k, true) - 0.3e-6 < need);
-            var bad = mixed(S.Elements);
-            if (bad == null) return null;
-            int best = 0;
-            for (int k = S.Elements - 1; k >= 8 && best == 0; k--) if (mixed(k) == null) best = k;
-            return bad.Item1 + "（直径 " + Theme.Num(2 * bad.Item3, "0.#") + " mm）和侧壁波分不开：最外的阵元经侧壁、底面两次反射只晚 " + Theme.Num(S.SideDelay(bad.Item2, bad.Item3, 0, true) * 1e6, "0.00")
-                + " µs，照样能采、到时照用，衰减只是表观值" + (best > 0 ? "。要量准衰减用中间 " + best + " 个阵元（起始阵元 " + (S.FirstElement + (S.Elements - best) / 2) + "，「修改参数」里改）" : "。用中间几个阵元也分不开");
+            Func<int, Tuple<string, double, double, bool>, double> use = (k, f) =>
+                S.Clean(f.Item2, f.Item3, f.Item4, GateEnd(0, S.SideDelay(f.Item2, f.Item3, k, f.Item4), f.Item4), out _, k);
+            var worst = feats.Select(f => Tuple.Create(f, use(S.Elements, f))).OrderBy(p => p.Item2).FirstOrDefault();
+            if (worst == null || worst.Item2 >= 0.3) return null;
+            Func<int, bool> fits = k => feats.All(f => use(k, f) >= 0.3);
+            int lo = 8, hi = S.Elements - 1, best = 0;   // 阵元越少剩得越多（大体单调）：二分找最多的那个
+            while (lo <= hi) { int k = (lo + hi) / 2; if (fits(k)) { best = k; lo = k + 1; } else hi = k - 1; }
+            var bad = worst.Item1;
+            return "探头孔径 " + Theme.Num((S.Elements - 1) * S.Pitch * 1e3, "0.#") + " mm（" + S.Elements + " 阵元）对 " + bad.Item1 + "（直径 " + Theme.Num(2 * bad.Item3, "0.#")
+                + " mm）太宽：照样能采，但侧壁波进门、伸出端面的收发对求解时要去掉，只剩 " + Theme.Num(100 * worst.Item2, "0") + " %，S、幅值只靠这些对"
+                + (best > 0 ? "。用中间 " + best + " 个阵元（起始阵元 " + (S.FirstElement + (S.Elements - best) / 2) + "，「修改参数」里改；已连接的先断开）就都过三成" : "。换更宽的试块");
         }
 
         /// <summary>试块清单的孔、台阶面 / 底面是不是都挤在一个深度（同类声程差 &lt; 10 %，同求解端）：那样声速和零点分不开，求解沿用手册声速，衰减也标不准。
@@ -1378,7 +1357,7 @@ namespace UndtSim
             // 噪底 8 帧和 32 帧差 ≤ 0.1 %（16 / 32 / 128 阵元模拟）；8 是帧间独立性检查（到 lag 4）够用的最少帧数
             baseGain = Num(20, -20, 100); noiseFrames = Num(8, 2, 1000, true); digitalGain = Num(0, -40, 80);
             summary = Text2("", Theme.Text);
-            apertureNote = Text2("", Theme.Red, Theme.Small);
+            apertureNote = Text2("", Theme.Orange, Theme.Small);
             apertureNote.MaximumSize = new Size(Theme.Px(500), 0);
             editArea = new FlowLayoutPanel { FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, BackColor = Theme.Panel, Margin = new Padding(0, 0, 0, Theme.Px(4)), Visible = false };
             editArea.Controls.AddRange(new[]
@@ -1687,15 +1666,15 @@ namespace UndtSim
             return new[] { UndtJson.Num(w, "start_s"), UndtJson.Num(w, "range_s") };
         }
 
-        /// <summary>门的后沿（#13）：峰后 2.5 µs，但不越过最早侧壁波的护栏线；护栏线内连一个脉冲（1 / 带宽）都装不下，这个位置就不能做定量（不再硬留 0.4 µs 放行）。
-        /// plane（底面、台阶面）不拦：两平面镜像的侧壁波躲不开（宽孔径放在细试块上只晚零点几 µs），门收到护栏线就切进回波；门留一个脉冲，对准时橙字说幅值混着侧壁波。</summary>
+        /// <summary>门的后沿（#13）：峰后 2.5 µs，但不越过最早侧壁波的护栏线。护栏线内连一个脉冲（1 / 带宽）都装不下时不拦：孔、平面都收在峰后一个脉冲 + Lead，
+        /// 侧壁波进了门的那几对求解端逐对去掉（undtcal._sidewall_keep，CalibSession.Clean 算还剩多少）。以前孔在这里就拦「侧壁太近」，宽孔径只能少用阵元、档案就不是全孔径的
+        /// （2026-11-30 用户：128 阵元在 F13-380 上采、仿真要全部阵元）。峰后一个脉冲 + Lead（2.25 MHz 70 % 是 0.95 µs）按几何试过：F13-5-380（Φ125）配 128 阵元 0.8 mm，
+        /// 门尾在峰后 0.95 µs 时还剩 82 % 的对，1.5 µs 剩 54 %、2.5 µs 剩 5 %（侧壁波进来）；再早就截掉外侧一半多的对自己的回波。</summary>
         double GateEnd(double te, double side, bool plane = false)
         {
             if (double.IsInfinity(side)) return te + 2.5e-6;
-            double avail = side - 0.3e-6, need = 1 / (S.Bw * S.F0);   // 回波起跳约在峰前 0.3 µs，护栏线 = 起跳 + side
-            if (avail < need && plane) return te + need;
-            if (avail < need)
-                throw new InvalidOperationException("侧壁太近：最早侧壁波只比回波晚 " + Theme.Num(avail * 1e6, "0.00") + " µs，门里装不下一个完整脉冲（要 ≥ " + Theme.Num(need * 1e6, "0.00") + " µs）：这个位置不能用于定量（换离侧壁远的位置或更宽的试块）");
+            double avail = side - S.Lead, need = 1 / (S.Bw * S.F0);   // 回波起跳在峰前 Lead，护栏线 = 起跳 + side
+            if (avail < need) return te + need + S.Lead;   // 平面也留 Lead：只留一个脉冲时 5 MHz 的门尾早于「峰 + Lead」，求解端会把几乎每一对都当成回波被截断去掉
             return te + Math.Min(2.5e-6, avail);
         }
 
@@ -1706,7 +1685,7 @@ namespace UndtSim
             double tp = S.Time(depthMm) * k, side = S.SideDelay(depthMm, sideMm, 0, plane);
             // 平面和侧壁波分不开时 GateEnd 只留一个脉冲：名义到时后面照样留手册声速的 3 %，不然声速差 1 % 时深的底波整个落在门外
             // （GPT 审查 2026-11-30：导入 Φ160 × 420、实际 5850 m/s，底波峰 143.59 µs，门止于 143.01 µs，照样登记）
-            bool mixed = plane && !double.IsInfinity(side) && side - 0.3e-6 < 1 / (S.Bw * S.F0);
+            bool mixed = plane && !double.IsInfinity(side) && side - S.Lead < 1 / (S.Bw * S.F0);
             double end = double.IsInfinity(side) ? tp + 0.03 * tp + 2.5e-6 : Math.Min(tp + 0.03 * tp + 2.5e-6, GateEnd(mixed ? 1.03 * tp : tp, side, plane));
             return new[] { 0.97 * tp - 1.5e-6, end };
         }
@@ -1754,10 +1733,11 @@ namespace UndtSim
             double peakX = km < 0 ? 0 : Math.Abs(a[km]);
             bool none = !hand && (km < 0 || peakX <= floor && !Clipped(r));
             bool amb = !hand && km >= 0 && !(kw >= 0 && tStep > 0) && TwoPeaks(a, k0, k1, km, (int)Math.Ceiling(2 * pulse / dt), floor);   // 台阶面已经按位置认开了，不算「两个差不多高」
-            double te = none || km < 0 ? tp : t0 + km * dt, side = S.SideDelay(depthMm, double.IsNaN(sideMm) ? (b == null ? 0 : b.Side) : sideMm, 0, plane);
+            double sideAt = double.IsNaN(sideMm) ? (b == null ? 0 : b.Side) : sideMm;
+            double te = none || km < 0 ? tp : t0 + km * dt, side = S.SideDelay(depthMm, sideAt, 0, plane);
             if (atWall && !none) KeepScale(b, te / tp);   // 对准底面本身：顺手记下到时比例
             Scope.Clear();
-            Scope.Guard = double.IsInfinity(side) ? double.NaN : te - 0.3e-6 + side;   // 先画护栏线：门放不下时也看得到为什么
+            Scope.Guard = double.IsInfinity(side) ? double.NaN : te - S.Lead + side;   // 先画护栏线：门越过它时也看得到为什么
             double[] gate = hand ? (double[])manual.Clone() : new[] { te - 1.5e-6, GateEnd(te, side, plane) };
             target["gate_s"] = gate;
             target["_te"] = te; target["_tp"] = S.Time(depthMm); target["_amb"] = amb; target["_key"] = key; target["_side"] = side;   // _tp：按手册声速（到时差提示灯比的是它）
@@ -1769,11 +1749,14 @@ namespace UndtSim
             bool ctfm = target.ContainsKey("tx_plan");   // 留出缺陷按 CTFM 采：按这次的发法算盖住多少收发对
             double cov = S.Coverage(depthMm, plane, te, gate, ctfm ? (int)txCount.Value : 1, ctfm ? (int)txStep.Value : 1), half = (S.Elements - 1) * S.Pitch / 2, late = 2 * (Math.Sqrt(depthMm * depthMm / 1e6 + half * half) - depthMm / 1e3) / S.Cl;
             target["_cov"] = cov;
-            if (!none && cov < 0.9)
+            // 侧壁波进了门（宽孔径放在细试块上）：照样采，求解端逐对去掉侧壁波进门、回波被门截断、阵元伸出端面的收发对，只用剩下的标 S、读幅值（Clean，同 undtcal._sidewall_keep）
+            bool walls = false;
+            double use = sideAt > 0 ? S.Clean(depthMm, sideAt, plane, gate[1] - te, out walls) : 1;
+            target["_use"] = walls ? use : double.NaN;
+            if (!none && walls)
+                Say("最外几个阵元的侧壁波进了门：照样采，求解时去掉这几对，门盖住、又不混侧壁波的收发对还剩 " + Theme.Num(100 * use, "0") + " %（S、幅值只用它们，档案照样是全孔径的）", Theme.Orange);
+            else if (!none && cov < 0.9)
                 Say("门只盖住 " + Theme.Num(100 * cov, "0") + " % 的收发对：孔径两头的回波比中间最多晚 " + Theme.Num(late * 1e6, "0.0") + " µs 到、落在门外，验收和求解都不用它们（屏上的合成 A 扫是对齐后的）。要用全孔径就用中间一段阵元", Theme.Orange);
-            // 底面 / 台阶面：两平面镜像的侧壁波门切不开（GateEnd 不拦平面）——到时照用，幅值混着侧壁波（目标件底波的衰减不准）
-            if (!none && plane && !double.IsInfinity(side) && side - 0.3e-6 < 1 / (S.Bw * S.F0))
-                Say("这个面的侧壁波（最外的阵元经侧壁、这个面两次反射）只比它晚 " + Theme.Num(side * 1e6, "0.00") + " µs，门切不开：到时照用，幅值混着侧壁波（衰减不准）；要分开就用中间一段阵元", Theme.Orange);
             if (gate[0] < w[0] || gate[1] > w[0] + w[1]) Say("采集窗（" + Us(w[0]) + " – " + Us(w[0] + w[1]) + " µs）没盖住门（" + Us(gate[0]) + " – " + Us(gate[1]) + " µs）：放宽 A 扫下面的采集窗，或点「按试块建议」", Theme.Orange);
             if (amb) Say("预测到时附近有两个差不多高的回波：在右边 A 扫上把门拖到要的那个上（拖过的门之后照用）", Theme.Orange);
             if (none)
@@ -1783,6 +1766,8 @@ namespace UndtSim
 
         double[] AimGate { get { return target == null ? null : (double[])target["gate_s"]; } }
         internal double[] CurrentGate { get { return AimGate; } }
+        /// <summary>这次对准求解时还用得上的收发对占多少（Clean）；没有因为侧壁去掉的对是 NaN。</summary>
+        internal double CurrentUse { get { object u; return target != null && target.TryGetValue("_use", out u) ? (double)u : double.NaN; } }
         internal double ScaleOf(CalBlock b) { return Known(b); }
 
         /// <summary>找峰范围 [k0, k1] 里除了主峰 km，离它 skip 个采样（两个脉冲长：同一个回波的副瓣不算）以外还有没有差不多高（≥ 70 %）的；
@@ -2069,7 +2054,7 @@ namespace UndtSim
             double te = t0 + km * dt;
             target["_te"] = te;
             object side;
-            if (target.TryGetValue("_side", out side) && !double.IsInfinity((double)side)) { Scope.Guard = te - 0.3e-6 + (double)side; Scope.Invalidate(); }
+            if (target.TryGetValue("_side", out side) && !double.IsInfinity((double)side)) { Scope.Guard = te - S.Lead + (double)side; Scope.Invalidate(); }
         }
 
         internal async Task Preview()   // 实时预览一帧（live 每 300 ms 一次；测试直接调）
@@ -2729,7 +2714,7 @@ namespace UndtSim
             ReadTarget();
             int m = bwMount;
             if (!Import) await AimBackwall();
-            // 侧壁距进门（护栏线前收门）和观测（#13）：装不下一个脉冲时 NominalGate / Aim 已经报「不能用于定量」
+            // 侧壁距进门（护栏线前收门）和观测（#13）：装不下一个脉冲时照样采，侧壁波进门的收发对求解端逐对去掉（GateEnd）
             var a = new CalAcq { Group = "tgt-bw-m" + m, Purpose = "tgt-bw", Mount = m, Gain = tgtGain.Value, Snap = new CalBlock { Kind = "plane", Depth = S.TargetT, Height = S.TargetT, Side = S.TargetSide, Dia = 0 } };
             a.Gate = Import ? NominalGate(S.TargetT, S.TargetSide, 1, true) : AimGate;
             await Acquire(a, 1, "target", CalibSession.TargetMat, "目标件底波（低增益）");

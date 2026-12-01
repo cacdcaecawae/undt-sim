@@ -2355,22 +2355,23 @@ class UiSmokeTest
         {
             Check(cw.nEl.Value == 128 && Math.Abs(cw.pitch.Value - 0.8) < 1e-9 && Math.Abs(cw.width.Value - 0.7) < 1e-9 && cw.elev.Value == 12 && cw.f0.Value == 5 && cw.summary.Text.Contains("128 阵元 · 5 MHz"),
                 "接触式工程打开向导：探头用工程的 128 阵元 / 0.8 / 0.7 / 12 mm / 5 MHz，摘要「" + cw.summary.Text + "」");
-            // 探头孔径对试块太宽（td-test-2：128 阵元 0.8 mm = 102 mm 放在 Φ50 / Φ125 的 F13 上，侧壁波进门）：第 ① 步连接前就红字说，建议的「中间几个阵元」按同一规则再算一遍放得下
+            // 探头孔径对试块太宽（128 阵元 0.8 mm = 102 mm 放在 Φ50 的 F13 上，大半个阵列伸出端面）：照样能采，但求解用得上的收发对不到三成——
+            // 第 ① 步连接前就橙字说（不拦），建议的「中间几个阵元」按「护栏线前装得下一个脉冲」再算一遍就不用去掉
             string adv = cw.ApertureAdvice();
             var mm = adv == null ? null : System.Text.RegularExpressions.Regex.Match(adv, "用中间 (\\d+) 个阵元");
             int sug = mm != null && mm.Success ? int.Parse(mm.Groups[1].Value) : 0;
             cw.S.Elements = sug > 0 ? sug : 128;
-            Check(sug >= 8 && sug < 128 && cw.ApertureAdvice() == null && cw.apertureNote.Text == adv, "128 阵元 0.8 mm 对 Φ50 的 F13 太宽：第 ① 步就提示，建议中间 " + sug + " 个（按它算放得下）：" + adv);
-            // 量衰减的底面和侧壁波分不开（GPT 审查 2026-11-30）：td-test-2 那根 Φ160 × 420 当目标件（不同批）、128 阵元 0.8 mm、2.25 MHz 70 % →
-            // 橙字「要量准衰减用中间 80 个」（几何：a ≤ 31.8 mm），按它算分得开；导入的名义门照样留声速容差：声速慢 0.86 %（5850 / 5900）的底波还在门里
+            Check(sug >= 8 && sug < 128 && cw.ApertureAdvice() == null && cw.apertureNote.Text == adv && cw.apertureNote.ForeColor == Theme.Orange,
+                "128 阵元 0.8 mm 对 Φ50 的 F13 太宽：第 ① 步橙字提示（不拦），建议中间 " + sug + " 个（按它算都过三成）：" + adv);
+            // td-test-2 的用法（2026-11-30 用户）：128 阵元 2.25 MHz，试块 F13-5-255 / 380（Φ100 / Φ125）、目标件 Φ160 × 420 不同批：侧壁太近的对求解时去掉，
+            // 剩下的都过三成，不提示；导入的名义门照样留声速容差：声速慢 0.86 %（5850 / 5900）的底波还在门里
             cw.S.Elements = 128; cw.S.F0 = 2.25e6; cw.S.Bw = 0.7; cw.S.SameBatch = false; cw.S.TargetT = 420; cw.S.TargetSide = 80;
-            string padv = cw.PlaneAdvice();
-            var pm = padv == null ? null : System.Text.RegularExpressions.Regex.Match(padv, "用中间 (\\d+) 个阵元");
-            int psug = pm != null && pm.Success ? int.Parse(pm.Groups[1].Value) : 0;
+            cw.S.Blocks.RemoveAll(b => b.Depth < 255);
+            cw.S.Blocks.Add(new CalBlock { Id = "F13-5-255-3", Kind = "fbh", Depth = 255, Height = 275, Side = 50, Dia = 3, Step = 270, Backwall = true });
+            cw.S.Blocks.Add(new CalBlock { Id = "F13-5-380-3", Kind = "fbh", Depth = 380, Height = 400, Side = 62.5, Dia = 3, Step = 395, Backwall = true });
             double[] ig = cw.NominalGate(420, 80, 1, true);
-            cw.S.Elements = psug > 0 ? psug : 128;
-            Check(psug == 80 && cw.PlaneAdvice() == null && ig[1] > cw.S.Time(420) * 1.0086 + 0.3e-6,
-                "目标件 Φ160 × 420 的底面和侧壁波分不开：建议中间 " + psug + " 个（按它算分得开）；导入门止于 " + (ig[1] * 1e6).ToString("F2") + " µs（名义 " + (cw.S.Time(420) * 1e6).ToString("F2") + "）：" + padv);
+            Check(cw.ApertureAdvice() == null && ig[1] > cw.S.Time(420) * 1.0086 + 0.3e-6,
+                "128 阵元放在 F13-255 / 380 上、目标件 Φ160 × 420：不提示孔径太宽（" + cw.ApertureAdvice() + "）；导入门止于 " + (ig[1] * 1e6).ToString("F2") + " µs（名义 " + (cw.S.Time(420) * 1e6).ToString("F2") + "）");
         }
         using (var ww = new CalibWizard(f, null, new WeldSetup { Elements = 64 }))
             Check(ww.nEl.Value != 64, "楔块探头的工程不改向导的探头（向导只标接触式）：阵元数 " + ww.nEl.Value);
@@ -2541,6 +2542,16 @@ class UiSmokeTest
         double covFull = cpl.Coverage(25, false, te25, new[] { te25 - 1.5e-6, te25 + 2.5e-6 }), covCtfm = cpl.Coverage(25, false, te25, new[] { te25 - 1.5e-6, te25 + 2.5e-6 }, 1, 32);
         Check(Math.Abs(sdPlane - 0.140) < 0.002 && Math.Abs(sdPoint - 1.00) < 0.01 && Math.Abs(covFull - 0.9199) < 0.0005 && Math.Abs(covCtfm - 0.7969) < 0.0005,
             "底面的侧壁护栏线按两平面镜像 " + sdPlane.ToString("F3") + " µs（按点 " + sdPoint.ToString("F2") + "）；CTFM 门覆盖率 " + covCtfm.ToString("P2") + "（全矩阵 " + covFull.ToString("P2") + "）");
+        // 侧壁太近不拦，求解端逐对去掉侧壁波进门的收发对（2026-11-30 用户：128 阵元在 F13-380 上采、仿真要全部阵元）：Clean 和 undtcal._sidewall_keep 同一规则——
+        // 16 阵元 0.6 mm 5 MHz、20 mm 深的孔、侧壁距 10 mm、门尾在峰后 0.7 µs：Python 去掉 100 对、剩 156 对（test_sidewall_pairs_are_dropped_from_the_reference_fit）；
+        // td-test-2 的 128 阵元 0.8 mm 2.25 MHz：F13-380 的孔门收在峰后一个脉冲 + Lead 剩 82 %，Φ160 × 420 的孔（侧壁 1.94 µs）一对不去
+        var cc = new CalibSession { Elements = 16, Pitch = 0.6e-3, Cl = 5900, F0 = 5e6, Bw = 0.7 };
+        bool w16, w380, w160;
+        double c16 = cc.Clean(20, 10, false, 0.7e-6, out w16);
+        cc.Elements = 128; cc.Pitch = 0.8e-3; cc.F0 = 2.25e6;
+        double c380 = cc.Clean(380, 62.5, false, 1 / (0.7 * 2.25e6) + cc.Lead, out w380), c160 = cc.Clean(400, 80, false, cc.SideDelay(400, 80) - cc.Lead, out w160);
+        Check(w16 && Math.Abs(c16 * 256 - 156) < 1e-9 && w380 && Math.Abs(c380 - 0.821) < 0.001 && !w160 && c160 == 1,
+            "侧壁太近时求解用得上的收发对：16 阵元 " + (c16 * 256).ToString("0") + " / 256（Python 156）、F13-380 " + c380.ToString("P1") + "、Φ160 的孔 " + c160.ToString("P0"));
         // 导入噪底：从 2.5 µs 起要有完整的 2 µs，装不下不收（以前 0–3 µs 的文件把门退到 1–3 µs、压在主声脉冲上，还先换掉了上一组，GPT 审查 2026-11-30）
         double[] q0 = CalibWizard.ImportNoiseGate(0, 10.5e-6), q1 = CalibWizard.ImportNoiseGate(0, 3e-6), q2 = CalibWizard.ImportNoiseGate(5e-6, 9e-6), q3 = CalibWizard.ImportNoiseGate(5e-6, 6e-6);
         Check(q0 != null && q0[0] == 2.5e-6 && Math.Abs(q0[1] - 4.5e-6) < 1e-15 && q1 == null && q2 != null && q2[0] == 5e-6 && q3 == null,
@@ -3102,8 +3113,8 @@ class UiSmokeTest
             Shot(w, Path.Combine(bin, "ui_calib_narrow.png"));
             w.Go(2);
             for (int t = 0; t < 100 && w.Busy; t++) await Task.Delay(30);
-            // #13 侧壁太近（直径 4 mm：侧壁距 2 mm）：孔——最早侧壁波离回波不到一个脉冲，这个位置不能定量，不登记，也不硬留一段门放行；
-            // 底面——两平面镜像的侧壁波躲不开，不拦，门留一个脉冲（收到护栏线就切进回波），对准时橙字说幅值混着侧壁波（GPT 审查 2026-11-30）
+            // #13 侧壁太近（直径 4 mm：侧壁距 2 mm，16 阵元的阵列大半伸出端面）：底面、孔都不拦、照样采，门至少留一个脉冲；
+            // 侧壁波进门、伸出端面的收发对求解时逐对去掉（CurrentUse 是剩下的占比；2026-11-30 用户：128 阵元在 F13-380 上采、仿真要全部阵元）
             w.Batch.Selected = 1;
             w.tgtSide.Text = "4"; w.tgtSide.Commit();
             for (int t = 0; t < 400 && w.Busy; t++) await Task.Delay(30);   // 改了尺寸自动重新对准：等它做完
@@ -3114,7 +3125,8 @@ class UiSmokeTest
             w.Go(3);
             for (int t = 0; t < 400 && w.Busy; t++) await Task.Delay(30);
             int hold0 = w.S.Count("hold");
-            Check(!await w.Do(w.GrabHoldout) && w.LastError.Contains("不能用于定量") && w.S.Count("hold") == hold0, "#13 留出孔侧壁距 2 mm：门里装不下一个脉冲，报「不能用于定量」、不登记：" + w.LastError.Split('\n')[0]);
+            Check(await w.Do(w.GrabHoldout) && w.S.Count("hold") == hold0 + 1 && w.CurrentUse < 0.3 && w.CurrentGate[1] - w.CurrentGate[0] >= 1.5e-6 + pulse - 1e-9,
+                "#13 留出孔侧壁距 2 mm：不拦、照样采，求解时只用剩下 " + w.CurrentUse.ToString("P0") + " 的收发对：" + w.Status.Text + " " + w.LastError);
             w.Go(2);
             w.tgtSide.Text = "80"; w.tgtSide.Commit();
             for (int t = 0; t < 400 && w.Busy; t++) await Task.Delay(30);
