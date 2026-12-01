@@ -1494,11 +1494,16 @@ def fit_velocity(delays, paths, c0, t_zero=None, kinds=None, sigma_t0=0.0, u0=2e
     return dict(c=float(c), t_zero=t0, sigma_c=float(c * c * s_sl), sigma_t0=s_t0, resid=res, n=len(L), status="identified")
 
 
+def _band_half(fs, f0, bw):
+    """_bandpass 核的半宽（采样）：±3.5σ，σ = 2.355/(2π·bw·f0)。门里的滤波输出用到门两边各这么多个样点（2.25 MHz、70 %、50 MHz 是 42 个，0.83 µs）。"""
+    return int(np.ceil(3.5 * 2.355 / (2 * np.pi * bw * f0) * fs))
+
+
 def _bandpass(x, fs, f0, bw):
     """按探头频带零相位带通，同 TpacGrab 的 SumSpec.Band（grab/src/Core.cs）：高斯包络的余弦核（时域 σ = 2.355/(2π·bw·f0)，截在 ±3.5σ），
     频域是以 ±f0 为中心、半高全宽 bw·f0 的高斯，f0 处增益 1；窗两头按 0 补。"""
     st = 2.355 / (2 * np.pi * bw * f0)
-    h = int(np.ceil(3.5 * st * fs))
+    h = _band_half(fs, f0, bw)
     t = np.arange(-h, h + 1) / fs
     k = np.exp(-t ** 2 / (2 * st ** 2)) * np.cos(2 * np.pi * f0 * t)
     return np.convolve(x, k)[h:h + len(x)] / (k * np.cos(2 * np.pi * f0 * t)).sum()
@@ -1519,10 +1524,11 @@ def _ascan_sum(frames, t_ij, probe):
     return _bandpass(y / len(fr), d0.fs, probe.f0, probe.bw)
 
 
-def _clipped_in_sum(frames, t_ij, gate, lim):
-    """合成 A 扫门内实际用到的原始样点有没有削波：每一对往前挪了 round((t_ij − min t_ij)·fs) 个采样（同 _ascan_sum），门里用的是它「门 + 挪的数」那一段；
-    原始门内照旧查（门的约定，求解按原始门）。以前只查原始门：浅平面配宽孔径时外侧收发对晚到原始门外，削波了也没人查
-    （GPT 审查 2026-11-30：64 阵元、25 mm，原始门内峰 0、门外 342 个样点 8191，照样报 5.976 dB 合格）。"""
+def _clipped_in_sum(frames, t_ij, gate, lim, half=0):
+    """合成 A 扫门内实际用到的原始样点有没有削波：每一对往前挪了 round((t_ij − min t_ij)·fs) 个采样（同 _ascan_sum），门里用的是它「门 + 挪的数」那一段，
+    带通核两边再各多用 half 个（_band_half）；原始门内照旧查（门的约定，求解按原始门）。以前只查原始门：浅平面配宽孔径时外侧收发对晚到原始门外，
+    削波了也没人查（GPT 审查 2026-11-30：64 阵元、25 mm，原始门内峰 0、门外 342 个样点 8191，照样报 5.976 dB 合格）；又漏了滤波核用到的门边样点
+    （门 100–120 点、只有第 99 点削波，照样合格；F13 的沉孔底只比底面门早 0.2 µs）。"""
     fr = _frames(frames)
     n, fs, t0 = fr[0].rf.shape[-1], fr[0].fs, fr[0].t0
     g = _gate_slice(n, fs, t0, gate) if gate is not None else slice(0, n)
@@ -1531,7 +1537,7 @@ def _clipped_in_sum(frames, t_ij, gate, lim):
         if g.stop > g.start and _peak_abs(d.rf[..., g]) >= lim:
             return True
         for s in np.unique(sh):
-            a, b = min(n, g.start + s), min(n, g.stop + s)
+            a, b = max(0, min(n, g.start + s - half)), min(n, g.stop + s + half)
             if a < b and _peak_abs(d.rf[sh == s][:, a:b]) >= lim:
                 return True
     return False
@@ -1553,7 +1559,7 @@ def check_gain_linearity(shots, t_ij, probe, gate=None, tol_db=0.5, max_lag=1.0)
         d = _frames(fr)[0]
         seg.append(_gated(_ascan_sum(fr, t_ij, probe), d.fs, d.t0, gate))
         fsc = d.meta.get("full_scale")
-        clip.append(bool(fsc and _clipped_in_sum(fr, t_ij, gate, 0.98 * fsc)))
+        clip.append(bool(fsc and _clipped_in_sum(fr, t_ij, gate, 0.98 * fsc, _band_half(d.fs, probe.f0, probe.bw))))
     steps = []
     for k in range(len(shots) - 1):
         lo, hi, dg = seg[k], seg[k + 1], shots[k + 1][1] - shots[k][1]

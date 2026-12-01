@@ -447,7 +447,7 @@ def _prep(o, fr, probe, wedge, part, mode, rd, vel, warns, reject=True, step=Non
     reject：window 里任何一帧削波（≥ 98 % 满刻度）就拒收——只查门内（闭区间，expcal._gate_slice），门外后方的台阶面 / 底波削波是正常的。
     要加门的把门挂在各帧的 meta["gate"] 上（expcal._rf 转浮点时门外置 0），不复制原始帧。"""
     fe, oid, c = o["feature"], o["observation_id"], part.c(mode)
-    p = dict(o=o, fe=fe, flaw=None, box=None, t_ij=None, path=None, half=None)
+    p = dict(o=o, fe=fe, flaw=None, box=None, t_ij=None, path=None, half=None, sidewall_mixed=False)
     gate = tuple(o["gate_s"]) if "gate_s" in o else None
     win = gate
     if fe["kind"] in HOLES + PLANES:
@@ -473,6 +473,7 @@ def _prep(o, fr, probe, wedge, part, mode, rd, vel, warns, reject=True, step=Non
             into = guard < t.max() + 1 / (probe.bw * probe.f0)    # 护栏线落在外侧收发对的直达回波里
             if gate is None and plane and into:
                 # 平面：收门就切进回波（真谱、名义谱脉冲形状不同，截断后不再是一个公共 S(f)），侧壁波又躲不开：门不收，告警幅值混着侧壁波
+                p["sidewall_mixed"] = True
                 warns.append(f"观测 {oid}：侧壁波和平面回波分不开（最外的阵元经侧壁、平面两次反射，只晚 {(guard - t.min()) * 1e6:.2f} µs，"
                              f"落在回波里）：自动门不收，回波幅值混着模型外的侧壁波；少用几个阵元或换更宽的试块")
             elif gate is None and auto[1] > guard:
@@ -482,6 +483,7 @@ def _prep(o, fr, probe, wedge, part, mode, rd, vel, warns, reject=True, step=Non
                     warns.append(f"观测 {oid}：最早侧壁波 {guard * 1e6:.2f} µs（护栏线，按离侧壁最近的最外端阵元算）落在外侧收发对的直达回波里"
                                  f"（到 {(t.max() + 1 / (probe.bw * probe.f0)) * 1e6:.2f} µs），自动门切掉了一部分回波：少用几个阵元或离侧壁远一点")
             elif gate is not None and gate[1] > guard:
+                p["sidewall_mixed"] = True
                 warns.append(f"观测 {oid}：门的末端 {gate[1] * 1e6:.2f} µs 越过最早侧壁波 {guard * 1e6:.2f} µs（护栏线，按离侧壁最近的最外端阵元算），"
                              "门里可能混进模型外的回波")
         win = gate or tuple(auto)
@@ -650,6 +652,19 @@ def _velocity(preps, probe, part, mode, t_zero, sigma_t0, warns):
                                              f"系统里没有这类反射体（{'、'.join(sorted(set(kinds)))}）的零点") + f"，沿用手册声速 {c0:g} m/s")
         return dict(out, n=len(tau), status="not_identified")
     return {k: v[k] for k in ("c", "t_zero", "sigma_c", "sigma_t0", "n", "status")}
+
+
+def _sidewall_downgrade(a, preps):
+    """这条衰减用到的观测里有混着侧壁波的（_prep 标 sidewall_mixed：平面和侧壁波分不开、或显式门越过护栏线）：照样拟合、照样回放这批材料，
+    但只是表观值、不入材料库（reusable 跟着 identified）。GPT 审查 2026-11-30：目标材料三次底波加了侧壁波，衰减 0.03346 → 0.03191 dB/mm
+    （真值 0.035），快照有 3 条侧壁告警，档案照样 identified、reusable。返回加上的告警（没加返回 None）。"""
+    bad = [p["o"]["observation_id"] for p in preps if p.get("sidewall_mixed")]
+    if not bad:
+        return None
+    a.status = _worst([a.status, "apparent_only"])
+    w = f"{a.method} 衰减用到的 {'、'.join(bad)} 混着侧壁波（门切不开或越过护栏线）：衰减只是表观值，不入材料库；少用几个阵元或换更宽的试块"
+    a.warnings.append(w)
+    return w
 
 
 def _combine(fits, warns):
@@ -831,7 +846,12 @@ def fit(manifest, out=None, system=None, fix_n="manifest"):
             part, cal, noise_rms, _, rep = calibrate_environment(
                 probe, wedge, part0, mode, air=air, backwall=backwall, flaws=shots or None, ref=(raw, r0["flaw"], r0["gate"]),
                 grain=grain, fix_n=fix_n, ref_gain_db=G, box=r0["box"])
-            amps = [_read(_mean_frame(r["frames"], warns, G), probe, wedge, part, mode, r["flaw"], r["box"], rd["step_m"]) for r in refs]
+            for x in rep.attenuation:                   # 在 _ref_attenuation 之前降：参考衰减不独立，换批次的绝对法跟着降
+                w = _sidewall_downgrade(x, (holes if shots else []) if x.method in ("spectral_ratio", "amplitude_approx")
+                                        else (holes if shots else []) + one if x.method == "joint" else one)
+                if w:
+                    rep.warnings.append(w)
+            amps =[_read(_mean_frame(r["frames"], warns, G), probe, wedge, part, mode, r["flaw"], r["box"], rd["step_m"]) for r in refs]
             a_ref = float(np.mean(amps))                # 重耦合各次的平均：S_cal 的幅值跟着它，不绑在某一次耦合上
             cal = replace(cal, s_cal=cal.s_cal * a_ref / amps[0])
             sp = rep.spectrum
@@ -877,6 +897,7 @@ def fit(manifest, out=None, system=None, fix_n="manifest"):
                     a.sigma_alpha = float(np.hypot(a.sigma_alpha, ra["sigma_np_per_m"] * NP_M_TO_DB_MM * ra["path_m"]
                                                    / np.mean([p["path"] for p in bws])))
             if a is not None:
+                _sidewall_downgrade(a, holes if shots else one if len(Ts) > 1 or (bws and len(bws[0]["fe"].get("orders", (1,))) > 1) else bws)
                 part = _with_att(part, mode, a.alpha_db_per_mm, a.att_n)
                 rep.attenuation.append(a)
                 rep.warnings += a.warnings

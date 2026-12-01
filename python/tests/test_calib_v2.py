@@ -12,7 +12,7 @@ from scipy.signal import hilbert
 from examples.make_golden_calibration import DEPTHS, FS, G_HI, PROBE, SIGMA_IN, STEP, T_ZERO, TRUE, run
 from undt import undtcal
 from undt.data import FMCData
-from undt.expcal import (_attenuated, _bandpass, _bounce, _flaw_paths, _gate_slice, _peak_abs, _with_att, check_gain_linearity, check_window_timing,
+from undt.expcal import (_attenuated, _band_half, _bandpass, _bounce, _flaw_paths, _gate_slice, _peak_abs, _with_att, check_gain_linearity, check_window_timing,
                          estimate_rf_noise, fit_velocity, noise_at)
 from undt.forward import simulate_fmc
 from undt.materials import REXOLITE
@@ -424,6 +424,46 @@ def test_gain_linearity_checks_clipping_on_the_samples_the_sum_uses():
     assert _peak_abs(hi[0].rf[..., _gate_slice(800, fs, t0, gate)]) < 0.98 * 8192
     bad = check_gain_linearity([lo, hi], t_ij, pr, gate)
     assert bad["steps"][0]["clipped"] and not bad["passed"]
+
+
+def test_gain_linearity_clip_check_covers_the_bandpass_kernel():
+    """合成 A 扫要带通：门里的滤波输出用到门两边各 _band_half 个原始样点（2.25 MHz、60 %、50 MHz 是 49 个）。只查门（加上挪的段）会漏掉紧挨着门外的削波
+    （GPT 审查 2026-11-30：门 100–120 点、只有第 99 点削到 8191，照样合格）；滤波核够不着的地方削波照旧不算。"""
+    pr, fs, t0 = replace(REAL_PROBE, n_el=4), 50e6, 1e-5
+    gate = (t0 + 100 / fs, t0 + 120 / fs)
+    tt = np.arange(400) / fs - 110 / fs
+    st = 2.355 / (2 * np.pi * pr.bw * pr.f0)
+    echo = np.exp(-tt ** 2 / (2 * st ** 2)) * np.cos(2 * np.pi * pr.f0 * tt) * np.ones((4, 4, 1))
+
+    def shot(g, at=None):
+        rf = 500 * 10 ** ((g - 35) / 20) * echo
+        if at is not None:
+            rf[..., at] = 8191.0
+        return FMCData(rf, fs, t0, meta=dict(gain_db=g, full_scale=8192.0)), g
+    lin = lambda hi: check_gain_linearity([shot(35.0), hi], np.zeros((4, 4)), pr, gate)   # noqa: E731  各道同时到：不用挪
+    assert _band_half(fs, pr.f0, pr.bw) == 49
+    ok, near, far = lin(shot(41.0)), lin(shot(41.0, 99)), lin(shot(41.0, 300))
+    assert ok["passed"] and not ok["steps"][0]["clipped"]
+    assert near["steps"][0]["clipped"] and not near["passed"]                   # 门外 1 个样点：滤波核用得到
+    assert not far["steps"][0]["clipped"]                                       # 门外 180 个样点：够不着
+
+
+def test_backwall_mixed_with_sidewall_echo_gives_apparent_attenuation(blocks):
+    """宽孔径放在细试块上，底面和最外的阵元经侧壁、底面两次反射的侧壁波分不开（_prep 标 sidewall_mixed）：衰减只靠这些底波时照样拟合、照样回放，
+    但只是表观值、不入材料库（GPT 审查 2026-11-30：目标材料三次底波加了侧壁波，档案照样 identified、reusable）。"""
+    assert blocks["snap"]["materials"]["B"]["attenuation"][0]["status"] == "identified"      # 同一组数据不带侧壁：identified
+    m = json.loads(blocks["man"].read_text(encoding="utf-8"))
+    for o in m["observations"]:
+        if o["group_id"].startswith("B-bw"):
+            o["feature"]["sidewall_e_m"] = 8e-3                                 # 16 阵元、60 mm 深：两平面镜像只晚零点几 µs，落在底波里
+    man = blocks["dir"] / "b-sidewall.undtset.json"
+    man.write_text(json.dumps(m, ensure_ascii=False), encoding="utf-8")
+    snap, _ = undtcal.fit(man)
+    b = snap["materials"]["B"]["attenuation"][0]
+    assert (b["method"], b["status"]) == ("calibrated_single_echo", "apparent_only")
+    assert any("混着侧壁波" in w and "表观值" in w for w in snap["warnings"])
+    L = undtcal.publish(snap)["material"]["modes"]["L"]
+    assert L["alpha_ref_np_per_m"]["status"] == "apparent_only" and not L["reusable"]
 
 
 def test_sidewall_guard_for_a_plane_is_the_corner_echo():
