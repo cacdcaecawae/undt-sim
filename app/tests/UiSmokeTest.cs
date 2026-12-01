@@ -2766,9 +2766,11 @@ class UiSmokeTest
                     {
                         // 在 A 扫上拖门（起点往后挪 0.1 µs）：这次对准、采集、写清单都用拖过的门
                         double[] g0 = (double[])w.CurrentGate.Clone();
+                        // 护栏线在门中间（宽孔径放在细试块上就这样）：门照样拖得过去，不再夹在护栏线上把孔自己的回波截掉（2026-12-01 真机）
+                        w.Scope.Guard = (g0[0] + g0[1]) / 2;
                         w.Scope.MoveGate(g0[0] + 1e-7, g0[1]);
                         dragged = new[] { g0[0] + 1e-7, g0[1] };
-                        Check(Math.Abs(w.CurrentGate[0] - dragged[0]) < 1e-12 && Math.Abs(w.CurrentGate[1] - dragged[1]) < 1e-12, "拖门：对准用的门跟着改");
+                        Check(Math.Abs(w.CurrentGate[0] - dragged[0]) < 1e-12 && Math.Abs(w.CurrentGate[1] - dragged[1]) < 1e-12, "拖门：对准用的门跟着改，拖得过护栏线");
                     }
                     await Step(w.GrabHole, w.S.Blocks[k].Id + " 孔");
                     if (dragged != null)

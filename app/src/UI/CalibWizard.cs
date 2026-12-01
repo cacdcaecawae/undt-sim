@@ -177,11 +177,11 @@ namespace UndtSim
         double TimeAt(int px) { Rectangle p = Plot; return V0 + (px - p.Left) / (double)Math.Max(1, p.Width) * (V1 - V0); }
         bool CanDrag { get { return Draggable && trace != null && trace.Length > 1 && !double.IsNaN(GateFrom); } }
 
-        /// <summary>把主门改成 [from, to]（拖动和测试都走这里）：夹在采到的窗里、不越过最早侧壁波护栏线，至少宽 4 个采样；发 GateMoved。</summary>
+        /// <summary>把主门改成 [from, to]（拖动和测试都走这里）：夹在采到的窗里，至少宽 4 个采样；发 GateMoved。
+        /// 可以拖过护栏线：它只是孔径最外那一对最早的侧壁波，侧壁波进门的对求解端逐对去掉。以前夹在护栏线上，宽孔径时门尾收在峰后 0.3 µs、把孔自己的回波截掉（2026-12-01 用户：「为啥一直阻挡我」）。</summary>
         internal void MoveGate(double from, double to)
         {
             double lo = t0, hi = T1, w = 4 * dt;
-            if (!double.IsNaN(Guard)) hi = Math.Min(hi, Guard);
             to = Math.Max(lo + w, Math.Min(hi, to));
             from = Math.Max(lo, Math.Min(to - w, from));
             GateFrom = from; GateTo = to;
@@ -1741,6 +1741,7 @@ namespace UndtSim
             double[] gate = hand ? (double[])manual.Clone() : new[] { te - 1.5e-6, GateEnd(te, side, plane) };
             target["gate_s"] = gate;
             target["_te"] = te; target["_tp"] = S.Time(depthMm); target["_amb"] = amb; target["_key"] = key; target["_side"] = side;   // _tp：按手册声速（到时差提示灯比的是它）
+            target["_geom"] = new[] { depthMm, sideAt, plane ? 1.0 : 0.0 };   // 拖门后重算还剩多少对（GateMoved）
             Scope.GateFrom = gate[0]; Scope.GateTo = gate[1];
             Scope.Draggable = true;
             // A 扫画整个采集窗：窗是自己选的（或按试块建议的），看到的就是采下来的。这一帧是按找峰范围（不是最后的门）统计的：门内削波、幅值灯等下一帧再亮（GPT 审查 #2）
@@ -1796,8 +1797,18 @@ namespace UndtSim
             Retime();
             ShowArrive();
             if (target.ContainsKey("_key")) manualGates[(string)target["_key"]] = g;
-            string range = Theme.Num(g[0] * 1e6, "0.00") + " – " + Theme.Num(g[1] * 1e6, "0.00") + " µs";
-            Say(Equals(target.ContainsKey("_key") ? target["_key"] : null, NoiseKey) ? "噪底门改为 " + range + "：再点「原地连采」按它重采" : "门改为 " + range + "（手动：这个回波之后都用它，改了尺寸作废）", Theme.Accent);
+            string range = Theme.Num(g[0] * 1e6, "0.00") + " – " + Theme.Num(g[1] * 1e6, "0.00") + " µs", tail = "";
+            // 门尾变了，侧壁波进门、回波被门截断的对跟着变：按拖过的门重算求解还用得上多少（同 Aim 里的 Clean）
+            object geo, te;
+            bool walls = false;
+            if (target.TryGetValue("_geom", out geo) && target.TryGetValue("_te", out te) && !double.IsNaN((double)te) && ((double[])geo)[1] > 0)
+            {
+                double[] q = (double[])geo;
+                double use = S.Clean(q[0], q[1], q[2] > 0, g[1] - (double)te, out walls);
+                target["_use"] = walls ? use : double.NaN;
+                if (walls) tail = "；侧壁波进门的对求解时去掉，还剩 " + Theme.Num(100 * use, "0") + " %";
+            }
+            Say(Equals(target.ContainsKey("_key") ? target["_key"] : null, NoiseKey) ? "噪底门改为 " + range + "：再点「原地连采」按它重采" : "门改为 " + range + "（手动：这个回波之后都用它，改了尺寸作废）" + tail, Theme.Accent);
         }
 
         /// <summary>这块试块（b）或目标件（b = null）按自己的底面定的到时比例 = 实测 / 手册声速预测：低增益预览一帧，底面是窗里最强、最好认的回波（一整面，
